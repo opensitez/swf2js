@@ -174,7 +174,9 @@ function rewriteCallMethods(src) {
     } else if (recv === 'Math' && /^[a-zA-Z_$][\w$]*$/.test(method)) {
       out += `Math.${method}(${args})`;
     } else if (knownRecv && SAFE_CLIP_METHODS.has(method)) {
-      out += `${recv}.${method}(${args})`;
+      // Optional chain: nested receivers like root.s_se / this.p1 are often
+      // missing until their PlaceObject frame — bare `.gotoAndPlay` throws.
+      out += `${recv}?.${method}?.(${args})`;
     } else {
       out += `_callMethod(${recv}, ${JSON.stringify(method)}, [${args}])`;
     }

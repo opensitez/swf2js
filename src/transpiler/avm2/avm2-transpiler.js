@@ -282,7 +282,11 @@ export function transpileAvm2(abcData, diagnostics, opts = {}) {
     const superMn = inst.superNameIndex ? cp.multinames[inst.superNameIndex] : null;
     const superRaw = superMn?.localName || null;
     const hasSuper = Boolean(superRaw && superRaw !== 'Object');
-    const extendsClause = hasSuper ? ` extends ${_safeClass(superRaw)}` : '';
+    // Resolve via _getlex so flash.utils.ByteArray / swflib builtins work even when
+    // the bare identifier is not a lexical binding (ReferenceError on `extends ByteArray`).
+    const extendsClause = hasSuper
+      ? ` extends (_getlex(${JSON.stringify(superRaw)}) || Object)`
+      : '';
 
     const classLines = [];
     classLines.push(`class ${className}${extendsClause} {`);
@@ -418,6 +422,13 @@ class Avm2Context {
     this._locals = method.body?.localCount ?? 4;
     this._paramCount = method.paramTypes?.length ?? 0;
     this._emittedSuper = false;
+    /** @type {boolean} Buffer pre-constructsuper `this` on `_pre` (AS3 vs ES6). */
+    this._usePreSuper = false;
+  }
+
+  /** Receiver for getlocal0: `_pre` until constructsuper runs in extending ctors. */
+  _thisRef() {
+    return this._usePreSuper && !this._emittedSuper ? '_pre' : 'this';
   }
 
   transpile() {
@@ -444,6 +455,11 @@ class Avm2Context {
         headerLines.push(`super();`);
         this._emittedSuper = true;
         for (const s of this.instanceSlots) headerLines.push(s);
+      } else {
+        // AS3 allows reading/writing slots before constructsuper; ES6 does not.
+        // Buffer pre-super `this` ops on `_pre`, then assign onto `this` after super().
+        headerLines.push(`var _pre = Object.create(null);`);
+        this._usePreSuper = true;
       }
     } else if (this.isCtor && !this.hasSuper) {
       for (const s of this.instanceSlots) headerLines.push(s);
@@ -965,11 +981,11 @@ class Avm2Context {
       }
 
       // --- Locals ---
-      case ABC.getlocal0: this.stack.push('this'); return false;
+      case ABC.getlocal0: this.stack.push(this._thisRef()); return false;
       case ABC.getlocal1: this.stack.push('_l1'); return false;
       case ABC.getlocal2: this.stack.push('_l2'); return false;
       case ABC.getlocal3: this.stack.push('_l3'); return false;
-      case ABC.getlocal:  this.stack.push(insn.a === 0 ? 'this' : `_l${insn.a}`); return false;
+      case ABC.getlocal:  this.stack.push(insn.a === 0 ? this._thisRef() : `_l${insn.a}`); return false;
 
       case ABC.setlocal0: { this._pop(); return false; } // cannot assign to `this` in JS
       case ABC.setlocal1: this.lines.push(`_l1 = ${this._pop()};`); return false;
@@ -1050,8 +1066,11 @@ class Avm2Context {
         const val = this._pop();
         const prop = this._popMultinameAccess(insn.a);
         const obj = this._pop();
-        // Script inits may use getlocal0→this; guard so missing receivers don't throw
-        if (obj === 'this') {
+        // Script inits may use getlocal0→this; guard so missing receivers don't throw.
+        // Pre-super ctor body writes go to `_pre` (ES6 forbids touching `this` first).
+        if (obj === '_pre') {
+          this.lines.push(`_pre${prop} = ${val};`);
+        } else if (obj === 'this') {
           this.lines.push(`(this || globalThis)${prop} = ${val};`);
         } else {
           this.lines.push(`(${obj})${prop} = ${val};`);
@@ -1121,14 +1140,14 @@ class Avm2Context {
       case ABC.findpropstrict:
       case ABC.findpropglobalstrict: {
         const name = this._popMultinameName(insn.a);
-        this.stack.push(`_findProp(${name}, this)`);
+        this.stack.push(`_findProp(${name}, ${this._thisRef()})`);
         return false;
       }
       case ABC.findproperty:
       case ABC.findpropglobal:
       case ABC.finddef: {
         const name = this._popMultinameName(insn.a);
-        this.stack.push(`(_findProp(${name}, this) ?? globalThis)`);
+        this.stack.push(`(_findProp(${name}, ${this._thisRef()}) ?? globalThis)`);
         return false;
       }
       case ABC.getlex: {
@@ -1194,7 +1213,11 @@ class Avm2Context {
         if (this.hasSuper && !this._emittedSuper) {
           this.lines.push(`super(${args.join(', ')});`);
           this._emittedSuper = true;
+          // Trait defaults first, then replay pre-super body writes (they win).
           for (const s of this.instanceSlots) this.lines.push(s);
+          if (this._usePreSuper) {
+            this.lines.push(`for (var _pk in _pre) { this[_pk] = _pre[_pk]; }`);
+          }
         }
         return false;
       }

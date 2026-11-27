@@ -428,7 +428,13 @@ class Avm1Context {
       case OP.ToInteger:  { const v = this._pop(); this.stack.push(`((${v}) | 0)`); break; }
       case OP.StoreRegister: {
         const reg = data[0];
-        this.lines.push(`${this._reg(reg)} = ${this._peek()};`);
+        const top = this._peek();
+        // Enumerate leaves keys on runtime _stack; StoreRegister must peek, not pop.
+        if (top === '__ENUM_TOP__') {
+          this.lines.push(`${this._reg(reg)} = _stack[_stack.length - 1];`);
+        } else {
+          this.lines.push(`${this._reg(reg)} = ${top};`);
+        }
         break;
       }
       case OP.Extends: {
@@ -473,7 +479,16 @@ class Avm1Context {
         this.lines.push(this._pop() + ';');
         break;
       case OP.Dup: {
-        const v = this._peek();
+        // Materialize non-trivial exprs — Dup of `new Foo()` / `(function(){})`
+        // must share one value. Re-emitting the string evaluates twice and breaks
+        // AS2 class install (methods land on a different object than .prototype).
+        let v = this._pop();
+        if (!_isSimpleStackExpr(v)) {
+          const t = this._tmp();
+          this.lines.push(`var ${t} = ${v};`);
+          v = t;
+        }
+        this.stack.push(v);
         this.stack.push(v);
         break;
       }
@@ -597,10 +612,22 @@ class Avm1Context {
         const className = this._pop();
         const argCount  = Number(this._pop());
         const args = this._popN(argCount);
-        // Prefer globals / globalThis constructors; never `new "StringLiteral"`
-        this.stack.push(
-          `new (globals[${className}] || (typeof ${className} === 'function' ? ${className} : (typeof globalThis !== 'undefined' && globalThis[${className}])) || function(){})(${args.join(', ')})`
-        );
+        const lit = parseStringLiteral(className);
+        const tmp = this._tmp();
+        // Prefer globals / globalThis constructors; never `new "StringLiteral"`.
+        // Always bind to a temp so Dup / dual consumers share one instance.
+        if (lit) {
+          // Resolve only via globals / globalThis bracket access — never bare
+          // `MovieClip` (ReferenceError under strict when swflib is absent).
+          this.lines.push(
+            `var ${tmp} = new (globals[${JSON.stringify(lit)}] || (typeof globalThis !== 'undefined' && globalThis[${JSON.stringify(lit)}]) || function(){})(${args.join(', ')});`
+          );
+        } else {
+          this.lines.push(
+            `var ${tmp} = (function(C){ var F = (typeof C === 'function' ? C : (globals && globals[C]) || (typeof globalThis !== 'undefined' && globalThis[C])); return new (typeof F === 'function' ? F : function(){})(${args.join(', ')}); })(${className});`
+          );
+        }
+        this.stack.push(tmp);
         break;
       }
       case OP.NewMethod: {
@@ -608,10 +635,13 @@ class Avm1Context {
         const obj        = this._pop();
         const argCount   = Number(this._pop());
         const args = this._popN(argCount);
-        const target = methodName === '""' || methodName === "''" || methodName === 'undefined'
-          ? `new ${obj}(${args.join(', ')})`
-          : `new ${memberAccess(obj, methodName)}(${args.join(', ')})`;
-        this.stack.push(target);
+        const tmp = this._tmp();
+        // Parenthesize ctor — `new foo().bar()` !== `new (foo.bar)()`
+        const ctor = methodName === '""' || methodName === "''" || methodName === 'undefined'
+          ? obj
+          : memberAccess(obj, methodName);
+        this.lines.push(`var ${tmp} = new (${ctor})(${args.join(', ')});`);
+        this.stack.push(tmp);
         break;
       }
       case OP.InitArray: {
@@ -788,18 +818,24 @@ class Avm1Context {
       }
 
       // ---- Enumerate ----
+      // Keys go on runtime `_stack` (null-terminated). Compile stack holds
+      // `__ENUM_TOP__` so StoreRegister peeks and Equals/Pop pops once per key.
       case OP.Enumerate: {
         const name = this._pop();
         const tmp = this._tmp();
-        this.lines.push(`var ${tmp} = _scope(${name});`);
-        this.lines.push(`for (var _k in ${tmp}) { _stack.push(_k); } _stack.push(null);`);
+        this.lines.push(`var ${tmp} = _scope.call(this, ${name});`);
+        this.lines.push(`if (typeof _stack === 'undefined' || !_stack) _stack = [];`);
+        this.lines.push(`for (var _k in (${tmp} || {})) { _stack.push(_k); } _stack.push(null);`);
+        this.stack.push('__ENUM_TOP__');
         break;
       }
       case OP.Enumerate2: {
         const obj = this._pop();
         const tmp = this._tmp();
         this.lines.push(`var ${tmp} = ${obj};`);
-        this.lines.push(`for (var _k in ${tmp}) { _stack.push(_k); } _stack.push(null);`);
+        this.lines.push(`if (typeof _stack === 'undefined' || !_stack) _stack = [];`);
+        this.lines.push(`for (var _k in (${tmp} || {})) { _stack.push(_k); } _stack.push(null);`);
+        this.stack.push('__ENUM_TOP__');
         break;
       }
 
@@ -1014,7 +1050,8 @@ class Avm1Context {
 
   /** @returns {string} */
   _pop() {
-    return this.stack.length > 0 ? this.stack.pop() : 'undefined';
+    const v = this.stack.length > 0 ? this.stack.pop() : 'undefined';
+    return v === '__ENUM_TOP__' ? '_stack.pop()' : v;
   }
 
   /** @returns {string} */
@@ -1023,19 +1060,25 @@ class Avm1Context {
   }
 
   /**
+   * Pop n args for CallMethod/CallFunction/NewObject.
+   * AVM1 leaves arg1 on top of the stack (pushed last by the compiler in practice
+   * for CallMethod) — pop in order to build [arg1, arg2, …].
+   * (Previous unshift produced fully reversed registerClass/attachMovie/ASSetPropFlags.)
    * @param {number} n
    * @returns {string[]}
    */
   _popN(n) {
     const args = [];
-    for (let i = 0; i < n; i++) args.unshift(this._pop());
+    for (let i = 0; i < n; i++) args.push(this._pop());
     return args;
   }
 
   /** @param {string} op */
   _binop(op) {
-    const right = this._pop();
-    const left = this._pop();
+    let right = this._pop();
+    let left = this._pop();
+    if (left === '__ENUM_TOP__') left = '_stack.pop()';
+    if (right === '__ENUM_TOP__') right = '_stack.pop()';
     this.stack.push(`(${left} ${op} ${right})`);
   }
 
@@ -1066,6 +1109,14 @@ class Avm1Context {
     if (lit === '_root' || lit === 'root') return 'root';
     if (lit === '_global' || lit === 'globals') return 'globals';
     if (lit === '_parent' || lit === 'parent') return '(this.parent || root)';
+    // AS2 packages live on _global — never this.mx (per-clip vivify breaks class install)
+    if (lit && AVM1_PACKAGES.has(lit)) return `_pkg(${JSON.stringify(lit)})`;
+    if (lit && lit.indexOf('.') >= 0) return `_scope.call(this, ${nameExpr})`;
+    // Player classes live on `globals` — bare `MovieClip` throws under strict when
+    // swflib did not define a global binding (DepthManager patches MovieClip.prototype).
+    if (lit === 'MovieClip' || lit === 'TextField' || lit === 'TextFormat' || lit === 'Sound' || lit === 'Color') {
+      return `globals[${JSON.stringify(lit)}]`;
+    }
     if (lit && AVM1_GLOBALS.has(lit)) return lit;
     if (lit && this.locals.has(lit)) return _safeIdent(lit);
     if (lit && isSafeIdent(lit)) {
@@ -1084,6 +1135,8 @@ class Avm1Context {
   _emitSetVar(nameExpr, val) {
     const lit = parseStringLiteral(nameExpr);
     if (lit && this.locals.has(lit)) return `${_safeIdent(lit)} = ${val};`;
+    if (lit && AVM1_PACKAGES.has(lit)) return `_pkg(${JSON.stringify(lit)}); globals[${JSON.stringify(lit)}] = ${val};`;
+    if (lit && lit.indexOf('.') >= 0) return `_setScope.call(this, ${nameExpr}, ${val});`;
     if (lit && isSafeIdent(lit)) {
       const jsName = flashPropToJs(lit);
       noteUsage(this.profile, 'assign', jsName);
@@ -1175,6 +1228,205 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
 }
 try { if (typeof globalThis !== 'undefined') globalThis.Key = _KeyImpl; } catch (_) {}
 
+// AS2 MovieClip used as class prototype base (mx.core.UIObject extends MovieClip).
+// Must support addProperty — Flash getter/setter install used by component framework.
+function Avm1MovieClip() {
+  this.x = 0; this.y = 0; this.scaleX = 100; this.scaleY = 100;
+  this.width = 0; this.height = 0; this.alpha = 100; this.visible = true;
+  this.rotation = 0;
+  // Leave name undefined — mx UIObject.constructObject bails when name == undefined
+  // so prototype = new UIObject() does not run init/getters (would stack-overflow).
+  this.parent = null;
+  this.currentFrame = 1; this.totalFrames = 1; this.framesLoaded = 1;
+  this._swoofDepth = 0; this._swoofChildren = Object.create(null);
+}
+Avm1MovieClip.prototype.addProperty = function (name, getter, setter) {
+  // CallMethod arg order is now [name, getter, setter]; also accept reversed.
+  var n = name, g = getter, s = setter;
+  if (typeof n !== 'string' && typeof s === 'string') { n = setter; g = getter; s = name; }
+  if (typeof n !== 'string') return false;
+  // Backing store so getters that still read this[n] during install cannot recurse.
+  var backing = '__' + n;
+  if (!Object.prototype.hasOwnProperty.call(this, backing)) {
+    try {
+      Object.defineProperty(this, backing, {
+        configurable: true, enumerable: false, writable: true,
+        value: Object.prototype.hasOwnProperty.call(this, n) ? this[n] : undefined
+      });
+    } catch (_) { this[backing] = this[n]; }
+  }
+  try {
+    Object.defineProperty(this, n, {
+      configurable: true,
+      enumerable: true,
+      get: typeof g === 'function'
+        ? function () {
+            try { return g.call(this); }
+            catch (err) {
+              if (err && err.name === 'RangeError') return this[backing];
+              throw err;
+            }
+          }
+        : function () { return this[backing]; },
+      set: typeof s === 'function'
+        ? function (v) { s.call(this, v); this[backing] = v; }
+        : function (v) { this[backing] = v; }
+    });
+  } catch (_) {
+    this[n] = typeof g === 'function' ? g.call(this) : undefined;
+  }
+  return true;
+};
+Avm1MovieClip.prototype.createEmptyMovieClip = function (a, b) {
+  var n = a;
+  if (typeof a === 'number' && typeof b === 'string') n = b;
+  var child = createMovieClip(String(n));
+  child.parent = this;
+  this[n] = child;
+  return child;
+};
+Avm1MovieClip.prototype.createClassObject = function (classObj, instanceName, depth, initObj) {
+  // Flash UIObject.createClassObject(className, instanceName, depth, initObject)
+  var Ctor = classObj;
+  if (typeof classObj === 'string') Ctor = _resolveLinkage(classObj);
+  var child = typeof Ctor === 'function' ? new Ctor() : createMovieClip(String(instanceName));
+  child.name = String(instanceName || '');
+  child.parent = this;
+  child._swoofDepth = depth | 0;
+  if (initObj && typeof initObj === 'object') {
+    for (var k in initObj) {
+      if (Object.prototype.hasOwnProperty.call(initObj, k)) child[k] = initObj[k];
+    }
+  }
+  this[instanceName] = child;
+  if (typeof child.createChildren === 'function') {
+    try { child.createChildren(); } catch (_) {}
+  }
+  if (typeof child.constructObject === 'function') {
+    try { child.constructObject(); } catch (_) {}
+  }
+  if (typeof child.init === 'function') {
+    try { child.init(); } catch (_) {}
+  }
+  return child;
+};
+Avm1MovieClip.prototype.createObject = function (linkage, instanceName, depth, initObj) {
+  return this.attachMovie(linkage, instanceName, depth, initObj);
+};
+Avm1MovieClip.prototype.attachMovie = function (id, newName, depth, initObj) {
+  return _attachMovieImpl(this, id, newName, depth, initObj);
+};
+Avm1MovieClip.prototype.removeMovieClip = function () {
+  _removeMovieClipImpl(this);
+};
+Avm1MovieClip.prototype.getDepth = function () { return this._swoofDepth | 0; };
+Avm1MovieClip.prototype.getNextHighestDepth = function () {
+  var max = 0;
+  if (this._swoofChildren) {
+    for (var d in this._swoofChildren) {
+      var n = d | 0;
+      if (n >= max) max = n + 1;
+    }
+  }
+  return max;
+};
+Avm1MovieClip.prototype.localToGlobal = function (pt) {
+  return _localToGlobalImpl(this, pt);
+};
+Avm1MovieClip.prototype.globalToLocal = function (pt) {
+  return _globalToLocalImpl(this, pt);
+};
+Avm1MovieClip.prototype.hitTest = function (a, b, c) {
+  return _hitTestImpl(this, a, b, c);
+};
+
+var _linkageByName = Object.create(null); // symbolName → constructor or characterId
+var _linkageById = Object.create(null);   // characterId → constructor
+
+// Seed from ExportAssets (name → character id) before DoInitAction registerClass runs
+if (typeof EXPORT_ASSETS !== 'undefined' && EXPORT_ASSETS && EXPORT_ASSETS.length) {
+  for (var _ei = 0; _ei < EXPORT_ASSETS.length; _ei++) {
+    var _ea = EXPORT_ASSETS[_ei];
+    if (!_ea || !_ea.name) continue;
+    _linkageByName[String(_ea.name)] = _ea.id | 0;
+    _linkageById[_ea.id | 0] = _ea.id | 0;
+  }
+}
+
+function _resolveLinkage(id) {
+  if (id == null) return null;
+  if (typeof id === 'function') return id;
+  if (typeof id === 'number' || (typeof id === 'string' && /^\\d+$/.test(id))) {
+    var num = id | 0;
+    if (_linkageById[num]) return _linkageById[num];
+    return num; // bare character id
+  }
+  var name = String(id);
+  if (_linkageByName[name]) return _linkageByName[name];
+  // dotted package path
+  if (name.indexOf('.') >= 0) {
+    var cur = globals;
+    var parts = name.split('.');
+    for (var i = 0; i < parts.length && cur != null; i++) cur = cur[parts[i]];
+    if (typeof cur === 'function') return cur;
+  }
+  if (typeof globals[name] === 'function') return globals[name];
+  return null;
+}
+
+if (typeof Object.registerClass !== 'function') {
+  Object.registerClass = function (symbolName, theClass) {
+    // Accept reversed args if a caller still passes (class, name)
+    var name = symbolName, cls = theClass;
+    if (typeof name === 'function' && (typeof cls === 'string' || cls == null)) {
+      cls = symbolName; name = theClass;
+    }
+    if (name == null) return false;
+    name = String(name);
+    _linkageByName[name] = cls;
+    if (cls && cls.symbolName) _linkageByName[String(cls.symbolName)] = cls;
+    try { globals[name] = cls; } catch (_) {}
+    return true;
+  };
+}
+
+function ASSetPropFlags(obj, props, flags, allowFalse) {
+  // Flash ASSetPropFlags(object, properties, flags[, allowFalse]) — used by mx install.
+  // We honor a minimal subset: hide/lock via defineProperty when flags request it.
+  if (obj == null) return;
+  var list;
+  if (props == null) {
+    list = [];
+    for (var k in obj) {
+      if (Object.prototype.hasOwnProperty.call(obj, k)) list.push(k);
+    }
+  } else if (typeof props === 'string') {
+    list = props.split(',');
+  } else if (Array.isArray(props)) {
+    list = props;
+  } else {
+    list = [];
+  }
+  var hide = (flags | 0) & 1;
+  var lock = (flags | 0) & 2;
+  for (var i = 0; i < list.length; i++) {
+    var p = list[i];
+    if (!p || !Object.prototype.hasOwnProperty.call(obj, p)) continue;
+    try {
+      var desc = Object.getOwnPropertyDescriptor(obj, p) || { value: obj[p], writable: true, enumerable: true, configurable: true };
+      if (hide) desc.enumerable = false;
+      if (lock) { desc.writable = false; desc.configurable = !!allowFalse; }
+      Object.defineProperty(obj, p, desc);
+    } catch (_) {}
+  }
+}
+
+function _pkg(name) {
+  name = String(name || '');
+  if (!globals[name] || typeof globals[name] !== 'object') globals[name] = {};
+  return globals[name];
+}
+
 var globals = {
   Math: Math, String: String, Array: Array, Object: Object, Number: Number, Boolean: Boolean, Date: Date,
   Mouse: typeof Mouse !== 'undefined' ? Mouse : { hide: function () {}, show: function () {} },
@@ -1184,9 +1436,12 @@ var globals = {
   System: typeof System !== 'undefined' ? System : { security: { allowDomain: function () {}, allowInsecureDomain: function () {}, sandboxType: 'remote' }, capabilities: { version: 'MAC 9,0,0,0' } },
   Color: Color,
   ColorTransform: typeof ColorTransform !== 'undefined' ? ColorTransform : undefined,
-  MovieClip: typeof MovieClip !== 'undefined' ? MovieClip : undefined,
+  MovieClip: Avm1MovieClip,
   ContextMenu: ContextMenu,
   ContextMenuItem: ContextMenuItem,
+  ASSetPropFlags: ASSetPropFlags,
+  mx: {},
+  flash: {},
   Sound: typeof Sound !== 'undefined' ? Sound : function () {
     this._id = null;
     this.attachSound = function (id) { this._id = id; };
@@ -1200,7 +1455,15 @@ var globals = {
     this.play = this.start;
   },
 };
+// Do not clobber swflib's AS3 MovieClip on globalThis — AVM1 uses globals.MovieClip.
+try { if (typeof globalThis !== 'undefined') globalThis.ASSetPropFlags = ASSetPropFlags; } catch (_) {}
+try {
+  if (typeof Object.registerClass !== 'function' && typeof globalThis !== 'undefined') {
+    globalThis.Object.registerClass = Object.registerClass;
+  }
+} catch (_) {}
 var _clips = Object.create(null);
+var _stack = [];
 var _enterFrameErrorCount = 0;
 var CLIP_DEFAULTS = {
   x: 0, y: 0, scaleX: 100, scaleY: 100, width: 0, height: 0,
@@ -1227,8 +1490,7 @@ function _normProp(prop) {
 }
 
 // Never auto-create children for these — breaks ToPrimitive / while(x.length) / Promises
-// Also never vivify text fields: reading .text must not create a clip named "text"
-// (String(clip) → "[movieclip text]" littered across the HUD).
+// Also never vivify text fields or AS2 package roots (mx/flash) as MovieClips.
 var NO_VIVIFY = {
   toString: 1, valueOf: 1, constructor: 1, prototype: 1, __proto__: 1,
   then: 1, inspect: 1, toJSON: 1, toLocaleString: 1, hasOwnProperty: 1,
@@ -1238,7 +1500,10 @@ var NO_VIVIFY = {
   text: 1, htmlText: 1, textColor: 1, selectable: 1, multiline: 1,
   wordWrap: 1, border: 1, background: 1, type: 1, embedFonts: 1,
   enabled: 1, tabEnabled: 1, mouseEnabled: 1, buttonMode: 1,
-  filters: 1, mask: 1, blendMode: 1, cacheAsBitmap: 1
+  filters: 1, mask: 1, blendMode: 1, cacheAsBitmap: 1,
+  mx: 1, flash: 1, core: 1, controls: 1, skins: 1, events: 1,
+  managers: 1, styles: 1, effects: 1, transitions: 1, ext: 1, halo: 1,
+  listclasses: 1, scrollClasses: 1, prototype: 1
 };
 
 function _canVivify(key) {
@@ -1280,6 +1545,165 @@ function _resolveClipFrame(mc, f) {
   return n % len; // 0-based ActionGotoFrame / internal
 }
 
+function _clipBounds(mc) {
+  if (!mc) return { x: 0, y: 0, w: 0, h: 0 };
+  var w = +mc.width || 0, h = +mc.height || 0;
+  if ((!w || !h) && mc._swoofCharacterId != null && typeof CHARACTERS !== 'undefined') {
+    var info = CHARACTERS[String(mc._swoofCharacterId)];
+    if (info && info.bounds) {
+      if (!w) w = info.bounds.w || 0;
+      if (!h) h = info.bounds.h || 0;
+      return { x: info.bounds.x || 0, y: info.bounds.y || 0, w: w, h: h };
+    }
+  }
+  return { x: 0, y: 0, w: w, h: h };
+}
+
+function _localToGlobalImpl(mc, pt) {
+  var x = pt && pt.x != null ? +pt.x : 0;
+  var y = pt && pt.y != null ? +pt.y : 0;
+  var cur = mc;
+  while (cur) {
+    var rot = ((+cur.rotation || 0) * Math.PI) / 180;
+    var sx = (+cur.scaleX || 100) / 100;
+    var sy = (+cur.scaleY || 100) / 100;
+    var lx = x * sx, ly = y * sy;
+    var cos = Math.cos(rot), sin = Math.sin(rot);
+    x = lx * cos - ly * sin + (+cur.x || 0);
+    y = lx * sin + ly * cos + (+cur.y || 0);
+    cur = cur.parent;
+  }
+  if (pt && typeof pt === 'object') { pt.x = x; pt.y = y; return pt; }
+  return { x: x, y: y };
+}
+
+function _globalToLocalImpl(mc, pt) {
+  var chain = [];
+  var cur = mc;
+  while (cur) { chain.push(cur); cur = cur.parent; }
+  var x = pt && pt.x != null ? +pt.x : 0;
+  var y = pt && pt.y != null ? +pt.y : 0;
+  for (var i = chain.length - 1; i >= 0; i--) {
+    var c = chain[i];
+    x -= +c.x || 0;
+    y -= +c.y || 0;
+    var rot = ((-(+c.rotation || 0)) * Math.PI) / 180;
+    var cos = Math.cos(rot), sin = Math.sin(rot);
+    var rx = x * cos - y * sin, ry = x * sin + y * cos;
+    var sx = (+c.scaleX || 100) / 100, sy = (+c.scaleY || 100) / 100;
+    x = sx ? rx / sx : 0;
+    y = sy ? ry / sy : 0;
+  }
+  if (pt && typeof pt === 'object') { pt.x = x; pt.y = y; return pt; }
+  return { x: x, y: y };
+}
+
+function _hitTestImpl(mc, a, b, c) {
+  // Flash overloads:
+  //   hitTest(x, y, shapeFlag?)
+  //   hitTest(target)
+  // Some call sites arrive as (shapeFlag, y, x) when args were historically reversed —
+  // detect boolean-first and swap.
+  if (a != null && typeof a === 'object' && b == null && c == null) {
+    var other = a;
+    var A = _localToGlobalImpl(mc, { x: 0, y: 0 });
+    var B = _localToGlobalImpl(other, { x: 0, y: 0 });
+    var ba = _clipBounds(mc), bb = _clipBounds(other);
+    var aw = Math.max(1, ba.w * Math.abs((+mc.scaleX || 100) / 100));
+    var ah = Math.max(1, ba.h * Math.abs((+mc.scaleY || 100) / 100));
+    var bw = Math.max(1, bb.w * Math.abs((+other.scaleX || 100) / 100));
+    var bh = Math.max(1, bb.h * Math.abs((+other.scaleY || 100) / 100));
+    return !(A.x + aw < B.x || B.x + bw < A.x || A.y + ah < B.y || B.y + bh < A.y);
+  }
+  var x = a, y = b, shapeFlag = c;
+  if (typeof a === 'boolean' || typeof a === 'number' && typeof c === 'number' && Math.abs(a) <= 1 && arguments.length >= 3 && typeof b === 'number') {
+    // (flag, y, x) legacy reversed form
+    if (typeof a === 'boolean') { shapeFlag = a; y = b; x = c; }
+  }
+  var g = _localToGlobalImpl(mc, { x: 0, y: 0 });
+  var bnds = _clipBounds(mc);
+  var w = Math.max(1, bnds.w * Math.abs((+mc.scaleX || 100) / 100));
+  var h = Math.max(1, bnds.h * Math.abs((+mc.scaleY || 100) / 100));
+  var left = g.x + bnds.x, top = g.y + bnds.y;
+  return x >= left && x <= left + w && y >= top && y <= top + h;
+}
+
+function _attachMovieImpl(parent, id, newName, depth, initObj) {
+  // Flash: attachMovie(id, name, depth[, initObject])
+  var linkage = id, name = newName, dep = depth, init = initObj;
+  // Tolerate reversed (depth, name, id) if id looks like a linkage string in 3rd slot
+  if (typeof id === 'number' && typeof depth === 'string' && (typeof newName === 'string' || typeof newName === 'number')) {
+    dep = id; name = newName; linkage = depth; init = initObj;
+  }
+  var resolved = _resolveLinkage(linkage);
+  var charId = null;
+  var Ctor = null;
+  if (typeof resolved === 'number') charId = resolved;
+  else if (typeof resolved === 'function') Ctor = resolved;
+  else if (typeof linkage === 'number') charId = linkage | 0;
+
+  var child;
+  if (Ctor) {
+    try { child = new Ctor(); } catch (_) { child = null; }
+  }
+  if (!child) child = createMovieClip(String(name || linkage || 'clip'));
+  child.name = String(name || child.name || '');
+  child.parent = parent;
+  child._swoofDepth = dep | 0;
+  if (charId != null) {
+    child._swoofCharacterId = charId | 0;
+    child._swoofSpriteId = charId | 0;
+    var info = (typeof CHARACTERS !== 'undefined') ? CHARACTERS[String(charId)] : null;
+    if (info && info.frames && info.frames.length) {
+      child.totalFrames = info.frames.length;
+      child.framesLoaded = info.frames.length;
+      if (typeof ensureSpritePlay === 'function') ensureSpritePlay(charId | 0, child.totalFrames | 0);
+    }
+    if (info && info.bounds) {
+      child.width = info.bounds.w || child.width;
+      child.height = info.bounds.h || child.height;
+    }
+  }
+  if (init && typeof init === 'object') {
+    for (var k in init) {
+      if (Object.prototype.hasOwnProperty.call(init, k)) child[k] = init[k];
+    }
+  }
+  if (!parent._swoofChildren) parent._swoofChildren = Object.create(null);
+  parent._swoofChildren[dep | 0] = child;
+  if (name != null) parent[name] = child;
+
+  // Paint: register into timeline displayList when available (absolute depth on parent chain)
+  if (charId != null && typeof displayList !== 'undefined' && displayList) {
+    var absDepth = (parent._swoofDepth | 0) * 1000 + (dep | 0);
+    displayList[absDepth] = {
+      characterId: charId | 0,
+      matrix: {
+        a: ((+child.scaleX || 100) / 100), b: 0, c: 0, d: ((+child.scaleY || 100) / 100),
+        tx: (+child.x || 0) * 20, ty: (+child.y || 0) * 20
+      },
+      name: child.name,
+      _clip: child
+    };
+    child._swoofDisplayDepth = absDepth;
+  }
+  return child;
+}
+
+function _removeMovieClipImpl(mc) {
+  if (!mc) return;
+  if (mc._swoofDisplayDepth != null && typeof displayList !== 'undefined' && displayList) {
+    delete displayList[mc._swoofDisplayDepth];
+  }
+  var p = mc.parent;
+  if (p) {
+    if (p._swoofChildren && mc._swoofDepth != null) delete p._swoofChildren[mc._swoofDepth];
+    if (mc.name && p[mc.name] === mc) delete p[mc.name];
+  }
+  mc.parent = null;
+  mc.visible = false;
+}
+
 function createMovieClip(name) {
   var raw = {
     name: name || '',
@@ -1288,6 +1712,8 @@ function createMovieClip(name) {
     alpha: 100, visible: true, rotation: 0,
     currentFrame: 1, totalFrames: 1, framesLoaded: 1,
     parent: null,
+    _swoofDepth: 0,
+    _swoofChildren: Object.create(null),
     gotoAndPlay: function (f) {
       var s = _spriteHead(this);
       if (!s) return;
@@ -1334,14 +1760,38 @@ function createMovieClip(name) {
       s.frame = Math.max((s.frame | 0) - 1, 0);
       this.currentFrame = (s.frame | 0) + 1;
     },
-    removeMovieClip: function () {},
-    swapDepths: function () {},
-    getDepth: function () { return 0; },
-    hitTest: function () { return false; },
+    removeMovieClip: function () { _removeMovieClipImpl(this); },
+    swapDepths: function (other) {
+      var d = this._swoofDepth | 0;
+      if (typeof other === 'number') {
+        this._swoofDepth = other | 0;
+        return;
+      }
+      if (!other) return;
+      var od = other._swoofDepth | 0;
+      this._swoofDepth = od;
+      other._swoofDepth = d;
+    },
+    getDepth: function () { return this._swoofDepth | 0; },
+    hitTest: function (a, b, c) { return _hitTestImpl(this, a, b, c); },
     getBytesLoaded: function () { return 1; },
     getBytesTotal: function () { return 1; },
-    getNextHighestDepth: function () { return 0; },
+    getNextHighestDepth: function () {
+      var max = 0;
+      if (this._swoofChildren) {
+        for (var d in this._swoofChildren) {
+          var n = d | 0;
+          if (n >= max) max = n + 1;
+        }
+      }
+      return max;
+    },
     loadMovie: function () {},
+    addProperty: Avm1MovieClip.prototype.addProperty,
+    createClassObject: Avm1MovieClip.prototype.createClassObject,
+    createObject: Avm1MovieClip.prototype.createObject,
+    localToGlobal: function (pt) { return _localToGlobalImpl(this, pt); },
+    globalToLocal: function (pt) { return _globalToLocalImpl(this, pt); },
     toString: function () {
       try { return '[movieclip ' + String(this.name || '') + ']'; }
       catch (_) { return '[movieclip]'; }
@@ -1352,11 +1802,8 @@ function createMovieClip(name) {
       try { return '[movieclip ' + String(this.name || '') + ']'; }
       catch (_) { return '[movieclip]'; }
     },
-    attachMovie: function (id, newName) {
-      var child = createMovieClip(newName || String(id));
-      child.parent = this;
-      this[newName || id] = child;
-      return child;
+    attachMovie: function (id, newName, depth, initObj) {
+      return _attachMovieImpl(this, id, newName, depth, initObj);
     },
     // Flash: createEmptyMovieClip(instanceName, depth). Some games pass (depth, name).
     createEmptyMovieClip: function (a, b) {
@@ -1364,7 +1811,10 @@ function createMovieClip(name) {
       if (typeof a === 'number' && typeof b === 'string') { n = b; d = a; }
       var child = createMovieClip(String(n));
       child.parent = this;
+      child._swoofDepth = d | 0;
       this[n] = child;
+      if (!this._swoofChildren) this._swoofChildren = Object.create(null);
+      this._swoofChildren[d | 0] = child;
       return child;
     },
   };
@@ -1388,7 +1838,11 @@ function createMovieClip(name) {
       return undefined;
     },
     set: function (t, p, v) {
-      t[_normProp(p)] = v;
+      var key = _normProp(p);
+      t[key] = v;
+      if (key === 'x' || key === 'y' || key === 'rotation' || key === 'scaleX' || key === 'scaleY') {
+        t._swoofLiveTransform = true;
+      }
       return true;
     },
     has: function (t, p) { return _normProp(p) in t; },
@@ -1409,8 +1863,12 @@ function _member(obj, prop) {
     if (typeof prop === 'string' && Object.prototype.hasOwnProperty.call(CLIP_DEFAULTS, prop)) {
       return CLIP_DEFAULTS[prop];
     }
-    if (!_canVivify(String(prop))) return undefined;
-    return createMovieClip(String(prop || 'clip'));
+    return undefined;
+  }
+  // Never vivify on _global / plain packages — AS2 mx.core.* must stay plain objects
+  if (obj === globals || obj === globals.mx || obj === globals.flash) {
+    if (Object.prototype.hasOwnProperty.call(obj, prop)) return obj[prop];
+    return obj[prop];
   }
   if (Object.prototype.hasOwnProperty.call(obj, prop) || prop in obj) {
     var cur = obj[prop];
@@ -1701,6 +2159,17 @@ function _own(obj, name) {
 function _scope(name) {
   if (typeof name !== 'string') return name;
   name = _normProp(name);
+  // Dotted package / class paths: mx.core.UIObject → globals.mx.core.UIObject
+  if (name.indexOf('.') >= 0) {
+    var parts = name.split('.');
+    var o = _scope.call(this, parts[0]);
+    for (var i = 1; i < parts.length; i++) {
+      if (o == null) return undefined;
+      o = o[parts[i]];
+    }
+    return o;
+  }
+  if (name === 'mx' || name === 'flash') return _pkg(name);
   var v;
   if (this) {
     v = this[name];
@@ -1712,12 +2181,28 @@ function _scope(name) {
     if (typeof v === 'function') return v;
     if (Object.prototype.hasOwnProperty.call(root, name)) return v;
   }
-  if (name in globals) return globals[name];
+  if (Object.prototype.hasOwnProperty.call(globals, name) || name in globals) return globals[name];
   return undefined;
 }
 
 function _setScope(name, value) {
   name = _normProp(name);
+  if (typeof name === 'string' && name.indexOf('.') >= 0) {
+    var parts = name.split('.');
+    var o = _scope.call(this, parts[0]);
+    if (o == null && (parts[0] === 'mx' || parts[0] === 'flash')) o = _pkg(parts[0]);
+    for (var i = 1; i < parts.length - 1; i++) {
+      if (o[parts[i]] == null || typeof o[parts[i]] !== 'object') o[parts[i]] = {};
+      o = o[parts[i]];
+    }
+    o[parts[parts.length - 1]] = value;
+    return;
+  }
+  if (name === 'mx' || name === 'flash') { globals[name] = value; return; }
+  // Class constructors assigned at timeline scope → also publish on _global
+  if (typeof value === 'function') {
+    try { globals[name] = value; } catch (_) {}
+  }
   if (this) { this[name] = value; return; }
   root[name] = value;
 }
@@ -1777,9 +2262,27 @@ const JS_RESERVED = new Set([
 /** Well-known AS2 / JS globals that should stay bare, not this.Math */
 const AVM1_GLOBALS = new Set([
   'Math', 'String', 'Array', 'Object', 'Number', 'Boolean', 'Date', 'int', 'uint',
-  'flash', 'Key', 'Mouse', 'Stage', 'System', 'SharedObject', 'TextField', 'MovieClip',
-  'Sound', 'XML', 'LoadVars', 'Color', 'AsBroadcaster',
+  'Key', 'Mouse', 'Stage', 'System', 'SharedObject', 'TextField', 'MovieClip',
+  'Sound', 'XML', 'LoadVars', 'Color', 'AsBroadcaster', 'Selection', 'TextFormat',
+  'ASSetPropFlags', 'ASnative', 'ASconstructor',
 ]);
+
+/** Top-level AS2 packages — always resolve via _global, never vivify as clips */
+const AVM1_PACKAGES = new Set(['mx', 'flash']);
+
+/** Expressions safe to Dup without materializing to a temp */
+function _isSimpleStackExpr(v) {
+  if (!v || typeof v !== 'string') return false;
+  const s = v.trim();
+  if (/^(?:null|undefined|true|false|-?\d+(?:\.\d+)?)$/.test(s)) return true;
+  if (/^[_a-zA-Z$][\w$]*$/.test(s)) return true;
+  if (/^_registers\[\d+\]$/.test(s)) return true;
+  if (/^_r\d+$/.test(s) || /^_t\d+$/.test(s) || /^_s\d+$/.test(s)) return true;
+  if (parseStringLiteral(s) != null) return true;
+  // this.foo.bar — property path only (no calls / new)
+  if (/^(?:this|root|globals)(?:\.[a-zA-Z_$][\w$]*)*$/.test(s)) return true;
+  return false;
+}
 
 /** AS1 GetProperty / SetProperty numeric indices → browser JS clip fields */
 const PROP_INDEX = {

@@ -263,7 +263,18 @@ function decodeTagInner(raw, doc, diagnostics) {
       return { type: 'VideoFrame', streamId: r.readUI16(), frameNum: r.readUI16(), rawData: raw.data.slice(4) };
 
     // --- Misc ---
-    case TAG.ExportAssets:
+    case TAG.ExportAssets: {
+      // UI16 count, then (UI16 id, STRING name)* — linkage names for attachMovie
+      const count = r.readUI16();
+      /** @type {{ id: number, name: string }[]} */
+      const assets = [];
+      for (let i = 0; i < count; i++) {
+        const id = r.readUI16();
+        const name = r.readString();
+        assets.push({ id, name });
+      }
+      return { type: 'ExportAssets', assets };
+    }
     case TAG.ImportAssets:
     case TAG.ImportAssets2:
       return { type: 'Assets', code: raw.code, rawData: raw.data };

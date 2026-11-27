@@ -7,7 +7,7 @@ import { mkdirSync, writeFileSync, rmSync } from 'fs';
 import { basename, join } from 'path';
 import { encodeBitmap, encodeSound } from './asset-encoder.js';
 import { SWFLIB_SOURCE } from '../runtime/index.js';
-import { buildDisplayList, buildSymbolClasses } from '../transpiler/timeline/display-list.js';
+import { buildDisplayList, buildSymbolClasses, buildExportAssets } from '../transpiler/timeline/display-list.js';
 import { generateTimelineEngine } from '../transpiler/timeline/timeline-codegen.js';
 
 /** @import { DiagnosticsCollector } from '../util/diagnostics.js' */
@@ -139,6 +139,7 @@ export function emit(input, swfPath, outputDir, diagnostics, opts = {}) {
 
   const displayList = buildDisplayList(tags, symbolTable, diagnostics);
   const symbolClasses = buildSymbolClasses(tags);
+  const exportAssets = buildExportAssets(tags);
   const timelineJs = generateTimelineEngine(displayList, {
     frameRate,
     frameCount,
@@ -160,6 +161,7 @@ export function emit(input, swfPath, outputDir, diagnostics, opts = {}) {
     actionScriptJs: actionScript.fullJs || '',
     timelineJs,
     symbolClasses,
+    exportAssets,
   });
 
   const htmlPath = join(bundleDir, 'index.html');
@@ -283,10 +285,12 @@ function buildBundleJs(opts) {
     actionScriptJs,
     timelineJs,
     symbolClasses = [],
+    exportAssets = [],
   } = opts;
 
   const manifestLiteral = JSON.stringify(assetManifest, null, 2);
   const symbolsLiteral = JSON.stringify(symbolClasses);
+  const exportLiteral = JSON.stringify(exportAssets);
   const asBlock = actionScriptJs && actionScriptJs.trim()
     ? actionScriptJs
     : '  /* no ActionScript in this SWF */';
@@ -305,6 +309,7 @@ function buildBundleJs(opts) {
   var FRAME_RATE = ${JSON.stringify(frameRate)};
   var BACKGROUND = ${JSON.stringify(backgroundColor)};
   var SYMBOL_CLASSES = ${symbolsLiteral};
+  var EXPORT_ASSETS = ${exportLiteral};
 
   var ASSETS = ${manifestLiteral};
 

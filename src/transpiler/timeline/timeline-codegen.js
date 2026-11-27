@@ -473,17 +473,42 @@ export function generateTimelineEngine(displayList, opts) {
     return null;
   }
 
-  function applyPlaceMatrix(clip, matrix) {
+  function applyPlaceMatrix(clip, matrix, force) {
     if (!clip) return;
+    // After scripts have moved a clip, do not clobber live x/y from PlaceObject every tick.
+    if (!force && clip._swoofLiveTransform) return;
     var m = matrix || identityMatrix();
     clip.x = (m.tx || 0) / 20;
     clip.y = (m.ty || 0) / 20;
-    // Approximate scale/rotation for AS that reads them; drawing still uses PlaceObject matrices.
+    // AVM1 scale is 100-based; PlaceObject matrix is canvas units.
     var sx = Math.sqrt((m.a || 0) * (m.a || 0) + (m.b || 0) * (m.b || 0));
     var sy = Math.sqrt((m.c || 0) * (m.c || 0) + (m.d || 0) * (m.d || 0));
-    if (sx) clip.scaleX = sx;
-    if (sy) clip.scaleY = sy;
+    if (sx) clip.scaleX = sx * 100;
+    if (sy) clip.scaleY = sy * 100;
     if (sx) clip.rotation = Math.atan2(m.b || 0, m.a || 0) * 180 / Math.PI;
+  }
+
+  /** Write scripted clip transforms back into the PlaceObject matrix used for painting. */
+  function writeBackClipMatrix(entry, clip) {
+    if (!entry || !clip) return;
+    var rot = ((+clip.rotation || 0) * Math.PI) / 180;
+    var sx = (+clip.scaleX || 100) / 100;
+    var sy = (+clip.scaleY || 100) / 100;
+    // Detect live transforms: any script write sets _swoofLiveTransform via Proxy set — also
+    // treat deviation from the place matrix as live.
+    var m = entry.matrix || identityMatrix();
+    var px = (m.tx || 0) / 20, py = (m.ty || 0) / 20;
+    if (!clip._swoofLiveTransform) {
+      if (Math.abs((+clip.x || 0) - px) > 0.01 || Math.abs((+clip.y || 0) - py) > 0.01) {
+        clip._swoofLiveTransform = true;
+      }
+    }
+    if (!clip._swoofLiveTransform && clip._swoofDisplayDepth == null) return;
+    var cos = Math.cos(rot), sin = Math.sin(rot);
+    entry.matrix = {
+      a: cos * sx, b: sin * sx, c: -sin * sy, d: cos * sy,
+      tx: (+clip.x || 0) * 20, ty: (+clip.y || 0) * 20
+    };
   }
 
   function makePlainClip(info) {
@@ -699,7 +724,12 @@ export function generateTimelineEngine(displayList, opts) {
       } else if (typeof clip.gotoAndStop !== 'function' || typeof clip.play !== 'function') {
         attachTimelineMethods(clip, e.characterId);
       }
-      applyPlaceMatrix(clip, e.matrix);
+      if (!clip._swoofBoundPlace) {
+        applyPlaceMatrix(clip, e.matrix, true);
+        clip._swoofBoundPlace = true;
+      } else {
+        writeBackClipMatrix(e, clip);
+      }
       clip._swoofDepth = depths[i];
       clip._swoofCharacterId = e.characterId;
       if (info && info.type === 'text') {
@@ -729,11 +759,17 @@ export function generateTimelineEngine(displayList, opts) {
   function instanceDrawState(entry) {
     var vis = true;
     var alpha = 1;
+    var clip = entry && entry._clip;
     var main = (typeof window !== 'undefined' && window.__swoof && window.__swoof.main) || null;
-    if (entry && entry.name && main && main[entry.name]) {
-      var inst = main[entry.name];
-      if (inst.visible === false) vis = false;
-      if (inst.alpha != null) alpha = +inst.alpha;
+    if (!clip && entry && entry.name && main && main[entry.name]) clip = main[entry.name];
+    if (clip) {
+      writeBackClipMatrix(entry, clip);
+      if (clip.visible === false) vis = false;
+      // AVM1 alpha is 0–100; canvas wants 0–1
+      if (clip.alpha != null) {
+        var a = +clip.alpha;
+        alpha = a > 1 ? a / 100 : a;
+      }
     }
     return { visible: vis, alpha: alpha };
   }
@@ -825,12 +861,12 @@ export function generateTimelineEngine(displayList, opts) {
         '  scene ' + ((timeline.frame | 0) + 1) + '/' + FRAME_COUNT +
         (label ? (' \"' + label + '\"') : '') +
         (timeline.playing ? ' play' : ' stop') +
-        '  shapes ' + shapes +
-        '  bitmaps ' + bitmaps +
-        (bmpFills ? ('  bmpFills ' + bmpFills) : '') +
+        '  draws ' + shapes +
+        '  bmp ' + bitmaps +
+        (bmpFills ? ('  bmpFill ' + bmpFills) : '') +
         '  stageKids ' + stageKids +
         (hudN ? ('  hud ' + hudN) : '') +
-        (other ? ('  other ' + other) : ''),
+        (other ? ('  miss ' + other) : ''),
       8,
       11
     );

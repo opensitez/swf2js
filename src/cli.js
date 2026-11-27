@@ -4,7 +4,8 @@
  * Usage: swoof [options] <file.swf> ...
  */
 
-import { readFileSync } from 'fs';
+import { readFileSync, globSync, existsSync, statSync } from 'fs';
+import { dirname, resolve, isAbsolute } from 'path';
 import { parse } from './parser/swf-parser.js';
 import { decode } from './decoder/tag-decoder.js';
 import { prettyPrint } from './pretty-printer/pretty-printer.js';
@@ -29,12 +30,13 @@ if (args.includes('--version') || args.includes('-v')) {
 }
 
 const opts = {
-  outputDir: process.cwd(),
+  /** @type {string|null} null = place each bundle beside its SWF */
+  outputDir: null,
   verbose: false,
   warnUnknown: false,
   inspect: false,       // --inspect: pretty-print parse output instead of transpiling
   actionscript: false,  // --actionscript: print transpiled ActionScript JS to stdout
-  inputFiles: [],
+  inputPatterns: [],
 };
 
 for (let i = 0; i < args.length; i++) {
@@ -49,12 +51,18 @@ for (let i = 0; i < args.length; i++) {
   } else if (args[i] === '--actionscript') {
     opts.actionscript = true;
   } else if (!args[i].startsWith('--')) {
-    opts.inputFiles.push(args[i]);
+    opts.inputPatterns.push(args[i]);
   }
 }
 
-if (opts.inputFiles.length === 0) {
+if (opts.inputPatterns.length === 0) {
   process.stderr.write('swoof: no input files specified\n');
+  process.exit(1);
+}
+
+const inputFiles = expandInputs(opts.inputPatterns);
+if (inputFiles.length === 0) {
+  process.stderr.write(`swoof: no files matched: ${opts.inputPatterns.join(' ')}\n`);
   process.exit(1);
 }
 
@@ -65,7 +73,7 @@ let anyFailed = false;
 /** @type {Set<string>} */
 const usedBundleNames = new Set();
 
-for (const filePath of opts.inputFiles) {
+for (const filePath of inputFiles) {
   try {
     logger.verboseLog(`Processing ${filePath}`);
     const bytes = new Uint8Array(readFileSync(filePath));
@@ -108,7 +116,11 @@ for (const filePath of opts.inputFiles) {
       continue;
     }
 
-    // Full pipeline: emit runnable folder <outputDir>/<basename>/
+    // Default: bundle folder next to the SWF. -o overrides the parent directory.
+    const outParent = opts.outputDir != null
+      ? opts.outputDir
+      : dirname(resolve(filePath));
+
     const result = emit(
       {
         header: doc.header,
@@ -118,7 +130,7 @@ for (const filePath of opts.inputFiles) {
         backgroundColor: backgroundFromTags(tags),
       },
       filePath,
-      opts.outputDir,
+      outParent,
       diag,
       { usedNames: usedBundleNames }
     );
@@ -145,18 +157,60 @@ for (const filePath of opts.inputFiles) {
 
 process.exit(anyFailed ? 1 : 0);
 
+/**
+ * Expand CLI inputs: literal paths plus glob patterns (e.g. Swf/*.swf).
+ * Shell may already expand globs; we still expand so quoted patterns work.
+ * @param {string[]} patterns
+ * @returns {string[]}
+ */
+function expandInputs(patterns) {
+  /** @type {string[]} */
+  const out = [];
+  for (const pattern of patterns) {
+    if (!/[*?[{]/.test(pattern)) {
+      out.push(pattern);
+      continue;
+    }
+    let matches = [];
+    try {
+      matches = globSync(pattern, { windowsPathsNoEscape: true });
+    } catch {
+      matches = [];
+    }
+    // Also try cwd-relative if pattern was absolute-looking miss
+    if (matches.length === 0 && !isAbsolute(pattern)) {
+      try {
+        matches = globSync(pattern, { cwd: process.cwd(), windowsPathsNoEscape: true });
+      } catch {
+        matches = [];
+      }
+    }
+    for (const m of matches) {
+      try {
+        if (existsSync(m) && statSync(m).isFile()) out.push(m);
+      } catch {
+        /* skip */
+      }
+    }
+  }
+  // De-dupe while preserving order (shell + our expand can overlap)
+  return [...new Set(out)];
+}
+
 function printUsage() {
   process.stdout.write(`
 swoof ${VERSION} — SWF-to-browser transpiler
 
 Usage:
   swoof [options] <file.swf> [file.swf ...]
+  swoof [options] <glob>            e.g. Swf/*.swf
 
-By default each SWF writes a folder named after the file (without .swf):
-  swoof game.swf          → ./game/index.html + bundle.js + assets/
+By default each SWF writes a folder next to that file (same directory):
+  swoof games/aow2.swf     → games/aow2/index.html + bundle.js + assets/
+  swoof Swf/*.swf          → Swf/<name>/ for each match
 
 Options:
-  --output-dir, -o <path>   Parent directory for output folders (default: cwd)
+  --output-dir, -o <path>   Parent directory for output folders (default: beside each SWF)
   --inspect                 Pretty-print parse output instead of emitting
   --actionscript            Print transpiled ActionScript JS to stdout
   --verbose                 Print per-tag diagnostics
@@ -166,6 +220,7 @@ Options:
 
 Examples:
   swoof game.swf
+  swoof Swf/*.swf
   swoof game.swf -o out/
   swoof game.swf --inspect
   swoof game.swf --actionscript

@@ -194,6 +194,28 @@ export function buildSymbolClasses(tags) {
 }
 
 /**
+ * Parse ExportAssets tags → AVM1 attachMovie linkage (name → characterId).
+ * @param {object[]} tags
+ * @returns {{ id: number, name: string }[]}
+ */
+export function buildExportAssets(tags) {
+  /** @type {{ id: number, name: string }[]} */
+  const out = [];
+  const seen = new Set();
+  for (const tag of tags) {
+    if (!tag || tag.type !== 'ExportAssets' || !tag.assets) continue;
+    for (const a of tag.assets) {
+      if (!a || !a.name) continue;
+      const key = a.name + '#' + (a.id | 0);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ id: a.id | 0, name: String(a.name) });
+    }
+  }
+  return out;
+}
+
+/**
  * @param {object} tag
  * @returns {PlaceMutation}
  */
