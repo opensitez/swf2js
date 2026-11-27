@@ -1,0 +1,175 @@
+import { describe, it, expect } from 'vitest';
+import * as acorn from 'acorn';
+import { readFileSync } from 'fs';
+import { parse } from '../parser/swf-parser.js';
+import { decode } from '../decoder/tag-decoder.js';
+import { transpileAvm1, AVM1_RUNTIME_STUB } from '../transpiler/avm1/avm1-transpiler.js';
+import { transpileAvm2, AVM2_RUNTIME_STUB } from '../transpiler/avm2/avm2-transpiler.js';
+import { transpileActionScript } from '../transpiler/actionscript.js';
+import { DiagnosticsCollector } from '../util/diagnostics.js';
+
+/** Build a minimal ABC buffer with 1 class, 1 method body, and 1 script. */
+function buildMinimalAbc(codeBytes, { superName = 'Sprite', localCount = 2 } = {}) {
+  const bytes = [];
+  const u16 = (v) => bytes.push(v & 0xFF, (v >> 8) & 0xFF);
+  const u30 = (v) => {
+    let n = v >>> 0;
+    while (n >= 0x80) {
+      bytes.push((n & 0x7F) | 0x80);
+      n >>>= 7;
+    }
+    bytes.push(n);
+  };
+  const str = (s) => {
+    const enc = new TextEncoder().encode(s);
+    u30(enc.length);
+    for (const b of enc) bytes.push(b);
+  };
+
+  u16(16); u16(46); // minor 16, major 46
+  u30(0); // ints
+  u30(0); // uints
+  u30(0); // doubles
+
+  // strings: 1="", 2="TestClass", 3=superName, 4="foo"
+  u30(5);
+  str('');
+  str('TestClass');
+  str(superName);
+  str('foo');
+
+  // namespaces: 1=PackageNamespace("")
+  u30(2);
+  bytes.push(0x16); u30(1);
+
+  // nsSets
+  u30(0);
+
+  // multinames: 1=TestClass, 2=superName, 3=foo
+  u30(4);
+  bytes.push(0x07); u30(1); u30(2);
+  bytes.push(0x07); u30(1); u30(3);
+  bytes.push(0x07); u30(1); u30(4);
+
+  // methods: 0=iinit, 1=cinit, 2=scriptInit
+  u30(3);
+  for (let m = 0; m < 3; m++) {
+    u30(0); u30(0); u30(0); bytes.push(0);
+  }
+
+  // metadata
+  u30(0);
+
+  // classes: 1
+  u30(1);
+  // instance 0
+  u30(1); // nameIndex TestClass
+  u30(2); // superNameIndex
+  bytes.push(0); // flags
+  u30(0); // ifaceCount
+  u30(0); // iinit
+  u30(1); // 1 slot trait
+  u30(3); bytes.push(0x00); u30(1); u30(0); u30(0);
+  // class 0
+  u30(1); // cinit
+  u30(0); // traits
+
+  // scripts: 1
+  u30(1);
+  u30(2); u30(0);
+
+  // method bodies: 1 (for method 0)
+  u30(1);
+  u30(0); // methodIndex
+  u30(4); // maxStack
+  u30(localCount);
+  u30(1); u30(3); // scopeDepth
+  u30(codeBytes.length);
+  for (const b of codeBytes) bytes.push(b);
+  u30(0); // exceptions
+  u30(0); // traits
+
+  return new Uint8Array(bytes);
+}
+
+describe('AVM2 transpiler', () => {
+  it('skips dead obfuscated bytes behind unconditional jump and opaque predicates', () => {
+    // getlocal0; jump +5 over [newarray 202670078]; pushtrue; iftrue +4 over [newobject 999999]; returnvoid
+    const code = [
+      0xD0,
+      0x10, 0x05, 0x00, 0x00,
+      0x56, 0xFE, 0xFF, 0xFF, 0x0F, // dead obfuscated newarray with huge u30
+      0x26,                         // pushtrue
+      0x11, 0x04, 0x00, 0x00,       // opaque iftrue +4
+      0x55, 0xFF, 0xFF, 0x3F,       // dead obfuscated newobject
+      0x47,                         // returnvoid
+    ];
+    const abcData = buildMinimalAbc(code);
+    const diag = new DiagnosticsCollector();
+    const js = transpileAvm2(abcData, diag);
+
+    expect(diag.errors()).toHaveLength(0);
+    expect(diag.warnings()).toHaveLength(0);
+    expect(js).toContain('class TestClass extends Sprite');
+    expect(js).toContain('this.foo = undefined;');
+    expect(() => acorn.parse(AVM2_RUNTIME_STUB + '\n' + js, { ecmaVersion: 2020 })).not.toThrow();
+  });
+
+  it('decodes pushshort as u30 and produces valid ES2020', () => {
+    // pushshort 300 (u30: 0xAC 0x02), returnvalue
+    const code = [0x25, 0xAC, 0x02, 0x48];
+    const abcData = buildMinimalAbc(code, { superName: 'Object' });
+    const diag = new DiagnosticsCollector();
+    const js = transpileAvm2(abcData, diag);
+
+    expect(diag.warnings()).toHaveLength(0);
+    expect(js).toContain('return 300;');
+    expect(() => acorn.parse(AVM2_RUNTIME_STUB + '\n' + js, { ecmaVersion: 2020 })).not.toThrow();
+  });
+
+  it('transpiles raze-2.swf AVM2 without timeout and produces valid ES2020', async () => {
+    const bytes = new Uint8Array(readFileSync('Swf/raze-2.swf'));
+    const diag = new DiagnosticsCollector();
+    const { doc } = await parse(bytes, diag);
+    const { tags } = decode(doc, diag);
+    const result = transpileActionScript(tags, diag);
+
+    expect(diag.errors()).toHaveLength(0);
+    expect(result.avm2Blocks.length).toBe(2);
+    expect(() => acorn.parse(result.fullJs, { ecmaVersion: 2020 })).not.toThrow();
+  });
+});
+
+describe('AVM1 transpiler', () => {
+  it('supports StoreRegister, Increment, Decrement, Jump, and valid ES2020 output', () => {
+    // Push 41; StoreRegister 1; Increment; Pop; Jump +0; End
+    const bytecode = new Uint8Array([
+      0x96, 0x05, 0x00, 0x07, 41, 0, 0, 0, // Push int 41
+      0x87, 0x01, 0x00, 0x01,              // StoreRegister 1
+      0x50,                                // Increment
+      0x17,                                // Pop
+      0x99, 0x02, 0x00, 0x00, 0x00,        // Jump +0
+      0x00,                                // End
+    ]);
+    const diag = new DiagnosticsCollector();
+    const js = transpileAvm1(bytecode, diag);
+
+    expect(diag.warnings()).toHaveLength(0);
+    expect(js).toContain('_registers[1] = 41;');
+    expect(js).toContain('(Number(41) + 1);');
+    const wrapped = `${AVM1_RUNTIME_STUB}\n(function(_this) {\nvar _registers = new Array(4);\n${js}\n})({});`;
+    expect(() => acorn.parse(wrapped, { ecmaVersion: 2020 })).not.toThrow();
+  });
+
+  it('transpiles age-of-war.swf AVM1 scripts cleanly', async () => {
+    const bytes = new Uint8Array(readFileSync('Swf/age-of-war.swf'));
+    const diag = new DiagnosticsCollector();
+    const { doc } = await parse(bytes, diag);
+    const { tags } = decode(doc, diag);
+    const result = transpileActionScript(tags, diag);
+
+    expect(diag.errors()).toHaveLength(0);
+    expect(result.avm1Scripts.length).toBeGreaterThan(0);
+    expect(() => acorn.parse(result.fullJs, { ecmaVersion: 2020 })).not.toThrow();
+  });
+});

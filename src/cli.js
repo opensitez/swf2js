@@ -8,6 +8,7 @@ import { readFileSync } from 'fs';
 import { parse } from './parser/swf-parser.js';
 import { decode } from './decoder/tag-decoder.js';
 import { prettyPrint } from './pretty-printer/pretty-printer.js';
+import { transpileActionScript } from './transpiler/actionscript.js';
 import { DiagnosticsCollector } from './util/diagnostics.js';
 import { Logger } from './util/logger.js';
 
@@ -30,7 +31,8 @@ const opts = {
   outputDir: process.cwd(),
   verbose: false,
   warnUnknown: false,
-  inspect: false,  // --inspect: pretty-print parse output instead of transpiling
+  inspect: false,       // --inspect: pretty-print parse output instead of transpiling
+  actionscript: false,  // --actionscript: print transpiled ActionScript JS to stdout
   inputFiles: [],
 };
 
@@ -43,6 +45,8 @@ for (let i = 0; i < args.length; i++) {
     opts.warnUnknown = true;
   } else if (args[i] === '--inspect') {
     opts.inspect = true;
+  } else if (args[i] === '--actionscript') {
+    opts.actionscript = true;
   } else if (!args[i].startsWith('--')) {
     opts.inputFiles.push(args[i]);
   }
@@ -64,13 +68,18 @@ for (const filePath of opts.inputFiles) {
     const bytes = new Uint8Array(readFileSync(filePath));
     const diag = new DiagnosticsCollector();
 
-    const { doc } = await parse(bytes, diag);
+    let diagIdx = 0;
+    const flushDiags = () => {
+      const all = diag.all();
+      for (; diagIdx < all.length; diagIdx++) {
+        const d = all[diagIdx];
+        if (d.level === 'error') logger.error(`${filePath}: ${d.message}`);
+        else logger.warn(`${filePath}: ${d.message}`);
+      }
+    };
 
-    // Print parse diagnostics
-    for (const d of diag.all()) {
-      if (d.level === 'error') logger.error(`${filePath}: ${d.message}`);
-      else logger.warn(`${filePath}: ${d.message}`);
-    }
+    const { doc } = await parse(bytes, diag);
+    flushDiags();
 
     if (diag.hasErrors()) {
       logger.error(`${filePath}: parse failed — skipping`);
@@ -81,22 +90,32 @@ for (const filePath of opts.inputFiles) {
     if (opts.inspect) {
       // Decode and pretty-print
       const { symbolTable } = decode(doc, diag);
+      flushDiags();
       process.stdout.write(prettyPrint(doc, symbolTable) + '\n');
       logger.verboseLog(`${filePath}: ${doc.tags.length} tags, ${symbolTable.ids().length} characters`);
       continue;
     }
 
-    // Decode
+    // Decode + transpile ActionScript
     const { tags, symbolTable } = decode(doc, diag);
-    for (const d of diag.warnings()) {
-      logger.warn(`${filePath}: ${d.message}`);
-    }
-    for (const d of diag.errors()) {
-      logger.error(`${filePath}: ${d.message}`);
+    const asResult = transpileActionScript(tags, diag);
+    flushDiags();
+
+    if (diag.hasErrors()) {
+      anyFailed = true;
     }
 
+    if (opts.actionscript) {
+      process.stdout.write(asResult.fullJs + '\n');
+      continue;
+    }
+
+    const lineCount = asResult.fullJs ? asResult.fullJs.split('\n').length : 0;
     logger.info(`${filePath}: parsed ${doc.tags.length} tags, ${symbolTable.ids().length} characters defined`);
-    logger.info(`  → transpilation not yet implemented (run --inspect to see parse output)`);
+    logger.info(
+      `  ActionScript: ${asResult.avm1Scripts.length} AVM1 script(s), ${asResult.avm2Blocks.length} AVM2 ABC block(s) (${lineCount} lines JS)`
+    );
+    logger.info(`  → bundle emission not yet implemented (run --inspect or --actionscript to view output)`);
 
   } catch (err) {
     logger.error(`${filePath}: unrecoverable error — ${err.message}`);
@@ -116,6 +135,7 @@ Usage:
 Options:
   --output-dir, -o <path>   Output directory (default: current directory)
   --inspect                 Pretty-print parse output instead of transpiling
+  --actionscript            Print transpiled ActionScript JS output
   --verbose                 Print per-tag diagnostics
   --warn-unknown            Print warnings for unrecognized tags/opcodes
   --version, -v             Print version
