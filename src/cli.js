@@ -1,0 +1,128 @@
+#!/usr/bin/env node
+/**
+ * swoof — SWF-to-browser transpiler CLI
+ * Usage: swoof [options] <file.swf> ...
+ */
+
+import { readFileSync } from 'fs';
+import { parse } from './parser/swf-parser.js';
+import { decode } from './decoder/tag-decoder.js';
+import { prettyPrint } from './pretty-printer/pretty-printer.js';
+import { DiagnosticsCollector } from './util/diagnostics.js';
+import { Logger } from './util/logger.js';
+
+const VERSION = '0.1.0';
+
+// --- Argument parsing ---
+const args = process.argv.slice(2);
+
+if (args.length === 0 || args.includes('--help') || args.includes('-h')) {
+  printUsage();
+  process.exit(0);
+}
+
+if (args.includes('--version') || args.includes('-v')) {
+  process.stdout.write(`swoof ${VERSION}\n`);
+  process.exit(0);
+}
+
+const opts = {
+  outputDir: process.cwd(),
+  verbose: false,
+  warnUnknown: false,
+  inspect: false,  // --inspect: pretty-print parse output instead of transpiling
+  inputFiles: [],
+};
+
+for (let i = 0; i < args.length; i++) {
+  if (args[i] === '--output-dir' || args[i] === '-o') {
+    opts.outputDir = args[++i];
+  } else if (args[i] === '--verbose') {
+    opts.verbose = true;
+  } else if (args[i] === '--warn-unknown') {
+    opts.warnUnknown = true;
+  } else if (args[i] === '--inspect') {
+    opts.inspect = true;
+  } else if (!args[i].startsWith('--')) {
+    opts.inputFiles.push(args[i]);
+  }
+}
+
+if (opts.inputFiles.length === 0) {
+  process.stderr.write('swoof: no input files specified\n');
+  process.exit(1);
+}
+
+const logger = new Logger({ verbose: opts.verbose, warnUnknown: opts.warnUnknown });
+
+// --- Process each file ---
+let anyFailed = false;
+
+for (const filePath of opts.inputFiles) {
+  try {
+    logger.verboseLog(`Processing ${filePath}`);
+    const bytes = new Uint8Array(readFileSync(filePath));
+    const diag = new DiagnosticsCollector();
+
+    const { doc } = await parse(bytes, diag);
+
+    // Print parse diagnostics
+    for (const d of diag.all()) {
+      if (d.level === 'error') logger.error(`${filePath}: ${d.message}`);
+      else logger.warn(`${filePath}: ${d.message}`);
+    }
+
+    if (diag.hasErrors()) {
+      logger.error(`${filePath}: parse failed — skipping`);
+      anyFailed = true;
+      continue;
+    }
+
+    if (opts.inspect) {
+      // Decode and pretty-print
+      const { symbolTable } = decode(doc, diag);
+      process.stdout.write(prettyPrint(doc, symbolTable) + '\n');
+      logger.verboseLog(`${filePath}: ${doc.tags.length} tags, ${symbolTable.ids().length} characters`);
+      continue;
+    }
+
+    // Decode
+    const { tags, symbolTable } = decode(doc, diag);
+    for (const d of diag.warnings()) {
+      logger.warn(`${filePath}: ${d.message}`);
+    }
+    for (const d of diag.errors()) {
+      logger.error(`${filePath}: ${d.message}`);
+    }
+
+    logger.info(`${filePath}: parsed ${doc.tags.length} tags, ${symbolTable.ids().length} characters defined`);
+    logger.info(`  → transpilation not yet implemented (run --inspect to see parse output)`);
+
+  } catch (err) {
+    logger.error(`${filePath}: unrecoverable error — ${err.message}`);
+    anyFailed = true;
+  }
+}
+
+process.exit(anyFailed ? 1 : 0);
+
+function printUsage() {
+  process.stdout.write(`
+swoof ${VERSION} — SWF-to-browser transpiler
+
+Usage:
+  swoof [options] <file.swf> [file.swf ...]
+
+Options:
+  --output-dir, -o <path>   Output directory (default: current directory)
+  --inspect                 Pretty-print parse output instead of transpiling
+  --verbose                 Print per-tag diagnostics
+  --warn-unknown            Print warnings for unrecognized tags/opcodes
+  --version, -v             Print version
+  --help, -h                Print this help
+
+Examples:
+  swoof game.swf --inspect
+  swoof *.swf --output-dir out/
+`.trimStart());
+}
