@@ -1,13 +1,15 @@
 /**
- * swoof swflib — SWF player API shim for browser bundles.
+ * swoof swflib — shared SWF player API for browser bundles.
  *
- * Common, SWF-independent library: geom, display, events, media, ui.
- * Bundles prepend this once before AVM1/AVM2 game code. Game scripts call into
- * these builtins (e.g. `class Color extends ColorTransform`, `Mouse.hide()`).
+ * Standalone file (no imports). Emitted next to bundle.js and loaded first:
+ *   <script src="swflib.js"></script>
+ *   <script src="bundle.js"></script>
  *
- * Keep this file plain browser JS (no import/export) so it can be inlined as-is.
- * The `flash.*` package object below mirrors ActionScript package paths games
- * already resolve (getDefinitionByName); it is not this library's product name.
+ * Provides geom / display / events / media / ui builtins games expect
+ * (ColorTransform, MovieClip, Mouse, …). Game-specific timeline + AS live in bundle.js.
+ *
+ * The `flash.*` package object mirrors ActionScript package paths
+ * (getDefinitionByName); it is not this library's product name.
  */
 (function (global) {
   'use strict';
@@ -206,15 +208,133 @@
     return this._children.indexOf(c) >= 0;
   };
 
+  function cssColor(color, alpha) {
+    var c = (color | 0) >>> 0;
+    var a = alpha == null ? 1 : +alpha;
+    if (!(a >= 0)) a = 1;
+    if (a > 1) a = 1;
+    var r = (c >> 16) & 255;
+    var g = (c >> 8) & 255;
+    var b = c & 255;
+    if (a >= 1) {
+      return '#' + [r, g, b].map(function (v) { return v.toString(16).padStart(2, '0'); }).join('');
+    }
+    return 'rgba(' + r + ',' + g + ',' + b + ',' + a + ')';
+  }
+
+  /** Canvas-backed AS3/AS2 Graphics — records commands, replayed in renderTree. */
+  function Graphics() {
+    this._cmds = [];
+    this._fill = null;
+    this._line = null;
+  }
+  Graphics.prototype.clear = function () {
+    this._cmds = [];
+    this._fill = null;
+    this._line = null;
+  };
+  Graphics.prototype.beginFill = function (color, alpha) {
+    this._fill = { color: cssColor(color, alpha), alpha: alpha == null ? 1 : +alpha };
+    this._cmds.push({ op: 'fill', fill: this._fill });
+  };
+  Graphics.prototype.beginBitmapFill = function (bitmap, matrix, repeat) {
+    this._fill = { bitmap: bitmap, matrix: matrix, repeat: repeat !== false };
+    this._cmds.push({ op: 'fill', fill: this._fill });
+  };
+  Graphics.prototype.endFill = function () {
+    this._cmds.push({ op: 'endFill' });
+    this._fill = null;
+  };
+  Graphics.prototype.lineStyle = function (thickness, color, alpha) {
+    this._line = {
+      width: thickness == null ? 0 : +thickness,
+      color: cssColor(color == null ? 0 : color, alpha),
+    };
+    this._cmds.push({ op: 'lineStyle', line: this._line });
+  };
+  Graphics.prototype.moveTo = function (x, y) { this._cmds.push({ op: 'M', x: +x || 0, y: +y || 0 }); };
+  Graphics.prototype.lineTo = function (x, y) { this._cmds.push({ op: 'L', x: +x || 0, y: +y || 0 }); };
+  Graphics.prototype.curveTo = function (cx, cy, x, y) {
+    this._cmds.push({ op: 'Q', cx: +cx || 0, cy: +cy || 0, x: +x || 0, y: +y || 0 });
+  };
+  Graphics.prototype.drawRect = function (x, y, w, h) {
+    x = +x || 0; y = +y || 0; w = +w || 0; h = +h || 0;
+    this.moveTo(x, y);
+    this.lineTo(x + w, y);
+    this.lineTo(x + w, y + h);
+    this.lineTo(x, y + h);
+    this.lineTo(x, y);
+    this.endFill();
+  };
+  Graphics.prototype.drawCircle = function (x, y, r) {
+    // Approximate with rect for now if needed; prefer path
+    x = +x || 0; y = +y || 0; r = +r || 0;
+    this.moveTo(x + r, y);
+    this.curveTo(x + r, y + r, x, y + r);
+    this.curveTo(x - r, y + r, x - r, y);
+    this.curveTo(x - r, y - r, x, y - r);
+    this.curveTo(x + r, y - r, x + r, y);
+    this.endFill();
+  };
+  Graphics.prototype._paint = function (ctx) {
+    if (!ctx || !this._cmds.length) return;
+    var path = null;
+    var filling = false;
+    var fillStyle = null;
+    var stroking = false;
+    function flush() {
+      if (!path) return;
+      if (filling && fillStyle) {
+        ctx.fillStyle = fillStyle;
+        ctx.fill(path);
+      }
+      if (stroking) ctx.stroke(path);
+      path = null;
+    }
+    for (var i = 0; i < this._cmds.length; i++) {
+      var c = this._cmds[i];
+      if (c.op === 'fill') {
+        flush();
+        filling = true;
+        if (c.fill && c.fill.bitmap) {
+          var bmp = c.fill.bitmap;
+          var img = bmp && (bmp._img || bmp.bitmapData && bmp.bitmapData._img || bmp);
+          if (img && typeof document !== 'undefined') {
+            try {
+              fillStyle = ctx.createPattern(img, c.fill.repeat ? 'repeat' : 'no-repeat') || '#888';
+            } catch (_) { fillStyle = '#888'; }
+          } else fillStyle = '#888';
+        } else {
+          fillStyle = (c.fill && c.fill.color) || '#000';
+        }
+        path = new Path2D();
+      } else if (c.op === 'endFill') {
+        flush();
+        filling = false;
+        fillStyle = null;
+      } else if (c.op === 'lineStyle') {
+        if (c.line && c.line.width > 0) {
+          stroking = true;
+          ctx.strokeStyle = c.line.color;
+          ctx.lineWidth = c.line.width;
+        } else stroking = false;
+      } else if (c.op === 'M') {
+        if (!path) path = new Path2D();
+        path.moveTo(c.x, c.y);
+      } else if (c.op === 'L') {
+        if (!path) path = new Path2D();
+        path.lineTo(c.x, c.y);
+      } else if (c.op === 'Q') {
+        if (!path) path = new Path2D();
+        path.quadraticCurveTo(c.cx, c.cy, c.x, c.y);
+      }
+    }
+    flush();
+  };
+
   function Sprite() {
     DisplayObjectContainer.call(this);
-    this.graphics = {
-      clear: function () {},
-      beginFill: function () {},
-      endFill: function () {},
-      drawRect: function () {},
-      lineStyle: function () {},
-    };
+    this.graphics = new Graphics();
     this.buttonMode = false;
   }
   Sprite.prototype = Object.create(DisplayObjectContainer.prototype);
@@ -257,11 +377,14 @@
     this.height = h || 0;
     this.transparent = transparent !== false;
     this.rect = new Rectangle(0, 0, this.width, this.height);
+    this._img = null;
   }
   BitmapData.prototype.clone = function () {
-    return new BitmapData(this.width, this.height, this.transparent);
+    var b = new BitmapData(this.width, this.height, this.transparent);
+    b._img = this._img;
+    return b;
   };
-  BitmapData.prototype.dispose = function () {};
+  BitmapData.prototype.dispose = function () { this._img = null; };
   BitmapData.prototype.fillRect = function () {};
   BitmapData.prototype.copyPixels = function () {};
   BitmapData.prototype.colorTransform = function () {};
@@ -269,17 +392,70 @@
   BitmapData.prototype.setPixel = function () {};
   BitmapData.prototype.draw = function () {};
 
+  /** DisplayObject wrapping a loaded HTMLImage / BitmapData. */
+  function Bitmap(bitmapData) {
+    DisplayObject.call(this);
+    this.bitmapData = bitmapData || null;
+    this.smoothing = true;
+    if (bitmapData) {
+      this.width = bitmapData.width || 0;
+      this.height = bitmapData.height || 0;
+    }
+  }
+  Bitmap.prototype = Object.create(DisplayObject.prototype);
+  Bitmap.prototype.constructor = Bitmap;
+
   // ---- media / filters / ui / system ----
   function Sound() {
     EventDispatcher.call(this);
     this.length = 0;
     this.url = null;
+    this._id = null;
+    this._channel = null;
   }
   Sound.prototype = Object.create(EventDispatcher.prototype);
   Sound.prototype.constructor = Sound;
   Sound.prototype.load = function () {};
-  Sound.prototype.play = function () { return { stop: function () {}, close: function () {} }; };
-  Sound.prototype.close = function () {};
+  /** AS2: attachSound(id) then start(). id is library linkage / character id. */
+  Sound.prototype.attachSound = function (id) {
+    this._id = id;
+  };
+  Sound.prototype.start = function (secondsOffset, loops) {
+    return this.play(secondsOffset, loops);
+  };
+  Sound.prototype.play = function (startTime, loops) {
+    var id = this._id;
+    var loaded = (typeof global !== 'undefined' && global.__swoof && global.__swoof.loaded) || null;
+    var src = null;
+    if (loaded && id != null && loaded[id]) src = loaded[id];
+    if (!src && loaded && this.url) {
+      // ignore
+    }
+    if (!src || typeof Audio === 'undefined') {
+      return { stop: function () {}, close: function () {} };
+    }
+    try {
+      var a = src.cloneNode ? src.cloneNode(true) : new Audio(src.src || src);
+      a.loop = (loops | 0) > 1;
+      if (startTime) a.currentTime = +startTime || 0;
+      var p = a.play();
+      if (p && p.catch) p.catch(function () {});
+      this._channel = a;
+      return {
+        stop: function () { try { a.pause(); } catch (_) {} },
+        close: function () { try { a.pause(); } catch (_) {} },
+      };
+    } catch (_) {
+      return { stop: function () {}, close: function () {} };
+    }
+  };
+  Sound.prototype.stop = function () {
+    if (this._channel) {
+      try { this._channel.pause(); } catch (_) {}
+      this._channel = null;
+    }
+  };
+  Sound.prototype.close = function () { this.stop(); };
 
   function BitmapFilter() {}
   BitmapFilter.prototype.clone = function () { return new BitmapFilter(); };

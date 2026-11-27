@@ -26,8 +26,12 @@ export function decode(doc, diagnostics) {
       const decoded = decodeTag(rawTag, doc, diagnostics);
       tags.push(decoded);
 
-      // Register character-definition tags in the SymbolTable
-      if (decoded && decoded.characterId !== undefined && decoded.type !== 'Unknown') {
+      // Register only character-definition tags (never PlaceObject / control tags)
+      if (
+        decoded &&
+        decoded.characterId !== undefined &&
+        CHARACTER_TYPES.has(decoded.type)
+      ) {
         symbolTable.set(decoded.characterId, decoded);
       }
     } catch (err) {
@@ -43,14 +47,31 @@ export function decode(doc, diagnostics) {
   return { tags, symbolTable };
 }
 
+/** Tag types that define reusable characters (eligible for SymbolTable). */
+const CHARACTER_TYPES = new Set([
+  'Shape', 'MorphShape', 'Bitmap', 'Sound', 'Sprite', 'Font',
+  'Text', 'EditText', 'Button', 'VideoStream',
+]);
+
+/**
+ * Decode a single raw tag (used for root tags and Sprite children).
+ * @param {RawTag} raw
+ * @param {SwfDocument|null} [doc]
+ * @param {DiagnosticsCollector|null} [diagnostics]
+ * @returns {object}
+ */
+export function decodeTag(raw, doc = null, diagnostics = null) {
+  return decodeTagInner(raw, doc, diagnostics);
+}
+
 /**
  * Dispatch a single RawTag to its typed decoder.
  * @param {RawTag} raw
- * @param {SwfDocument} doc
- * @param {DiagnosticsCollector} diagnostics
+ * @param {SwfDocument|null} doc
+ * @param {DiagnosticsCollector|null} diagnostics
  * @returns {object}
  */
-function decodeTag(raw, doc, diagnostics) {
+function decodeTagInner(raw, doc, diagnostics) {
   const r = new BitReader(raw.data);
 
   switch (raw.code) {

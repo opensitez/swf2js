@@ -6,7 +6,6 @@
 
 import { TAG } from '../decoder/tag-types.js';
 import { BitReader } from '../parser/bit-reader.js';
-import { SWFLIB_SOURCE } from '../runtime/index.js';
 import { transpileAvm1WithMeta, AVM1_RUNTIME_STUB } from './avm1/avm1-transpiler.js';
 import { transpileAvm2, AVM2_RUNTIME_STUB } from './avm2/avm2-transpiler.js';
 
@@ -18,6 +17,7 @@ import { transpileAvm2, AVM2_RUNTIME_STUB } from './avm2/avm2-transpiler.js';
  * @property {Array<{ name: string, flags: number, jsSource: string }>} avm2Blocks
  * @property {string[]} jsFragments
  * @property {string} fullJs
+ * @property {boolean} needsSwflib - true when bundle should load swflib.js
  */
 
 /**
@@ -50,19 +50,23 @@ export function transpileActionScript(tags, diagnostics, opts = {}) {
       const meta = transpileAvm1WithMeta(tag.bytecode, diagnostics, {
         label: `frame_${frameIndex}`,
       });
-      const wrapped = wrapAvm1Script(`frame ${frameIndex} DoAction`, meta.js, null, meta.seedProps);
+      // Root DoAction runs when the playhead enters this frame — not at load.
+      const wrapped = wrapAvm1Script(`frame ${frameIndex} DoAction`, meta.js, {
+        frameIndex,
+        seedProps: meta.seedProps,
+      });
       avm1Scripts.push({ frameIndex, jsSource: wrapped });
       jsFragments.push(wrapped);
     } else if (tag.type === 'DoInitAction') {
       const meta = transpileAvm1WithMeta(tag.bytecode, diagnostics, {
         label: `sprite_${tag.spriteId}`,
       });
-      const wrapped = wrapAvm1Script(
-        `sprite ${tag.spriteId} DoInitAction`,
-        meta.js,
-        tag.spriteId,
-        meta.seedProps
-      );
+      // DoInitAction (#initclip) runs once at load / first define.
+      const wrapped = wrapAvm1Script(`sprite ${tag.spriteId} DoInitAction`, meta.js, {
+        spriteId: tag.spriteId,
+        seedProps: meta.seedProps,
+        init: true,
+      });
       avm1Scripts.push({ frameIndex, spriteId: tag.spriteId, jsSource: wrapped });
       jsFragments.push(wrapped);
     } else if (tag.type === 'Sprite' && Array.isArray(tag.tags)) {
@@ -74,11 +78,15 @@ export function transpileActionScript(tags, diagnostics, opts = {}) {
           const meta = transpileAvm1WithMeta(raw.data, diagnostics, {
             label: `sprite_${tag.characterId}`,
           });
+          // Nested sprite frame scripts: register for that sprite's playhead (not root load).
           const wrapped = wrapAvm1Script(
             `sprite ${tag.characterId} frame ${spriteFrame} DoAction`,
             meta.js,
-            tag.characterId,
-            meta.seedProps
+            {
+              spriteId: tag.characterId,
+              frameIndex: spriteFrame,
+              seedProps: meta.seedProps,
+            }
           );
           avm1Scripts.push({ frameIndex: spriteFrame, spriteId: tag.characterId, jsSource: wrapped });
           jsFragments.push(wrapped);
@@ -87,12 +95,11 @@ export function transpileActionScript(tags, diagnostics, opts = {}) {
           const meta = transpileAvm1WithMeta(raw.data.slice(2), diagnostics, {
             label: `sprite_${spriteId}`,
           });
-          const wrapped = wrapAvm1Script(
-            `sprite ${spriteId} DoInitAction`,
-            meta.js,
+          const wrapped = wrapAvm1Script(`sprite ${spriteId} DoInitAction`, meta.js, {
             spriteId,
-            meta.seedProps
-          );
+            seedProps: meta.seedProps,
+            init: true,
+          });
           avm1Scripts.push({ frameIndex: spriteFrame, spriteId, jsSource: wrapped });
           jsFragments.push(wrapped);
         } else if (raw.code === TAG.DoABC) {
@@ -118,29 +125,63 @@ export function transpileActionScript(tags, diagnostics, opts = {}) {
     }
   }
 
-  // swflib first (shared player APIs), then AVM1/AVM2 glue, then game scripts
+  // AVM glue + game scripts only — swflib.js is emitted as a separate file by the bundle emitter
   const headerStubs = [];
-  if (avm1Scripts.length > 0 || avm2Blocks.length > 0) headerStubs.push(SWFLIB_SOURCE);
   if (avm1Scripts.length > 0) headerStubs.push(AVM1_RUNTIME_STUB);
   if (avm2Blocks.length > 0) headerStubs.push(AVM2_RUNTIME_STUB);
 
   const fullJs = [...headerStubs, ...jsFragments].join('\n\n');
 
-  return { avm1Scripts, avm2Blocks, jsFragments, fullJs };
+  return {
+    avm1Scripts,
+    avm2Blocks,
+    jsFragments,
+    fullJs,
+    needsSwflib: avm1Scripts.length > 0 || avm2Blocks.length > 0,
+  };
 }
 
 /**
  * @param {string} label
  * @param {string} body
- * @param {number|null|undefined} spriteId
- * @param {string[]} [seedProps]
+ * @param {object} [opts]
+ * @param {number} [opts.frameIndex]
+ * @param {number|null} [opts.spriteId]
+ * @param {string[]} [opts.seedProps]
+ * @param {boolean} [opts.init] - DoInitAction: run once at load
  * @returns {string}
  */
-function wrapAvm1Script(label, body, spriteId, seedProps) {
+function wrapAvm1Script(label, body, opts = {}) {
+  const { frameIndex = 0, spriteId = null, seedProps, init = false } = opts;
   const seedLit =
     seedProps && seedProps.length > 0 ? `, ${JSON.stringify(seedProps.slice(0, 80))}` : '';
-  const mc = spriteId != null ? `_clip(${spriteId}${seedLit})` : `root`;
-  return `/* ${label} */\nrunClipScript(${mc}, function () {\n${indent(body)}\n});`;
+  const fn = `function () {\n${indent(body)}\n}`;
+
+  // Init clips execute immediately when the bundle loads.
+  if (init) {
+    const mc = spriteId != null ? `_clip(${spriteId}${seedLit})` : `root`;
+    return `/* ${label} */\nrunClipScript(${mc}, ${fn});`;
+  }
+
+  // Root timeline: register for playhead enter (FPS keyframe).
+  if (spriteId == null) {
+    return (
+      `/* ${label} */\n` +
+      `(FRAME_SCRIPTS[${frameIndex}] || (FRAME_SCRIPTS[${frameIndex}] = [])).push(${fn});`
+    );
+  }
+
+  // Sprite timeline: register on that character's frame list (run when sprite playhead enters).
+  const seedLine =
+    seedProps && seedProps.length > 0 ? `  _clip(${spriteId}${seedLit});\n` : '';
+  return (
+    `/* ${label} */\n` +
+    `(function () {\n` +
+    `  var _ss = SPRITE_FRAME_SCRIPTS[${spriteId}] || (SPRITE_FRAME_SCRIPTS[${spriteId}] = []);\n` +
+    `  (_ss[${frameIndex}] || (_ss[${frameIndex}] = [])).push(${fn});\n` +
+    seedLine +
+    `})();`
+  );
 }
 
 function indent(src) {

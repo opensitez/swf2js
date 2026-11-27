@@ -6,6 +6,9 @@
 import { mkdirSync, writeFileSync, rmSync } from 'fs';
 import { basename, join } from 'path';
 import { encodeBitmap, encodeSound } from './asset-encoder.js';
+import { SWFLIB_SOURCE } from '../runtime/index.js';
+import { buildDisplayList } from '../transpiler/timeline/display-list.js';
+import { generateTimelineEngine } from '../transpiler/timeline/timeline-codegen.js';
 
 /** @import { DiagnosticsCollector } from '../util/diagnostics.js' */
 /** @import { SymbolTable } from '../decoder/symbol-table.js' */
@@ -134,8 +137,18 @@ export function emit(input, swfPath, outputDir, diagnostics, opts = {}) {
   const frameRate = header.frameRate || 24;
   const frameCount = header.frameCount || 1;
 
+  const displayList = buildDisplayList(tags, symbolTable, diagnostics);
+  const timelineJs = generateTimelineEngine(displayList, {
+    frameRate,
+    frameCount,
+    stageW,
+    stageH,
+    backgroundColor,
+  });
+
   const title = basename(swfPath).replace(/\.swf$/i, '');
-  const html = buildHtml({ title, stageW, stageH, backgroundColor });
+  const needsSwflib = actionScript.needsSwflib !== false; // default on; shared player API
+  const html = buildHtml({ title, stageW, stageH, backgroundColor, includeSwflib: needsSwflib });
   const bundleJs = buildBundleJs({
     stageW,
     stageH,
@@ -144,27 +157,34 @@ export function emit(input, swfPath, outputDir, diagnostics, opts = {}) {
     backgroundColor,
     assetManifest,
     actionScriptJs: actionScript.fullJs || '',
+    timelineJs,
   });
 
   const htmlPath = join(bundleDir, 'index.html');
   const jsPath = join(bundleDir, 'bundle.js');
+  const swflibPath = join(bundleDir, 'swflib.js');
   writeFileSync(htmlPath, html, 'utf8');
   writeFileSync(jsPath, bundleJs, 'utf8');
+  writeFileSync(swflibPath, `${SWFLIB_SOURCE}\n`, 'utf8');
 
   return {
     bundleDir,
     assetCount: assetManifest.filter(a => a.path).length,
     htmlPath,
     jsPath,
+    swflibPath,
   };
 }
 
 /**
- * @param {{ title: string, stageW: number, stageH: number, backgroundColor: string }} opts
+ * @param {{ title: string, stageW: number, stageH: number, backgroundColor: string, includeSwflib?: boolean }} opts
  * @returns {string}
  */
 function buildHtml(opts) {
-  const { title, stageW, stageH, backgroundColor } = opts;
+  const { title, stageW, stageH, backgroundColor, includeSwflib = true } = opts;
+  const scripts = includeSwflib
+    ? `  <script src="swflib.js"></script>\n  <script src="bundle.js"></script>`
+    : `  <script src="bundle.js"></script>`;
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -192,7 +212,7 @@ function buildHtml(opts) {
 </head>
 <body>
   <canvas id="stage" width="${stageW}" height="${stageH}" aria-label="${escapeHtml(title)}"></canvas>
-  <script src="bundle.js"></script>
+${scripts}
 </body>
 </html>
 `;
@@ -207,10 +227,10 @@ function buildBundleJs(opts) {
     stageW,
     stageH,
     frameRate,
-    frameCount,
     backgroundColor,
     assetManifest,
     actionScriptJs,
+    timelineJs,
   } = opts;
 
   const manifestLiteral = JSON.stringify(assetManifest, null, 2);
@@ -218,15 +238,18 @@ function buildBundleJs(opts) {
     ? actionScriptJs
     : '  /* no ActionScript in this SWF */';
 
+  const engine = timelineJs && timelineJs.trim()
+    ? timelineJs
+    : '  var timeline = { frame: 0, play: function () {}, stop: function () {}, render: function () {} };';
+
   // Concatenate AS separately so template literals / ${} inside transpiled JS cannot break emission.
-  const preamble = `/* swoof generated bundle — shapes/timeline are stubs; assets + scripts are real */
+  const preamble = `/* swoof generated bundle — display list + assets + scripts */
 (function () {
   "use strict";
 
   var STAGE_WIDTH = ${stageW};
   var STAGE_HEIGHT = ${stageH};
   var FRAME_RATE = ${JSON.stringify(frameRate)};
-  var FRAME_COUNT = ${frameCount};
   var BACKGROUND = ${JSON.stringify(backgroundColor)};
 
   var ASSETS = ${manifestLiteral};
@@ -272,69 +295,7 @@ function buildBundleJs(opts) {
     return Promise.all(promises);
   }
 
-  // Minimal display-list / timeline stub — real PlaceObject wiring comes later
-  var timeline = {
-    frame: 0,
-    playing: false,
-    _timer: null,
-    play: function () {
-      var self = this;
-      if (self.playing) return;
-      self.playing = true;
-      var interval = Math.max(1, Math.round(1000 / FRAME_RATE));
-      self._timer = setInterval(function () {
-        self.tick();
-      }, interval);
-      self.tick();
-    },
-    stop: function () {
-      this.playing = false;
-      if (this._timer) clearInterval(this._timer);
-      this._timer = null;
-    },
-    tick: function () {
-      this.frame = (this.frame + 1) % Math.max(1, FRAME_COUNT);
-      try {
-        if (typeof _enterFrameAll === "function") _enterFrameAll();
-      } catch (err) {
-        if (typeof console !== "undefined") console.warn("swoof: enterFrame tick", err && err.message ? err.message : err);
-      }
-      try {
-        this.render();
-      } catch (err) {
-        if (typeof console !== "undefined") console.warn("swoof: render", err && err.message ? err.message : err);
-      }
-    },
-    render: function () {
-      if (!ctx) return;
-      ctx.fillStyle = BACKGROUND;
-      ctx.fillRect(0, 0, STAGE_WIDTH, STAGE_HEIGHT);
-
-      // Placeholder: draw loaded bitmaps in a simple grid so assets are visible
-      var x = 0, y = 0, rowH = 0;
-      var pad = 4;
-      for (var i = 0; i < ASSETS.length; i++) {
-        var a = ASSETS[i];
-        if (a.type !== "bitmap") continue;
-        var img = loaded[a.id];
-        if (!img) continue;
-        var w = Math.min(img.naturalWidth || img.width || 64, STAGE_WIDTH);
-        var h = Math.min(img.naturalHeight || img.height || 64, STAGE_HEIGHT);
-        var scale = Math.min(1, 128 / Math.max(w, h));
-        var dw = Math.max(1, Math.round(w * scale));
-        var dh = Math.max(1, Math.round(h * scale));
-        if (x + dw + pad > STAGE_WIDTH) {
-          x = 0;
-          y += rowH + pad;
-          rowH = 0;
-        }
-        if (y + dh > STAGE_HEIGHT) break;
-        ctx.drawImage(img, x, y, dw, dh);
-        x += dw + pad;
-        rowH = Math.max(rowH, dh);
-      }
-    }
-  };
+  ${engine}
 
   // Movie-clip root — AVM1_RUNTIME_STUB reuses this via __swoof_root
   var root = {
@@ -344,8 +305,8 @@ function buildBundleJs(opts) {
     alpha: 100, visible: true, rotation: 0,
     currentFrame: 1, totalFrames: FRAME_COUNT,
     parent: null,
-    gotoAndPlay: function () { timeline.play(); },
-    gotoAndStop: function () { timeline.stop(); },
+    gotoAndPlay: function (f) { timeline.gotoAndPlay(f); },
+    gotoAndStop: function (f) { timeline.gotoAndStop(f); },
     play: function () { timeline.play(); },
     stop: function () { timeline.stop(); },
   };
@@ -360,6 +321,9 @@ function buildBundleJs(opts) {
     assets: ASSETS,
     loaded: loaded,
     timeline: timeline,
+    displayList: displayList,
+    characters: CHARACTERS,
+    frames: FRAMES,
     root: root,
   };
 
@@ -368,9 +332,18 @@ function buildBundleJs(opts) {
 
   const postamble = `
   // --- boot ---
+  // Scene timeline may stop() on frame 0/menu — heartbeat still runs sprites + onEnterFrame.
+  // AVM2-only movies (no root FRAME_SCRIPTS) stay stopped on scene 0 until AS navigates.
   window.addEventListener("load", function () {
     loadAssets().then(function () {
-      timeline.play();
+      timeline.rebuild();
+      var hasRootScripts = false;
+      for (var i = 0; i < FRAME_SCRIPTS.length; i++) {
+        if (FRAME_SCRIPTS[i] && FRAME_SCRIPTS[i].length) { hasRootScripts = true; break; }
+      }
+      timeline.playing = hasRootScripts;
+      timeline.enter();
+      timeline.start(); // heartbeat always (sprites animate even when scene is stopped)
     });
   });
 })();

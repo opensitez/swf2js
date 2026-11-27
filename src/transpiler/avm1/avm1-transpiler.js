@@ -1224,8 +1224,16 @@ function createMovieClip(name) {
     getBytesTotal: function () { return 1; },
     getNextHighestDepth: function () { return 0; },
     loadMovie: function () {},
-    toString: function () { return '[movieclip ' + (this.name || '') + ']'; },
-    valueOf: function () { return this; },
+    toString: function () {
+      try { return '[movieclip ' + String(this.name || '') + ']'; }
+      catch (_) { return '[movieclip]'; }
+    },
+    valueOf: function () { return 0; },
+    [Symbol.toPrimitive]: function (hint) {
+      if (hint === 'number') return 0;
+      try { return '[movieclip ' + String(this.name || '') + ']'; }
+      catch (_) { return '[movieclip]'; }
+    },
     attachMovie: function (id, newName) {
       var child = createMovieClip(newName || String(id));
       child.parent = this;

@@ -94,13 +94,21 @@ describe('bundle-emitter', () => {
 
     expect(existsSync(result.htmlPath)).toBe(true);
     expect(existsSync(result.jsPath)).toBe(true);
+    expect(existsSync(result.swflibPath)).toBe(true);
     expect(result.assetCount).toBeGreaterThan(0);
 
     const html = readFileSync(result.htmlPath, 'utf8');
     expect(html).toContain('<canvas');
+    expect(html).toContain('swflib.js');
     expect(html).toContain('bundle.js');
+    expect(html.indexOf('swflib.js')).toBeLessThan(html.indexOf('bundle.js'));
     expect(html).toContain('width="650"'); // 13000/20
     expect(html).toContain('height="450"');
+
+    const swflib = readFileSync(result.swflibPath, 'utf8');
+    expect(swflib).toContain('__swoof_swflib');
+    expect(swflib).toContain('ColorTransform');
+    expect(swflib).not.toContain('var FRAMES');
 
     const js = readFileSync(result.jsPath, 'utf8');
     expect(js).toContain('FRAME_RATE');
@@ -108,5 +116,14 @@ describe('bundle-emitter', () => {
     expect(js).toContain('timeline.play');
     expect(js).toContain('bitmap_');
     expect(js).toContain('sound_');
+    expect(js).toContain('var FRAMES =');
+    expect(js).toContain('var CHARACTERS =');
+    expect(js).toContain('var FRAME_SCRIPTS =');
+    expect(js).toContain('displayList');
+    expect(js).toContain('drawCharacter');
+    expect(js).toContain('timeline.enter');
+    expect(js).not.toContain('__swoof_swflib');
+    expect(js).not.toContain('draw them in a simple grid');
+    expect(js).not.toContain('shapes/timeline are stubs');
   });
 });
