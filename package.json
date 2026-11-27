@@ -1,0 +1,25 @@
+{
+  "name": "swoof",
+  "version": "0.1.0",
+  "description": "SWF-to-browser transpiler — converts compiled .swf files to self-contained HTML/JS bundles",
+  "type": "module",
+  "bin": {
+    "swoof": "src/cli.js"
+  },
+  "scripts": {
+    "start": "node src/cli.js",
+    "test": "vitest --run",
+    "test:integration": "vitest --run --config vitest.integration.config.js"
+  },
+  "devDependencies": {
+    "acorn": "^8.0.0",
+    "fast-check": "^3.0.0",
+    "vitest": "^2.0.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "lzma-js": "^1.0.1"
+  }
+}
