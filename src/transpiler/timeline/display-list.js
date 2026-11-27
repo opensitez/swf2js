@@ -305,12 +305,35 @@ function characterInfoFromDefine(char, diagnostics) {
       }
     }
     case 'Text':
-    case 'EditText':
       return {
         type: 'text',
+        kind: 'static',
         bounds: boundsToPixels(char.bounds) || { x: 0, y: 0, w: 80, h: 16 },
         color: '#e8e8e8',
+        text: '',
+        fontSize: 12,
+        readOnly: true,
+        editable: false,
       };
+    case 'EditText': {
+      const fontSize = Math.max(8, Math.round((char.fontHeight || 240) / 20));
+      return {
+        type: 'text',
+        kind: 'edit',
+        bounds: boundsToPixels(char.bounds) || { x: 0, y: 0, w: 80, h: 16 },
+        color: char.color || '#ffffff',
+        text: char.initialText != null ? String(char.initialText).replace(/\r\n/g, '\n').replace(/\r/g, '\n') : '',
+        fontSize,
+        readOnly: !!char.readOnly,
+        editable: !char.readOnly,
+        multiline: !!char.multiline,
+        html: !!char.html,
+        variableName: char.variableName || '',
+      };
+    }
+    case 'Font':
+      // Fonts are never drawn as stage stubs
+      return { type: 'font', name: char.name || '' };
     default:
       return { type: 'other', color: colorForId(char.characterId) };
   }

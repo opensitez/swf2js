@@ -122,7 +122,9 @@ describe('bundle-emitter', () => {
     expect(js).toContain('displayList');
     expect(js).toContain('drawCharacter');
     expect(js).toContain('timeline.enter');
-    expect(js).not.toContain('__swoof_swflib');
+    // Bundle may *call* __swoof_swflib (stage/sound); must not embed the library body
+    expect(js).not.toContain('global.__swoof_swflib =');
+    expect(swflib).toContain('__swoof_swflib');
     expect(js).not.toContain('draw them in a simple grid');
     expect(js).not.toContain('shapes/timeline are stubs');
   });

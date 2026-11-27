@@ -1349,8 +1349,12 @@ class Avm2Context {
       case ABC.typeof:     { const v = this._pop(); this.stack.push(`(typeof (${v}))`); return false; }
 
       // --- Iteration ---
+      // hasnext2 objectReg, indexReg: increments indexReg, pushes whether more props.
+      // Index starts at 0 ("before first"); after hasnext2 it is 1-based for nextname/nextvalue.
       case ABC.hasnext2:
-        this.stack.push(`(_l${insn.b} < Object.keys(_l${insn.a} || {}).length)`);
+        this.stack.push(
+          `(((_l${insn.b} = (_l${insn.b} | 0) + 1) - 1) < Object.keys(_l${insn.a} || {}).length)`
+        );
         return false;
       case ABC.hasnext: {
         const idx = this._pop();
@@ -1361,13 +1365,13 @@ class Avm2Context {
       case ABC.nextname: {
         const idx = this._pop();
         const obj = this._pop();
-        this.stack.push(`Object.keys(${obj} || {})[${idx}]`);
+        this.stack.push(`Object.keys(${obj} || {})[((${idx})|0) - 1]`);
         return false;
       }
       case ABC.nextvalue: {
         const idx = this._pop();
         const obj = this._pop();
-        this.stack.push(`Object.values(${obj} || {})[${idx}]`);
+        this.stack.push(`Object.values(${obj} || {})[((${idx})|0) - 1]`);
         return false;
       }
 
@@ -1517,19 +1521,94 @@ var _classes = (typeof __swoof_swflib !== 'undefined' && __swoof_swflib.builtins
 var _findPropCache = {};
 
 function _findProp(name, obj) {
-  if (obj != null && typeof obj === 'object' && name in obj) return obj;
-  if (typeof name === 'string' && name in globalThis) return globalThis;
-  if (typeof name === 'string' && name in _classes) return _classes;
-  return globalThis;
+  var host = globalThis;
+  if (obj != null && typeof obj === 'object' && name in obj) host = obj;
+  else if (typeof name === 'string' && name in globalThis) host = globalThis;
+  else if (typeof name === 'string' && name in _classes) host = _classes;
+  // Ensure host[name] is defined so (...).Dictionary / (...).addFrameScript work
+  if (typeof name === 'string' && (host[name] == null || host[name] === undefined)) {
+    var v = _getlex(name);
+    try { host[name] = v; } catch (_) {}
+  }
+  return host;
+}
+
+function _stubClass(name) {
+  function AS3Stub() {}
+  AS3Stub.displayName = name;
+  AS3Stub.prototype = {};
+  return AS3Stub;
+}
+
+/** AS3 Class type — functions count as classes for \`x instanceof Class\`. */
+function Class() {}
+Object.defineProperty(Class, Symbol.hasInstance, {
+  value: function (v) { return typeof v === 'function'; },
+});
+try { globalThis.Class = Class; } catch (_) {}
+_classes.Class = Class;
+
+function _resolveAs3Name(name) {
+  if (typeof name !== 'string') return name;
+  // flash.events.Event / flash.events::Event → Event
+  var n = name.replace(/::/g, '.').split('.').pop();
+  return n || name;
 }
 
 function _getlex(name) {
   if (typeof name === 'string') {
-    if (name in globalThis) return globalThis[name];
-    if (name in _classes) return _classes[name];
+    // AS3 undefined/null/NaN lex — never stub these as classes
+    if (name === 'undefined' || name === 'void') return undefined;
+    if (name === 'null') return null;
+    if (name === 'NaN') return NaN;
+    if (name === 'Infinity') return Infinity;
+    // Timeline/instance props wrongly emitted as getlex — prefer document class / root
+    if (name === 'root' || name === 'currentFrame' || name === 'totalFrames' ||
+        name === 'framesLoaded' || name === 'currentLabel' || name === 'currentLabels' ||
+        name === 'scenes' || name === 'currentScene') {
+      try {
+        var swoof = globalThis.__swoof;
+        var main = swoof && swoof.main;
+        if (name === 'root') return main || (swoof && swoof.root) || null;
+        if (main && main[name] != null) return main[name];
+        if (swoof && swoof.root && swoof.root[name] != null) return swoof.root[name];
+        if (swoof && swoof.timeline && name === 'currentFrame') {
+          return (swoof.timeline.frame | 0) + 1;
+        }
+      } catch (_) {}
+    }
+    var short = _resolveAs3Name(name);
+    if (name in globalThis && globalThis[name] != null) return globalThis[name];
+    if (short in globalThis && globalThis[short] != null) return globalThis[short];
+    if (name in _classes && _classes[name] != null) return _classes[name];
+    if (short in _classes && _classes[short] != null) return _classes[short];
+    // flash.events.Event via packages
+    try {
+      if (typeof __swoof_swflib !== 'undefined' && __swoof_swflib.packages) {
+        var parts = name.replace(/::/g, '.').split('.');
+        if (parts[0] === 'flash' && parts.length >= 2) {
+          var pkg = __swoof_swflib.packages;
+          for (var i = 1; i < parts.length; i++) {
+            if (!pkg) break;
+            pkg = pkg[parts[i]];
+          }
+          if (pkg != null) return pkg;
+        }
+      }
+    } catch (_) {}
+    // Missing flash.* types — stub so document-class constructors can finish
+    var stub = _stubClass(short);
+    try { globalThis[short] = stub; } catch (_) {}
+    _classes[short] = stub;
+    return stub;
   }
-  return undefined;
+  return Object;
 }
+
+function getDefinitionByName(name) {
+  return _getlex(String(name));
+}
+try { globalThis.getDefinitionByName = getDefinitionByName; } catch (_) {}
 
 function _callStatic(methodIdx, recv, args) {
   return undefined;

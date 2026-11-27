@@ -111,7 +111,7 @@ export function generateTimelineEngine(displayList, opts) {
     }
   }
 
-  function drawCharacter(ctx, characterId, matrix, nest) {
+  function drawCharacter(ctx, characterId, matrix, nest, name) {
     if ((nest | 0) > 24) return;
     var info = CHARACTERS[String(characterId)];
     if (!info) return;
@@ -149,10 +149,12 @@ export function generateTimelineEngine(displayList, opts) {
           if (pl.move && prev) {
             if (pl.matrix) prev.matrix = cloneMatrix(pl.matrix);
             if (pl.characterId != null) prev.characterId = pl.characterId;
+            if (pl.name) prev.name = pl.name;
           } else {
             local[pl.depth] = {
               characterId: pl.characterId != null ? pl.characterId : (prev && prev.characterId),
-              matrix: cloneMatrix(pl.matrix || (prev && prev.matrix) || identityMatrix())
+              matrix: cloneMatrix(pl.matrix || (prev && prev.matrix) || identityMatrix()),
+              name: pl.name || (prev && prev.name) || ''
             };
           }
         }
@@ -162,7 +164,7 @@ export function generateTimelineEngine(displayList, opts) {
         var entry = local[depths[d]];
         if (!entry || entry.characterId == null) continue;
         var childMat = mulMatrix(m, entry.matrix || identityMatrix());
-        drawCharacter(ctx, entry.characterId, childMat, (nest | 0) + 1);
+        drawCharacter(ctx, entry.characterId, childMat, (nest | 0) + 1, entry.name || '');
       }
       return;
     }
@@ -174,23 +176,185 @@ export function generateTimelineEngine(displayList, opts) {
     }
 
     if (info.type === 'button') {
+      // Paint up-state art on canvas when we have it; always register HUD hit target.
       if (info.buttonUp && info.buttonUp.characterId != null) {
         var bm = mulMatrix(m, info.buttonUp.matrix || identityMatrix());
         drawCharacter(ctx, info.buttonUp.characterId, bm, (nest | 0) + 1);
-      } else {
-        _stubCounts.button = (_stubCounts.button || 0) + 1;
       }
+      _overlayItems.push({
+        kind: 'button',
+        characterId: characterId,
+        matrix: cloneMatrix(m),
+        name: name || '',
+        info: info
+      });
       return;
     }
 
-    // text / other — still stubbed
-    if (info.type === 'text' || info.type === 'other') {
-      _stubCounts[info.type] = (_stubCounts[info.type] || 0) + 1;
+    if (info.type === 'text') {
+      _overlayItems.push({
+        kind: 'text',
+        characterId: characterId,
+        matrix: cloneMatrix(m),
+        name: name || '',
+        info: info
+      });
+      return;
+    }
+
+    if (info.type === 'font') return;
+
+    // Unknown defs — still tracked
+    if (info.type === 'other') {
+      _stubCounts.other = (_stubCounts.other || 0) + 1;
       return;
     }
   }
 
   var _stubCounts = Object.create(null);
+  var _overlayItems = [];
+  var _hudNodes = Object.create(null);
+  var _hudRoot = null;
+
+  function ensureHudRoot() {
+    if (_hudRoot && _hudRoot.isConnected) return _hudRoot;
+    if (typeof document === 'undefined') return null;
+    _hudRoot = document.getElementById('stage-hud');
+    return _hudRoot;
+  }
+
+  function syncHudScale() {
+    var hud = ensureHudRoot();
+    var canvasEl = (typeof document !== 'undefined') ? document.getElementById('stage') : null;
+    if (!hud || !canvasEl) return;
+    var rect = canvasEl.getBoundingClientRect();
+    var sx = rect.width / Math.max(1, STAGE_WIDTH);
+    var sy = rect.height / Math.max(1, STAGE_HEIGHT);
+    hud.style.transform = 'scale(' + sx + ',' + sy + ')';
+  }
+
+  function overlayKey(item, index) {
+    return String(item.characterId) + ':' + (item.name || '') + ':' + index;
+  }
+
+  function matrixToCss(m) {
+    // Flash matrix is in twips for tx/ty; a/b/c/d are scale/skew.
+    var a = m.a, b = m.b, c = m.c, d = m.d;
+    var tx = (m.tx || 0) / 20;
+    var ty = (m.ty || 0) / 20;
+    return 'matrix(' + a + ',' + b + ',' + c + ',' + d + ',' + tx + ',' + ty + ')';
+  }
+
+  function fireHudClick(name, characterId) {
+    try {
+      var host = (typeof window !== 'undefined' && window.__swoof && window.__swoof.root) || null;
+      var clip = null;
+      if (name && host && host[name]) clip = host[name];
+      if (!clip && typeof _ensureNamedClip === 'function' && name) {
+        clip = _ensureNamedClip(name, characterId);
+      }
+      if (clip && typeof clip.onPress === 'function') {
+        try { clip.onPress(); } catch (_) {}
+      }
+      if (clip && typeof clip.onRelease === 'function') {
+        try { clip.onRelease(); } catch (_) {}
+      } else if (host && name === 'playButton_mc' && typeof host.ClickPlay === 'function') {
+        try { host.ClickPlay(); } catch (_) {}
+      } else if (host && typeof host.ClickPlay === 'function' && name && /play|Play|start|Start/.test(name)) {
+        try { host.ClickPlay(); } catch (_) {}
+      }
+    } catch (err) {
+      if (typeof console !== 'undefined') console.warn('swoof: hud click', err && err.message ? err.message : err);
+    }
+  }
+
+  function syncOverlayDom(items) {
+    var hud = ensureHudRoot();
+    if (!hud) return;
+    syncHudScale();
+    var seen = Object.create(null);
+    for (var i = 0; i < items.length; i++) {
+      var item = items[i];
+      var key = overlayKey(item, i);
+      seen[key] = true;
+      var el = _hudNodes[key];
+      var info = item.info || {};
+      var bounds = info.bounds || { x: 0, y: 0, w: 80, h: 20 };
+      if (!el) {
+        if (item.kind === 'button') {
+          el = document.createElement('button');
+          el.type = 'button';
+          el.textContent = item.name ? String(item.name).replace(/_mc$/i, '') : '';
+          if (!el.textContent) el.textContent = ' ';
+          // If canvas already painted button art, keep hit target mostly transparent
+          if (info.buttonUp) {
+            el.style.background = 'transparent';
+            el.style.border = 'none';
+            el.setAttribute('aria-label', item.name || 'button');
+          }
+          el.addEventListener('click', (function (n, cid) {
+            return function (ev) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              fireHudClick(n, cid);
+            };
+          })(item.name || '', item.characterId));
+        } else if (info.editable) {
+          el = document.createElement(info.multiline ? 'textarea' : 'input');
+          if (!info.multiline) el.type = 'text';
+          el.value = info.text || '';
+        } else {
+          el = document.createElement('div');
+          var raw = String(info.text || '').replace(/\\r\\n/g, '\\n').replace(/\\r/g, '\\n');
+          if (info.html && raw) el.innerHTML = raw;
+          else el.textContent = raw;
+        }
+        el.className = 'swoof-hud';
+        el.dataset.swoofKey = key;
+        hud.appendChild(el);
+        _hudNodes[key] = el;
+      }
+      el.style.left = (bounds.x || 0) + 'px';
+      el.style.top = (bounds.y || 0) + 'px';
+      el.style.width = Math.max(8, bounds.w || 80) + 'px';
+      el.style.height = Math.max(8, bounds.h || 16) + 'px';
+      el.style.transform = matrixToCss(item.matrix || identityMatrix());
+      el.style.transformOrigin = '0 0';
+      el.style.fontSize = Math.max(8, info.fontSize || 12) + 'px';
+      el.style.color = info.color || '#f0f0f0';
+      // Labels must not steal clicks from button hit targets underneath.
+      if (item.kind === 'text' && !info.editable) {
+        el.style.pointerEvents = 'none';
+        el.style.zIndex = String(500 + i);
+      } else {
+        el.style.pointerEvents = 'auto';
+        el.style.zIndex = String(1000 + i);
+      }
+      if (item.kind === 'text' && !info.editable) {
+        var want = info.html ? null : (info.text || '');
+        if (!info.html && el.textContent !== want) el.textContent = want;
+      }
+      // Live instance text only when AS wrote .text (own prop) — never CLIP_DEFAULTS ''
+      // or a vivified child String()'d as "[movieclip text]".
+      if (item.name && typeof window !== 'undefined' && window.__swoof) {
+        var inst = (window.__swoof.main && window.__swoof.main[item.name]) ||
+          (window.__swoof.root && window.__swoof.root[item.name]);
+        var liveText = null;
+        try {
+          if (inst && Object.prototype.hasOwnProperty.call(inst, 'text')) liveText = inst.text;
+        } catch (_) {}
+        if (!info.editable && (typeof liveText === 'string' || typeof liveText === 'number')) {
+          var t = String(liveText).replace(/\\r\\n/g, '\\n').replace(/\\r/g, '\\n');
+          if (el.textContent !== t) el.textContent = t;
+        }
+      }
+    }
+    for (var k in _hudNodes) {
+      if (seen[k]) continue;
+      try { _hudNodes[k].remove(); } catch (_) {}
+      delete _hudNodes[k];
+    }
+  }
 
   function pathFromCmds(cmds) {
     var p = new Path2D();
@@ -242,7 +406,18 @@ export function generateTimelineEngine(displayList, opts) {
       if (!img) return 'rgba(128,128,128,0.5)';
       try {
         var pat = ctx.createPattern(img, fill.repeat ? 'repeat' : 'no-repeat');
-        return pat || 'rgba(128,128,128,0.5)';
+        if (!pat) return 'rgba(128,128,128,0.5)';
+        // SWF bitmap fill matrix maps bitmap pixels → shape space (already in px).
+        var fm = fill.matrix;
+        if (fm && typeof pat.setTransform === 'function') {
+          try {
+            pat.setTransform(new DOMMatrix([
+              fm.a || 1, fm.b || 0, fm.c || 0, fm.d || 1, fm.tx || 0, fm.ty || 0
+            ]));
+          } catch (_) {}
+        }
+        _stubCounts.bmpFill = (_stubCounts.bmpFill || 0) + 1;
+        return pat;
       } catch (_) {
         return 'rgba(128,128,128,0.5)';
       }
@@ -276,43 +451,416 @@ export function generateTimelineEngine(displayList, opts) {
     ctx.restore();
   }
 
-  function renderDisplayList(ctx) {
-    if (!ctx) return;
-    _stubCounts = Object.create(null);
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.globalAlpha = 1;
-    ctx.fillStyle = BACKGROUND;
-    ctx.fillRect(0, 0, STAGE_WIDTH, STAGE_HEIGHT);
+  /** characterId → SymbolClass FQ name (from SYMBOL_CLASSES in the bundle). */
+  function symbolClassNameFor(characterId) {
+    if (typeof SYMBOL_CLASSES === 'undefined' || !SYMBOL_CLASSES || !SYMBOL_CLASSES.length) return null;
+    var id = characterId | 0;
+    for (var i = 0; i < SYMBOL_CLASSES.length; i++) {
+      if (SYMBOL_CLASSES[i].id === id) return SYMBOL_CLASSES[i].name || null;
+    }
+    return null;
+  }
+
+  function resolveSymbolCtor(characterId) {
+    var fq = symbolClassNameFor(characterId);
+    if (!fq || (characterId | 0) === 0) return null;
+    if (typeof resolveLinkedClass === 'function') {
+      var C = resolveLinkedClass(fq);
+      if (typeof C === 'function') return C;
+    }
+    var short = fq.split('.').pop();
+    if (typeof globalThis[short] === 'function') return globalThis[short];
+    return null;
+  }
+
+  function applyPlaceMatrix(clip, matrix) {
+    if (!clip) return;
+    var m = matrix || identityMatrix();
+    clip.x = (m.tx || 0) / 20;
+    clip.y = (m.ty || 0) / 20;
+    // Approximate scale/rotation for AS that reads them; drawing still uses PlaceObject matrices.
+    var sx = Math.sqrt((m.a || 0) * (m.a || 0) + (m.b || 0) * (m.b || 0));
+    var sy = Math.sqrt((m.c || 0) * (m.c || 0) + (m.d || 0) * (m.d || 0));
+    if (sx) clip.scaleX = sx;
+    if (sy) clip.scaleY = sy;
+    if (sx) clip.rotation = Math.atan2(m.b || 0, m.a || 0) * 180 / Math.PI;
+  }
+
+  function makePlainClip(info) {
+    if (info && info.type === 'text') {
+      return {
+        visible: true, alpha: 1, x: 0, y: 0, z: 0,
+        scaleX: 1, scaleY: 1, rotation: 0, rotationZ: 0,
+        text: '', htmlText: '',
+        textColor: 0xffffff, selectable: false,
+        parent: null,
+        gotoAndStop: function () {},
+        gotoAndPlay: function () {},
+        play: function () {},
+        stop: function () {}
+      };
+    }
+    var builtins = (typeof __swoof_swflib !== 'undefined' && __swoof_swflib.builtins) || {};
+    // Prefer MovieClip (has play/gotoAndStop) over bare Sprite.
+    var McCtor = (typeof MovieClip !== 'undefined' && MovieClip) || builtins.MovieClip || null;
+    var SpriteCtor = (typeof Sprite !== 'undefined' && Sprite) || builtins.Sprite || null;
+    if (McCtor) return new McCtor();
+    if (SpriteCtor) return new SpriteCtor();
+    return {
+      visible: true, alpha: 1, x: 0, y: 0, z: 0,
+      scaleX: 1, scaleY: 1, rotation: 0, rotationZ: 0,
+      parent: null,
+      gotoAndStop: function () {},
+      gotoAndPlay: function () {},
+      play: function () {},
+      stop: function () {}
+    };
+  }
+
+  function createInstanceForPlace(characterId, name) {
+    var info = CHARACTERS[String(characterId)];
+    var clip = null;
+    // AVM1: use createMovieClip so gotoAndStop/play drive spritePlay heads.
+    if (typeof _ensureNamedClip === 'function' && name) {
+      try { clip = _ensureNamedClip(name, characterId); } catch (_) { clip = null; }
+    } else if (typeof createMovieClip === 'function') {
+      try {
+        clip = createMovieClip(name || ('char_' + characterId));
+        if (characterId != null) {
+          clip._swoofSpriteId = characterId | 0;
+          if (info && info.frames && info.frames.length) {
+            clip.totalFrames = info.frames.length;
+            clip.framesLoaded = info.frames.length;
+          }
+          if (typeof ensureSpritePlay === 'function') {
+            ensureSpritePlay(characterId | 0, clip.totalFrames | 0);
+          }
+        }
+      } catch (_) { clip = null; }
+    }
+    if (!clip) {
+      var Ctor = resolveSymbolCtor(characterId);
+      if (Ctor) {
+        try { clip = new Ctor(); } catch (_) { clip = null; }
+      }
+    }
+    if (!clip) clip = makePlainClip(info);
+    // Ensure timeline APIs exist even on AS3 Sprite / plain objects.
+    if (typeof clip.gotoAndStop !== 'function' || typeof clip.play !== 'function') {
+      attachTimelineMethods(clip, characterId);
+    }
+    clip._swoofNamed = true;
+    if (name) clip.name = name;
+    clip._swoofCharacterId = characterId;
+    if (clip.visible == null) clip.visible = true;
+    if (clip.alpha == null || clip.alpha === undefined) clip.alpha = 1;
+    if (clip.rotationZ == null) clip.rotationZ = 0;
+    if (info && info.type === 'text') {
+      if (clip.text == null) clip.text = info.text || '';
+      if (clip.htmlText == null) clip.htmlText = clip.text || '';
+    }
+    return clip;
+  }
+
+  /** Wire play/stop/goto* onto a clip using the shared spritePlay table. */
+  function attachTimelineMethods(clip, characterId) {
+    if (!clip) return clip;
+    var id = characterId != null ? (characterId | 0) : (clip._swoofSpriteId | 0);
+    if (id && clip._swoofSpriteId == null) clip._swoofSpriteId = id;
+    if (typeof clip.gotoAndPlay !== 'function') {
+      clip.gotoAndPlay = function (f) {
+        var s = (typeof _spriteHead === 'function') ? _spriteHead(this) : null;
+        if (!s && typeof ensureSpritePlay === 'function') {
+          var info = CHARACTERS[String(this._swoofSpriteId)];
+          var len = (info && info.frames && info.frames.length) || (this.totalFrames | 0) || 1;
+          s = ensureSpritePlay(this._swoofSpriteId | 0, len);
+        }
+        if (!s) return;
+        if (typeof _resolveClipFrame === 'function') s.frame = _resolveClipFrame(this, f);
+        else s.frame = Math.max(0, (f | 0) - 1);
+        s.playing = true;
+        this.currentFrame = (s.frame | 0) + 1;
+        if (typeof runSpriteFrameScripts === 'function') {
+          try { runSpriteFrameScripts(this._swoofSpriteId, s.frame | 0); } catch (_) {}
+        }
+      };
+    }
+    if (typeof clip.gotoAndStop !== 'function') {
+      clip.gotoAndStop = function (f) {
+        var s = (typeof _spriteHead === 'function') ? _spriteHead(this) : null;
+        if (!s && typeof ensureSpritePlay === 'function') {
+          var info = CHARACTERS[String(this._swoofSpriteId)];
+          var len = (info && info.frames && info.frames.length) || (this.totalFrames | 0) || 1;
+          s = ensureSpritePlay(this._swoofSpriteId | 0, len);
+        }
+        if (!s) return;
+        if (typeof _resolveClipFrame === 'function') s.frame = _resolveClipFrame(this, f);
+        else s.frame = Math.max(0, (f | 0) - 1);
+        s.playing = false;
+        this.currentFrame = (s.frame | 0) + 1;
+        if (typeof runSpriteFrameScripts === 'function') {
+          try { runSpriteFrameScripts(this._swoofSpriteId, s.frame | 0); } catch (_) {}
+        }
+      };
+    }
+    if (typeof clip.play !== 'function') {
+      clip.play = function () {
+        var s = (typeof _spriteHead === 'function') ? _spriteHead(this) : null;
+        if (!s && typeof ensureSpritePlay === 'function' && this._swoofSpriteId != null) {
+          s = ensureSpritePlay(this._swoofSpriteId | 0, this.totalFrames | 0 || 1);
+        }
+        if (s) s.playing = true;
+      };
+    }
+    if (typeof clip.stop !== 'function') {
+      clip.stop = function () {
+        var s = (typeof _spriteHead === 'function') ? _spriteHead(this) : null;
+        if (!s && typeof ensureSpritePlay === 'function' && this._swoofSpriteId != null) {
+          s = ensureSpritePlay(this._swoofSpriteId | 0, this.totalFrames | 0 || 1);
+        }
+        if (s) s.playing = false;
+      };
+    }
+    return clip;
+  }
+
+  /**
+   * Walk a sprite's frame-0 places and attach named + SymbolClass-linked children.
+   * Nested PlaceObject names (intro_base.hero.intro_gun) and linked clips
+   * (intro_glow_6 → register_glow) only exist once this tree is built.
+   */
+  function syncSpriteChildren(parentClip, characterId, nest) {
+    if (!parentClip || nest > 12) return;
+    var info = CHARACTERS[String(characterId)];
+    if (!info || info.type !== 'sprite' || !info.frames || !info.frames.length) return;
+    var places = (info.frames[0] && info.frames[0].places) || [];
+    for (var i = 0; i < places.length; i++) {
+      var p = places[i];
+      if (!p || p.characterId == null) continue;
+      var childInfo = CHARACTERS[String(p.characterId)];
+      var linked = symbolClassNameFor(p.characterId);
+      var need = !!(p.name || (linked && (p.characterId | 0) !== 0));
+      if (!need) {
+        // Still descend into unnamed sprites so nested names/links are found.
+        if (childInfo && childInfo.type === 'sprite') {
+          syncSpriteChildren(parentClip, p.characterId, (nest | 0) + 1);
+        }
+        continue;
+      }
+      var clip = null;
+      if (p.name && parentClip[p.name] && parentClip[p.name]._swoofNamed) {
+        clip = parentClip[p.name];
+      } else {
+        clip = createInstanceForPlace(p.characterId, p.name || '');
+        if (p.name) parentClip[p.name] = clip;
+        clip.parent = parentClip;
+        if (clip.root == null) {
+          clip.root = parentClip.root || parentClip;
+        }
+        // Only run SymbolClass frame scripts once MainTimeline is the document root
+        // (register_glow / register_specular live there).
+        if (typeof runAs3FrameScripts === 'function' && as3DocumentReady()) {
+          try { runAs3FrameScripts(clip, 0); } catch (_) {}
+        }
+      }
+      applyPlaceMatrix(clip, p.matrix);
+      clip._swoofDepth = p.depth;
+      if (childInfo && childInfo.type === 'sprite') {
+        syncSpriteChildren(clip, p.characterId, (nest | 0) + 1);
+      }
+    }
+  }
+
+  function as3DocumentReady() {
+    var main = (typeof window !== 'undefined' && window.__swoof && window.__swoof.main) || null;
+    return !!(main && (typeof main.register_glow === 'function' || typeof main.frame1 === 'function' || main._swoofHostTimeline));
+  }
+
+  /** Attach PlaceObject instance names onto an AS3 host (document class). */
+  function syncNamedInstances(host) {
+    if (!host) return;
+    if (host.root == null) host.root = host;
     var depths = sortedDepths(displayList);
     for (var i = 0; i < depths.length; i++) {
       var e = displayList[depths[i]];
       if (!e || e.characterId == null) continue;
-      drawCharacter(ctx, e.characterId, e.matrix, 0);
+      var linked = symbolClassNameFor(e.characterId);
+      if (!e.name && !(linked && (e.characterId | 0) !== 0)) continue;
+      var info = CHARACTERS[String(e.characterId)];
+      var clip = e.name ? host[e.name] : null;
+      if (!clip || !clip._swoofNamed) {
+        clip = createInstanceForPlace(e.characterId, e.name || '');
+        if (e.name) host[e.name] = clip;
+        clip.parent = host;
+        clip.root = host;
+        if (typeof runAs3FrameScripts === 'function' && as3DocumentReady()) {
+          try { runAs3FrameScripts(clip, 0); } catch (_) {}
+        }
+      } else if (typeof clip.gotoAndStop !== 'function' || typeof clip.play !== 'function') {
+        attachTimelineMethods(clip, e.characterId);
+      }
+      applyPlaceMatrix(clip, e.matrix);
+      clip._swoofDepth = depths[i];
+      clip._swoofCharacterId = e.characterId;
+      if (info && info.type === 'text') {
+        if (clip.text == null) clip.text = '';
+        if (clip.htmlText == null) clip.htmlText = '';
+      }
+      if (info && info.type === 'sprite') {
+        syncSpriteChildren(clip, e.characterId, 0);
+      }
     }
+  }
+
+  /** Run MovieClip.addFrameScript handlers (0-based frame index). */
+  function runAs3FrameScripts(mc, fi) {
+    if (!mc || !mc._frameScripts) return;
+    var list = mc._frameScripts[fi | 0];
+    if (!list || !list.length) return;
+    for (var i = 0; i < list.length; i++) {
+      try {
+        list[i].call(mc);
+      } catch (err) {
+        if (typeof console !== 'undefined') console.warn('swoof: frameScript', fi, err && err.message ? err.message : err);
+      }
+    }
+  }
+
+  function instanceDrawState(entry) {
+    var vis = true;
+    var alpha = 1;
+    var main = (typeof window !== 'undefined' && window.__swoof && window.__swoof.main) || null;
+    if (entry && entry.name && main && main[entry.name]) {
+      var inst = main[entry.name];
+      if (inst.visible === false) vis = false;
+      if (inst.alpha != null) alpha = +inst.alpha;
+    }
+    return { visible: vis, alpha: alpha };
+  }
+
+  // Offscreen buffer: paint a full frame then blit once (reduces tear/blink vs
+  // clearing the visible canvas mid-paint).
+  var _paintBuf = null;
+  var _paintCtx = null;
+  function ensurePaintBuffer() {
+    if (_paintBuf && _paintBuf.width === STAGE_WIDTH && _paintBuf.height === STAGE_HEIGHT) {
+      return _paintCtx;
+    }
+    _paintBuf = (typeof document !== 'undefined') ? document.createElement('canvas') : null;
+    if (!_paintBuf) return null;
+    _paintBuf.width = STAGE_WIDTH;
+    _paintBuf.height = STAGE_HEIGHT;
+    _paintCtx = _paintBuf.getContext('2d');
+    return _paintCtx;
+  }
+
+  function renderDisplayList(ctx) {
+    if (!ctx) return;
+    var dest = ctx;
+    var buf = ensurePaintBuffer();
+    var draw = buf || ctx;
+    _stubCounts = Object.create(null);
+    _overlayItems = [];
+    draw.setTransform(1, 0, 0, 1, 0, 0);
+    draw.globalAlpha = 1;
+    draw.fillStyle = BACKGROUND;
+    draw.fillRect(0, 0, STAGE_WIDTH, STAGE_HEIGHT);
+    var depths = sortedDepths(displayList);
+    for (var i = 0; i < depths.length; i++) {
+      var e = displayList[depths[i]];
+      if (!e || e.characterId == null) continue;
+      var st = instanceDrawState(e);
+      if (!st.visible || st.alpha <= 0) continue;
+      draw.globalAlpha = st.alpha > 0 ? st.alpha : 0;
+      drawCharacter(draw, e.characterId, e.matrix, 0, e.name || '');
+      draw.globalAlpha = 1;
+      // Named sprites used as buttons (playButton_mc, navi, …) need HUD hit targets
+      // even though their art is painted via nested shapes.
+      if (e.name) {
+        var einfo = CHARACTERS[String(e.characterId)];
+        if (einfo && einfo.type === 'sprite') {
+          _overlayItems.push({
+            kind: 'button',
+            characterId: e.characterId,
+            matrix: cloneMatrix(e.matrix || identityMatrix()),
+            name: e.name,
+            info: {
+              bounds: einfo.bounds || { x: 0, y: 0, w: 140, h: 48 },
+              buttonUp: true, // transparent hit — art already on canvas
+              text: e.name
+            }
+          });
+        }
+      }
+    }
+    // AS3 stage tree (Plazma etc.) — drawn on top of PlaceObject list
+    try {
+      if (typeof __swoof_swflib !== 'undefined' && __swoof_swflib.stage && __swoof_swflib.renderDisplayTree) {
+        draw.setTransform(1, 0, 0, 1, 0, 0);
+        __swoof_swflib.renderDisplayTree(draw, __swoof_swflib.stage, 0);
+      }
+    } catch (_) {}
+
     var shapes = _stubCounts.shape || 0;
     var bitmaps = _stubCounts.bitmap || 0;
-    var pending = (_stubCounts.button || 0) + (_stubCounts.text || 0) + (_stubCounts.other || 0);
+    var bmpFills = _stubCounts.bmpFill || 0;
+    var other = _stubCounts.other || 0;
+    var hudN = _overlayItems.length;
     var label = (FRAMES[timeline.frame] && FRAMES[timeline.frame].label) || '';
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.globalAlpha = 1;
-    ctx.fillStyle = 'rgba(0,0,0,0.65)';
-    ctx.fillRect(0, 0, STAGE_WIDTH, 22);
-    ctx.fillStyle = '#c8c8c8';
-    ctx.font = '12px monospace';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(
-      'scene ' + ((timeline.frame | 0) + 1) + '/' + FRAME_COUNT +
+    var stageKids = 0;
+    try {
+      if (typeof __swoof_swflib !== 'undefined' && __swoof_swflib.stage) {
+        stageKids = __swoof_swflib.stage.numChildren | 0;
+      }
+    } catch (_) {}
+    draw.setTransform(1, 0, 0, 1, 0, 0);
+    draw.globalAlpha = 1;
+    draw.fillStyle = 'rgba(0,0,0,0.65)';
+    draw.fillRect(0, 0, STAGE_WIDTH, 22);
+    draw.fillStyle = '#c8c8c8';
+    draw.font = '12px monospace';
+    draw.textBaseline = 'middle';
+    draw.fillText(
+      't' + (timeline._ticks | 0) +
+        '  scene ' + ((timeline.frame | 0) + 1) + '/' + FRAME_COUNT +
         (label ? (' \"' + label + '\"') : '') +
         (timeline.playing ? ' play' : ' stop') +
         '  shapes ' + shapes +
         '  bitmaps ' + bitmaps +
-        (pending ? ('  stub ' + pending) : ''),
+        (bmpFills ? ('  bmpFills ' + bmpFills) : '') +
+        '  stageKids ' + stageKids +
+        (hudN ? ('  hud ' + hudN) : '') +
+        (other ? ('  other ' + other) : ''),
       8,
       11
     );
+    if (buf && dest !== draw) {
+      dest.setTransform(1, 0, 0, 1, 0, 0);
+      dest.globalAlpha = 1;
+      dest.clearRect(0, 0, STAGE_WIDTH, STAGE_HEIGHT);
+      dest.drawImage(_paintBuf, 0, 0);
+    }
+    try { syncOverlayDom(_overlayItems); } catch (_) {}
+  }
+
+  function playFrameSounds(fi) {
+    var fr = FRAMES[fi];
+    if (!fr || !fr.sounds || !fr.sounds.length) return;
+    var play = (typeof __swoof_swflib !== 'undefined' && __swoof_swflib.playSound) || null;
+    for (var i = 0; i < fr.sounds.length; i++) {
+      try {
+        if (play) play(fr.sounds[i], 1);
+        else if (loaded[fr.sounds[i]]) {
+          var a = loaded[fr.sounds[i]].cloneNode ? loaded[fr.sounds[i]].cloneNode(true) : loaded[fr.sounds[i]];
+          var p = a.play && a.play();
+          if (p && p.catch) p.catch(function () {});
+        }
+      } catch (_) {}
+    }
   }
 
   function runFrameScripts(fi) {
+    playFrameSounds(fi);
     var list = FRAME_SCRIPTS[fi];
     if (!list || !list.length) return;
     for (var i = 0; i < list.length; i++) {
@@ -323,17 +871,31 @@ export function generateTimelineEngine(displayList, opts) {
     }
   }
 
+  // Re-entrancy guard: gotoAndPlay from inside a frame script must not
+  // infinitely re-enter the same sprite's scripts (label→frame0 bugs, loops).
+  var _spriteScriptDepth = 0;
+  var _spriteScriptRunning = Object.create(null);
+
   function runSpriteFrameScripts(spriteId, fi) {
     var byFrame = SPRITE_FRAME_SCRIPTS[spriteId];
     if (!byFrame) return;
     var list = byFrame[fi];
     if (!list || !list.length) return;
+    var key = String(spriteId) + ':' + (fi | 0);
+    if (_spriteScriptRunning[key] || _spriteScriptDepth > 8) return;
+    _spriteScriptRunning[key] = true;
+    _spriteScriptDepth++;
     var mc = typeof _clip === 'function' ? _clip(spriteId) : root;
-    for (var i = 0; i < list.length; i++) {
-      if (typeof runClipScript === 'function') runClipScript(mc, list[i]);
-      else {
-        try { list[i].call(mc); } catch (_) {}
+    try {
+      for (var i = 0; i < list.length; i++) {
+        if (typeof runClipScript === 'function') runClipScript(mc, list[i]);
+        else {
+          try { list[i].call(mc); } catch (_) {}
+        }
       }
+    } finally {
+      _spriteScriptDepth--;
+      delete _spriteScriptRunning[key];
     }
   }
 
@@ -357,6 +919,12 @@ export function generateTimelineEngine(displayList, opts) {
       root.currentFrame = (timeline.frame | 0) + 1;
       root.totalFrames = FRAME_COUNT;
     }
+    var main = (typeof window !== 'undefined' && window.__swoof && window.__swoof.main) || null;
+    if (main) {
+      main.currentFrame = (timeline.frame | 0) + 1;
+      main.totalFrames = FRAME_COUNT;
+      if (main.framesLoaded < FRAME_COUNT) main.framesLoaded = FRAME_COUNT;
+    }
   }
 
   var timeline = {
@@ -366,34 +934,70 @@ export function generateTimelineEngine(displayList, opts) {
     playing: false,
     loop: false, // scene timelines do not loop; use gotoAndPlay between labels
     _timer: null,
+    _ticks: 0,
     /** Start FPS heartbeat (sprites + enterFrame + optional main advance). */
     start: function () {
       var self = this;
       if (self._timer) return;
-      var interval = Math.max(16, Math.round(1000 / FRAME_RATE));
-      self._timer = setInterval(function () { self.tick(); }, interval);
+      // rAF + accum keeps paint vsync-aligned (less blink than setInterval) while
+      // still advancing at the SWF frame rate.
+      var frameMs = Math.max(1, 1000 / (FRAME_RATE || 30));
+      var acc = 0;
+      var last = 0;
+      function pump(now) {
+        self._timer = requestAnimationFrame(pump);
+        if (!last) { last = now; return; }
+        var dt = now - last;
+        last = now;
+        if (dt > 250) dt = 250; // avoid spiral after tab background
+        acc += dt;
+        // Cap catch-up so a long stall can't freeze the page for seconds.
+        var steps = 0;
+        while (acc >= frameMs && steps < 3) {
+          acc -= frameMs;
+          steps++;
+          self.tick();
+        }
+        if (steps === 0 && self._needPaint) {
+          self._needPaint = false;
+          try { self.render(); } catch (_) {}
+        }
+      }
+      self._timer = requestAnimationFrame(pump);
     },
     play: function () {
       this.playing = true;
       this.start();
+      var main = window.__swoof && window.__swoof.main;
+      if (main) main._playing = true;
     },
     stop: function () {
       // Stop main scene playhead only — keep heartbeat alive.
       this.playing = false;
       this.start();
+      var main = window.__swoof && window.__swoof.main;
+      if (main) main._playing = false;
     },
     gotoAndPlay: function (f) {
       this.frame = resolveFrame(f);
       this.rebuild();
+      // Play *before* frame scripts so a scripted stop() on the landed
+      // frame wins (Flash: gotoAndPlay → run frame → stop sticks).
+      this.playing = true;
+      this.start();
+      var mainP = window.__swoof && window.__swoof.main;
+      if (mainP) mainP._playing = true;
       this.enterFrameScripts();
-      this.play();
       this.render();
     },
     gotoAndStop: function (f) {
       this.frame = resolveFrame(f);
       this.rebuild();
+      this.playing = false;
+      this.start();
+      var mainS = window.__swoof && window.__swoof.main;
+      if (mainS) mainS._playing = false;
       this.enterFrameScripts();
-      this.stop();
       this.render();
     },
     rebuild: function () {
@@ -413,14 +1017,27 @@ export function generateTimelineEngine(displayList, opts) {
         sp._booted = true;
         try { runSpriteFrameScripts(e.characterId, sp.frame | 0); } catch (_) {}
       }
+      var main = (typeof window !== 'undefined' && window.__swoof && window.__swoof.main) || null;
+      if (main) syncNamedInstances(main);
     },
-    /** Run root DoAction for the current scene frame (once on land). */
+    /** Run root DoAction + AS3 addFrameScript for the current scene frame. */
     enterFrameScripts: function () {
       syncRootFrame();
+      // One host only: document class (AS3) wins when present — never sync onto the
+      // plain timeline root first or SymbolClass scripts call root.register_glow
+      // before MainTimeline exists.
+      var main = (typeof window !== 'undefined' && window.__swoof && window.__swoof.main) || null;
+      var host = main || ((typeof root !== 'undefined' && root) ? root : null);
+      try {
+        if (host) syncNamedInstances(host);
+      } catch (_) {}
       try {
         runFrameScripts(this.frame | 0);
       } catch (err) {
         if (typeof console !== 'undefined') console.warn('swoof: frame scripts', err && err.message ? err.message : err);
+      }
+      if (main) {
+        try { runAs3FrameScripts(main, this.frame | 0); } catch (_) {}
       }
     },
     /** Boot/land helper: scripts then paint. */
@@ -436,6 +1053,7 @@ export function generateTimelineEngine(displayList, opts) {
       }
     },
     tick: function () {
+      this._ticks = (this._ticks | 0) + 1;
       // 1) Advance main scene timeline only while playing
       if (this.playing) {
         var last = FRAME_COUNT - 1;
@@ -453,10 +1071,15 @@ export function generateTimelineEngine(displayList, opts) {
           this.enterFrameScripts();
         }
       }
-      // 2) Always: sprite animations + onEnterFrame + paint
+      // 2) Always: sprite animations + onEnterFrame + AS3 beacon + paint
       try { advanceSprites(); } catch (_) {}
       try {
         if (typeof _enterFrameAll === 'function') _enterFrameAll();
+      } catch (_) {}
+      try {
+        if (typeof __swoof_swflib !== 'undefined' && __swoof_swflib.pulseFrameEvents) {
+          __swoof_swflib.pulseFrameEvents();
+        }
       } catch (_) {}
       try { this.render(); } catch (_) {}
     },

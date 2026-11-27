@@ -5,9 +5,33 @@
  */
 
 import { TAG } from '../decoder/tag-types.js';
+import { decodeTag } from '../decoder/tag-decoder.js';
 import { BitReader } from '../parser/bit-reader.js';
 import { transpileAvm1WithMeta, AVM1_RUNTIME_STUB } from './avm1/avm1-transpiler.js';
 import { transpileAvm2, AVM2_RUNTIME_STUB } from './avm2/avm2-transpiler.js';
+
+/** CLIPEVENTFLAGS bit → AVM1 handler property name */
+const CLIP_EVENT_HANDLERS = [
+  [0x00001, 'onLoad'],
+  [0x00002, 'onEnterFrame'],
+  [0x00004, 'onUnload'],
+  [0x00008, 'onMouseMove'],
+  [0x00010, 'onMouseDown'],
+  [0x00020, 'onMouseUp'],
+  [0x00040, 'onKeyDown'],
+  [0x00080, 'onKeyUp'],
+  [0x00100, 'onData'],
+  [0x00200, 'onInitialize'],
+  [0x00400, 'onPress'],
+  [0x00800, 'onRelease'],
+  [0x01000, 'onReleaseOutside'],
+  [0x02000, 'onRollOver'],
+  [0x04000, 'onRollOut'],
+  [0x08000, 'onDragOver'],
+  [0x10000, 'onDragOut'],
+  [0x20000, 'onKeyPress'],
+  [0x40000, 'onConstruct'],
+];
 
 /** @import { DiagnosticsCollector } from '../util/diagnostics.js' */
 
@@ -46,6 +70,20 @@ export function transpileActionScript(tags, diagnostics, opts = {}) {
       continue;
     }
 
+    // PlaceObject clip actions: on(press)/on(release)/onClipEvent(…)
+    if (
+      (tag.type === 'PlaceObject2' || tag.type === 'PlaceObject3') &&
+      tag.clipActions &&
+      tag.clipActions.length &&
+      tag.name
+    ) {
+      const bound = wrapClipActions(tag, frameIndex, null, diagnostics);
+      for (const w of bound) {
+        avm1Scripts.push({ frameIndex, jsSource: w });
+        jsFragments.push(w);
+      }
+    }
+
     if (tag.type === 'DoAction') {
       const meta = transpileAvm1WithMeta(tag.bytecode, diagnostics, {
         label: `frame_${frameIndex}`,
@@ -74,6 +112,18 @@ export function transpileActionScript(tags, diagnostics, opts = {}) {
       for (const raw of tag.tags) {
         if (raw.code === TAG.ShowFrame) {
           spriteFrame++;
+        } else if (raw.code === TAG.PlaceObject2 || raw.code === TAG.PlaceObject3) {
+          // Sprite-internal PlaceObject may carry on(release) handlers.
+          try {
+            const placed = decodeTag(raw, null, diagnostics);
+            if (placed && placed.clipActions && placed.clipActions.length && placed.name) {
+              const bound = wrapClipActions(placed, spriteFrame, tag.characterId, diagnostics);
+              for (const w of bound) {
+                avm1Scripts.push({ frameIndex: spriteFrame, spriteId: tag.characterId, jsSource: w });
+                jsFragments.push(w);
+              }
+            }
+          } catch (_) {}
         } else if (raw.code === TAG.DoAction) {
           const meta = transpileAvm1WithMeta(raw.data, diagnostics, {
             label: `sprite_${tag.characterId}`,
@@ -186,4 +236,55 @@ function wrapAvm1Script(label, body, opts = {}) {
 
 function indent(src) {
   return src.split('\n').map(l => '  ' + l).join('\n');
+}
+
+/**
+ * Bind PlaceObject CLIPACTIONS onto a named instance when the host frame is entered.
+ * @param {object} place - decoded PlaceObject2/3 with name + clipActions
+ * @param {number} frameIndex
+ * @param {number|null} hostSpriteId - null = root timeline
+ * @param {DiagnosticsCollector} diagnostics
+ * @returns {string[]}
+ */
+function wrapClipActions(place, frameIndex, hostSpriteId, diagnostics) {
+  const name = String(place.name || '');
+  if (!name || !place.clipActions || !place.clipActions.length) return [];
+  const nameLit = JSON.stringify(name);
+  const charId = place.characterId != null ? (place.characterId | 0) : null;
+  /** @type {string[]} */
+  const out = [];
+
+  for (let i = 0; i < place.clipActions.length; i++) {
+    const ca = place.clipActions[i];
+    if (!ca || !ca.bytecode || !ca.bytecode.length) continue;
+    const handlers = CLIP_EVENT_HANDLERS.filter(([bit]) => (ca.eventFlags & bit) !== 0).map(([, n]) => n);
+    if (!handlers.length) continue;
+
+    const meta = transpileAvm1WithMeta(ca.bytecode, diagnostics, {
+      label: `${name}_${handlers.join('_')}`,
+    });
+    if (!meta.js || !meta.js.trim()) continue;
+
+    const assignLines = handlers
+      .map((h) => {
+        if (h === 'onLoad' || h === 'onInitialize' || h === 'onConstruct') {
+          return `  mc.${h} = _fn;\n  try { _fn.call(mc); } catch (_e) {}`;
+        }
+        return `  mc.${h} = _fn;`;
+      })
+      .join('\n');
+
+    const body =
+      `var mc = _ensureNamedClip(${nameLit}${charId != null ? `, ${charId}` : ''});\n` +
+      `var _fn = function () {\n${indent(meta.js)}\n};\n` +
+      assignLines;
+
+    const label = `clip ${name} ${handlers.join('+')} @${frameIndex}`;
+    const wrapped = wrapAvm1Script(label, body, {
+      frameIndex,
+      spriteId: hostSpriteId,
+    });
+    out.push(wrapped);
+  }
+  return out;
 }

@@ -737,8 +737,9 @@ class Avm1Context {
         this.lines.push(`(globals.__soundPlayer || { stopAll() {} }).stopAll();`);
         break;
       case OP.GotoFrame: {
+        // SWF ActionGotoFrame is 0-based; AS gotoAndStop is 1-based.
         const frame = data[0] | (data[1] << 8);
-        this.lines.push(`this.gotoAndStop(${frame});`);
+        this.lines.push(`this.gotoAndStop(${(frame | 0) + 1});`);
         break;
       }
       case OP.GotoFrame2: {
@@ -1149,10 +1150,35 @@ function ContextMenuItem(callback, caption) {
   this.visible = true;
   this.separatorBefore = false;
 }
+// Prefer live swflib Key (keydown listeners). Capture-at-load stub always returned false.
+var _KeyImpl = (typeof Key !== 'undefined' && Key && typeof Key.isDown === 'function')
+  ? Key
+  : {
+      _down: Object.create(null),
+      _last: 0,
+      isDown: function (code) { return !!this._down[code | 0]; },
+      getCode: function () { return this._last; },
+      getAscii: function () { return this._last; },
+      SPACE: 32, ENTER: 13, UP: 38, DOWN: 40, LEFT: 37, RIGHT: 39
+    };
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function' && !_KeyImpl._swoofBound) {
+  _KeyImpl._swoofBound = true;
+  if (!_KeyImpl._down) _KeyImpl._down = Object.create(null);
+  window.addEventListener('keydown', function (e) {
+    _KeyImpl._down[e.keyCode] = true;
+    _KeyImpl._last = e.keyCode;
+  }, true);
+  window.addEventListener('keyup', function (e) {
+    _KeyImpl._down[e.keyCode] = false;
+    _KeyImpl._last = e.keyCode;
+  }, true);
+}
+try { if (typeof globalThis !== 'undefined') globalThis.Key = _KeyImpl; } catch (_) {}
+
 var globals = {
   Math: Math, String: String, Array: Array, Object: Object, Number: Number, Boolean: Boolean, Date: Date,
   Mouse: typeof Mouse !== 'undefined' ? Mouse : { hide: function () {}, show: function () {} },
-  Key: typeof Key !== 'undefined' ? Key : { isDown: function () { return false; } },
+  Key: _KeyImpl,
   Stage: typeof Stage !== 'undefined' ? Stage : {},
   SharedObject: typeof SharedObject !== 'undefined' ? SharedObject : { getLocal: function () { return { data: {}, flush: function () {} }; } },
   System: typeof System !== 'undefined' ? System : { security: { allowDomain: function () {}, allowInsecureDomain: function () {}, sandboxType: 'remote' }, capabilities: { version: 'MAC 9,0,0,0' } },
@@ -1161,7 +1187,18 @@ var globals = {
   MovieClip: typeof MovieClip !== 'undefined' ? MovieClip : undefined,
   ContextMenu: ContextMenu,
   ContextMenuItem: ContextMenuItem,
-  Sound: typeof Sound !== 'undefined' ? Sound : function () { this.attachSound = function () {}; this.start = function () {}; this.stop = function () {}; },
+  Sound: typeof Sound !== 'undefined' ? Sound : function () {
+    this._id = null;
+    this.attachSound = function (id) { this._id = id; };
+    this.start = function (offset, loops) {
+      if (typeof __swoof_swflib !== 'undefined' && __swoof_swflib.playSound) {
+        return __swoof_swflib.playSound(this._id, loops);
+      }
+      return null;
+    };
+    this.stop = function () {};
+    this.play = this.start;
+  },
 };
 var _clips = Object.create(null);
 var _enterFrameErrorCount = 0;
@@ -1171,7 +1208,8 @@ var CLIP_DEFAULTS = {
   currentFrame: 1, totalFrames: 1, framesLoaded: 1,
   name: '', target: '', url: '', dropTarget: '',
   mouseX: 0, mouseY: 0, highQuality: 1, focusRect: true,
-  soundBufTime: 0, quality: 'high', parent: null
+  soundBufTime: 0, quality: 'high', parent: null,
+  text: '', htmlText: '', textColor: 0xffffff
 };
 var FLASH_PROP_ALIAS = {
   _x: 'x', _y: 'y', _xscale: 'scaleX', _yscale: 'scaleY', _alpha: 'alpha',
@@ -1189,17 +1227,57 @@ function _normProp(prop) {
 }
 
 // Never auto-create children for these — breaks ToPrimitive / while(x.length) / Promises
+// Also never vivify text fields: reading .text must not create a clip named "text"
+// (String(clip) → "[movieclip text]" littered across the HUD).
 var NO_VIVIFY = {
   toString: 1, valueOf: 1, constructor: 1, prototype: 1, __proto__: 1,
   then: 1, inspect: 1, toJSON: 1, toLocaleString: 1, hasOwnProperty: 1,
   isPrototypeOf: 1, propertyIsEnumerable: 1, length: 1, name: 1,
   nodeType: 1, splice: 1, push: 1, pop: 1, shift: 1, unshift: 1,
-  slice: 1, indexOf: 1, concat: 1, join: 1, call: 1, apply: 1, bind: 1
+  slice: 1, indexOf: 1, concat: 1, join: 1, call: 1, apply: 1, bind: 1,
+  text: 1, htmlText: 1, textColor: 1, selectable: 1, multiline: 1,
+  wordWrap: 1, border: 1, background: 1, type: 1, embedFonts: 1,
+  enabled: 1, tabEnabled: 1, mouseEnabled: 1, buttonMode: 1,
+  filters: 1, mask: 1, blendMode: 1, cacheAsBitmap: 1
 };
 
 function _canVivify(key) {
   return typeof key === 'string' && /^[a-z]/.test(key) && !NO_VIVIFY[key] &&
     key.indexOf('on') !== 0;
+}
+
+function _spriteHead(mc) {
+  if (!mc || mc._swoofSpriteId == null) return null;
+  if (typeof ensureSpritePlay !== 'function' || typeof spritePlay === 'undefined') return null;
+  var id = mc._swoofSpriteId;
+  var info = (typeof CHARACTERS !== 'undefined') ? CHARACTERS[String(id)] : null;
+  var len = (info && info.frames && info.frames.length) || (mc.totalFrames | 0) || 1;
+  return ensureSpritePlay(id, len);
+}
+
+function _resolveClipFrame(mc, f) {
+  var len = Math.max(1, mc.totalFrames | 0);
+  if (typeof f === 'string') {
+    // Frame labels live on the sprite's timeline (CHARACTERS[id].frames[i].label).
+    var sid = mc && mc._swoofSpriteId;
+    var info = (sid != null && typeof CHARACTERS !== 'undefined')
+      ? CHARACTERS[String(sid)] : null;
+    var frames = info && info.frames;
+    if (frames && frames.length) {
+      for (var i = 0; i < frames.length; i++) {
+        if (frames[i] && frames[i].label === f) return i;
+      }
+    }
+    // Unknown label — stay put (do not snap to 0; that re-enters frame-0 scripts forever).
+    var cur = mc && mc.currentFrame != null ? (mc.currentFrame | 0) - 1 : 0;
+    if (cur < 0) cur = 0;
+    if (cur >= len) cur = len - 1;
+    return cur;
+  }
+  var n = f | 0;
+  if (n >= 1 && n <= len) return n - 1; // Flash 1-based
+  if (n < 0) return 0;
+  return n % len; // 0-based ActionGotoFrame / internal
 }
 
 function createMovieClip(name) {
@@ -1210,12 +1288,52 @@ function createMovieClip(name) {
     alpha: 100, visible: true, rotation: 0,
     currentFrame: 1, totalFrames: 1, framesLoaded: 1,
     parent: null,
-    gotoAndPlay: function () {},
-    gotoAndStop: function () {},
-    play: function () {},
-    stop: function () {},
-    nextFrame: function () {},
-    prevFrame: function () {},
+    gotoAndPlay: function (f) {
+      var s = _spriteHead(this);
+      if (!s) return;
+      var prev = s.frame | 0;
+      s.frame = _resolveClipFrame(this, f);
+      s.playing = true;
+      this.currentFrame = (s.frame | 0) + 1;
+      // Only fire destination scripts when the playhead actually moved —
+      // same-frame label/number gotos would recurse (frame0 → "attack1" → 0).
+      if ((s.frame | 0) === prev) return;
+      try {
+        if (typeof runSpriteFrameScripts === 'function') runSpriteFrameScripts(this._swoofSpriteId, s.frame | 0);
+      } catch (_) {}
+    },
+    gotoAndStop: function (f) {
+      var s = _spriteHead(this);
+      if (!s) return;
+      var prev = s.frame | 0;
+      s.frame = _resolveClipFrame(this, f);
+      s.playing = false;
+      this.currentFrame = (s.frame | 0) + 1;
+      if ((s.frame | 0) === prev) return;
+      try {
+        if (typeof runSpriteFrameScripts === 'function') runSpriteFrameScripts(this._swoofSpriteId, s.frame | 0);
+      } catch (_) {}
+    },
+    play: function () {
+      var s = _spriteHead(this);
+      if (s) s.playing = true;
+    },
+    stop: function () {
+      var s = _spriteHead(this);
+      if (s) s.playing = false;
+    },
+    nextFrame: function () {
+      var s = _spriteHead(this);
+      if (!s) return;
+      s.frame = Math.min((s.frame | 0) + 1, s.len - 1);
+      this.currentFrame = (s.frame | 0) + 1;
+    },
+    prevFrame: function () {
+      var s = _spriteHead(this);
+      if (!s) return;
+      s.frame = Math.max((s.frame | 0) - 1, 0);
+      this.currentFrame = (s.frame | 0) + 1;
+    },
     removeMovieClip: function () {},
     swapDepths: function () {},
     getDepth: function () { return 0; },
@@ -1326,12 +1444,12 @@ function seedClipProps(mc, props) {
       mc[p] = CLIP_DEFAULTS[p];
     } else if (typeof p === 'string' && p.indexOf('on') === 0) {
       mc[p] = undefined;
-    } else if (typeof p === 'string' && /^[a-z]/.test(p)) {
+    } else if (typeof p === 'string' && _canVivify(p)) {
       var child = createMovieClip(p);
       child.parent = mc;
       mc[p] = child;
     } else {
-      mc[p] = undefined;
+      mc[p] = (p === 'text' || p === 'htmlText') ? '' : undefined;
     }
   }
   return mc;
@@ -1351,13 +1469,183 @@ if (typeof __swoof_root !== 'undefined' && __swoof_root) {
   if (typeof window !== 'undefined' && window.__swoof) window.__swoof.root = root;
 }
 
+/** Named PlaceObject instance (playButton_mc, navi, …) for clip-action binding. */
+function _ensureNamedClip(name, characterId) {
+  name = _normProp(name);
+  var mc = root[name];
+  if (!mc || typeof mc !== 'object') {
+    mc = createMovieClip(name);
+    mc.parent = root;
+    root[name] = mc;
+  }
+  if (characterId != null && mc._swoofSpriteId == null) {
+    mc._swoofSpriteId = characterId | 0;
+    var info = (typeof CHARACTERS !== 'undefined') ? CHARACTERS[String(characterId)] : null;
+    if (info && info.frames && info.frames.length) {
+      mc.totalFrames = info.frames.length;
+      mc.framesLoaded = info.frames.length;
+    }
+    if (typeof ensureSpritePlay === 'function') {
+      ensureSpritePlay(characterId | 0, mc.totalFrames | 0);
+    }
+  }
+  return mc;
+}
+
+/** Update root/stage mouse + fire onPress/onRelease on named hit targets. */
+function _bindAvm1Pointer() {
+  if (typeof document === 'undefined') return;
+  var canvas = document.getElementById('stage');
+  if (!canvas || canvas._swoofAvm1Pointer) return;
+  canvas._swoofAvm1Pointer = true;
+  canvas.style.touchAction = 'none';
+  canvas.tabIndex = 0;
+
+  function stageCoords(e) {
+    var rect = canvas.getBoundingClientRect();
+    var sx = canvas.width / Math.max(1, rect.width);
+    var sy = canvas.height / Math.max(1, rect.height);
+    return {
+      x: (e.clientX - rect.left) * sx,
+      y: (e.clientY - rect.top) * sy
+    };
+  }
+
+  function setMouse(x, y) {
+    root.mouseX = x;
+    root.mouseY = y;
+    try {
+      if (typeof __swoof_swflib !== 'undefined' && __swoof_swflib.stage) {
+        __swoof_swflib.stage._mouseX = x;
+        __swoof_swflib.stage._mouseY = y;
+      }
+    } catch (_) {}
+  }
+
+  function hitNamed(x, y) {
+    // Prefer display-list named places (accurate matrix). Fall back to clip x/y/width/height.
+    var best = null;
+    var bestDepth = -1;
+    if (typeof displayList !== 'undefined' && displayList) {
+      for (var d in displayList) {
+        if (!Object.prototype.hasOwnProperty.call(displayList, d)) continue;
+        var e = displayList[d];
+        if (!e || !e.name) continue;
+        var m = e.matrix || { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
+        var px = (m.tx || 0) / 20;
+        var py = (m.ty || 0) / 20;
+        var info = (typeof CHARACTERS !== 'undefined') ? CHARACTERS[String(e.characterId)] : null;
+        // Sprites often lack bounds — use a generous hit box so menu buttons work.
+        var b = (info && info.bounds) || { x: 0, y: 0, w: 160, h: 60 };
+        var w = Math.max(40, (b.w || 160) * Math.abs(m.a || 1));
+        var h = Math.max(24, (b.h || 60) * Math.abs(m.d || 1));
+        var left = px + (b.x || 0);
+        var top = py + (b.y || 0);
+        if (x >= left && x <= left + w && y >= top && y <= top + h) {
+          var depth = d | 0;
+          if (depth >= bestDepth) {
+            bestDepth = depth;
+            best = e.name;
+          }
+        }
+      }
+    }
+    if (best) return _ensureNamedClip(best);
+    // Fallback: scan root children with handlers
+    for (var key in root) {
+      if (!Object.prototype.hasOwnProperty.call(root, key)) continue;
+      var clip = root[key];
+      if (!clip || typeof clip !== 'object') continue;
+      if (typeof clip.onPress !== 'function' && typeof clip.onRelease !== 'function') continue;
+      var cx = +clip.x || 0, cy = +clip.y || 0;
+      var cw = +clip.width || 120, ch = +clip.height || 40;
+      // Flash scaleX is often 100-based on these stubs
+      if (cw > 0 && ch > 0 && x >= cx && x <= cx + cw && y >= cy && y <= cy + ch) {
+        return clip;
+      }
+    }
+    return null;
+  }
+
+  var _pressed = null;
+  canvas.addEventListener('mousemove', function (e) {
+    var p = stageCoords(e);
+    setMouse(p.x, p.y);
+  }, true);
+  function fireClick(target) {
+    if (!target) return;
+    if (typeof target.onPress === 'function') {
+      try { target.onPress(); } catch (err) {
+        if (typeof console !== 'undefined') console.warn('swoof: onPress', err && err.message ? err.message : err);
+      }
+    }
+    if (typeof target.onRelease === 'function') {
+      try { target.onRelease(); } catch (err) {
+        if (typeof console !== 'undefined') console.warn('swoof: onRelease', err && err.message ? err.message : err);
+      }
+    } else if (target.name === 'playButton_mc' || target === root.playButton_mc) {
+      // Bubble Tanks: play button is a sprite with no PlaceObject clip actions;
+      // the timeline defines ClickPlay() and the IDE wired it in the FLA.
+      if (typeof root.ClickPlay === 'function') {
+        try { root.ClickPlay(); } catch (_) {}
+      }
+    }
+  }
+
+  canvas.addEventListener('mousedown', function (e) {
+    var p = stageCoords(e);
+    setMouse(p.x, p.y);
+    canvas.focus();
+    var hit = hitNamed(p.x, p.y);
+    _pressed = hit;
+    if (hit && typeof hit.onPress === 'function') {
+      try { hit.onPress(); } catch (err) {
+        if (typeof console !== 'undefined') console.warn('swoof: onPress', err && err.message ? err.message : err);
+      }
+    }
+  }, true);
+  canvas.addEventListener('mouseup', function (e) {
+    var p = stageCoords(e);
+    setMouse(p.x, p.y);
+    var hit = hitNamed(p.x, p.y);
+    var target = hit || _pressed;
+    if (target && typeof target.onRelease === 'function') {
+      try { target.onRelease(); } catch (err) {
+        if (typeof console !== 'undefined') console.warn('swoof: onRelease', err && err.message ? err.message : err);
+      }
+    } else if (target && (target.name === 'playButton_mc' || target === root.playButton_mc)) {
+      if (typeof root.ClickPlay === 'function') {
+        try { root.ClickPlay(); } catch (_) {}
+      }
+    }
+    _pressed = null;
+  }, true);
+}
+if (typeof document !== 'undefined') {
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', _bindAvm1Pointer);
+  } else {
+    _bindAvm1Pointer();
+  }
+}
+
 function _clip(id, seedProps) {
   var key = String(id);
   if (!_clips[key]) {
     var mc = createMovieClip('sprite_' + key);
     mc.parent = root;
+    mc._swoofSpriteId = id | 0;
+    var info = (typeof CHARACTERS !== 'undefined') ? CHARACTERS[key] : null;
+    if (info && info.frames && info.frames.length) {
+      mc.totalFrames = info.frames.length;
+      mc.framesLoaded = info.frames.length;
+    }
     _clips[key] = mc;
     root['sprite_' + key] = mc;
+    // Register playhead so frame scripts' stop()/play() can control it.
+    if (typeof ensureSpritePlay === 'function') {
+      ensureSpritePlay(id | 0, mc.totalFrames | 0);
+    }
   }
   if (seedProps && seedProps.length) seedClipProps(_clips[key], seedProps);
   return _clips[key];
@@ -1373,7 +1661,7 @@ function runClipScript(mc, fn) {
 }
 
 function _enterFrameAll() {
-  var budget = 64; // hard cap per tick — avoids page freezes from runaway handlers
+  var budget = 96; // hard cap per tick — avoids page freezes from runaway handlers
   function visit(clip) {
     if (budget <= 0 || !clip || typeof clip !== 'object') return;
     if (typeof clip.onEnterFrame === 'function') {
@@ -1388,6 +1676,13 @@ function _enterFrameAll() {
     }
   }
   visit(root);
+  // Named PlaceObjects (actions_mc, avatar, …) hold onEnterFrame from clip actions.
+  for (var key in root) {
+    if (budget <= 0) break;
+    if (!Object.prototype.hasOwnProperty.call(root, key)) continue;
+    if (key.indexOf('sprite_') === 0) continue;
+    visit(root[key]);
+  }
   for (var id in _clips) {
     if (budget <= 0) break;
     if (Object.prototype.hasOwnProperty.call(_clips, id)) visit(_clips[id]);

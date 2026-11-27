@@ -7,7 +7,7 @@ import { mkdirSync, writeFileSync, rmSync } from 'fs';
 import { basename, join } from 'path';
 import { encodeBitmap, encodeSound } from './asset-encoder.js';
 import { SWFLIB_SOURCE } from '../runtime/index.js';
-import { buildDisplayList } from '../transpiler/timeline/display-list.js';
+import { buildDisplayList, buildSymbolClasses } from '../transpiler/timeline/display-list.js';
 import { generateTimelineEngine } from '../transpiler/timeline/timeline-codegen.js';
 
 /** @import { DiagnosticsCollector } from '../util/diagnostics.js' */
@@ -138,6 +138,7 @@ export function emit(input, swfPath, outputDir, diagnostics, opts = {}) {
   const frameCount = header.frameCount || 1;
 
   const displayList = buildDisplayList(tags, symbolTable, diagnostics);
+  const symbolClasses = buildSymbolClasses(tags);
   const timelineJs = generateTimelineEngine(displayList, {
     frameRate,
     frameCount,
@@ -158,6 +159,7 @@ export function emit(input, swfPath, outputDir, diagnostics, opts = {}) {
     assetManifest,
     actionScriptJs: actionScript.fullJs || '',
     timelineJs,
+    symbolClasses,
   });
 
   const htmlPath = join(bundleDir, 'index.html');
@@ -201,17 +203,66 @@ function buildHtml(opts) {
       justify-content: center;
       overflow: hidden;
     }
-    #stage {
-      background: ${backgroundColor};
+    #stage-wrap {
+      position: relative;
       aspect-ratio: ${stageW} / ${stageH};
       width: min(100vw, ${stageW}px, calc(100vh * ${stageW} / ${stageH}));
       height: auto;
       max-height: 100vh;
+      background: ${backgroundColor};
+    }
+    #stage {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+    /* HTML overlay in stage-pixel space, scaled to match the canvas CSS box */
+    #stage-hud {
+      position: absolute;
+      left: 0; top: 0;
+      width: ${stageW}px;
+      height: ${stageH}px;
+      transform-origin: 0 0;
+      pointer-events: none;
+      overflow: hidden;
+    }
+    #stage-hud .swoof-hud {
+      position: absolute;
+      pointer-events: auto;
+      box-sizing: border-box;
+      line-height: 1.15;
+      white-space: pre-wrap;
+      overflow: hidden;
+      border: none;
+      background: transparent;
+      color: #f0f0f0;
+      font-family: Arial, Helvetica, sans-serif;
+      margin: 0;
+      padding: 0;
+      cursor: default;
+    }
+    #stage-hud button.swoof-hud {
+      cursor: pointer;
+      background: rgba(255,255,255,0.08);
+      border: 1px solid rgba(255,255,255,0.35);
+      color: #fff;
+    }
+    #stage-hud button.swoof-hud:hover {
+      background: rgba(255,255,255,0.18);
+    }
+    #stage-hud input.swoof-hud, #stage-hud textarea.swoof-hud {
+      background: rgba(0,0,0,0.35);
+      border: 1px solid rgba(255,255,255,0.25);
+      color: #fff;
+      padding: 2px 4px;
     }
   </style>
 </head>
 <body>
-  <canvas id="stage" width="${stageW}" height="${stageH}" aria-label="${escapeHtml(title)}"></canvas>
+  <div id="stage-wrap">
+    <canvas id="stage" width="${stageW}" height="${stageH}" aria-label="${escapeHtml(title)}"></canvas>
+    <div id="stage-hud" aria-hidden="false"></div>
+  </div>
 ${scripts}
 </body>
 </html>
@@ -231,9 +282,11 @@ function buildBundleJs(opts) {
     assetManifest,
     actionScriptJs,
     timelineJs,
+    symbolClasses = [],
   } = opts;
 
   const manifestLiteral = JSON.stringify(assetManifest, null, 2);
+  const symbolsLiteral = JSON.stringify(symbolClasses);
   const asBlock = actionScriptJs && actionScriptJs.trim()
     ? actionScriptJs
     : '  /* no ActionScript in this SWF */';
@@ -251,6 +304,7 @@ function buildBundleJs(opts) {
   var STAGE_HEIGHT = ${stageH};
   var FRAME_RATE = ${JSON.stringify(frameRate)};
   var BACKGROUND = ${JSON.stringify(backgroundColor)};
+  var SYMBOL_CLASSES = ${symbolsLiteral};
 
   var ASSETS = ${manifestLiteral};
 
@@ -260,39 +314,36 @@ function buildBundleJs(opts) {
   var ctx = canvas ? canvas.getContext("2d") : null;
 
   function loadAssets() {
-    var promises = ASSETS.map(function (asset) {
+    // Bitmaps block boot (needed to paint). Audio loads in the background —
+    // waiting on canplaythrough for hundreds of sounds (Plazma) hangs forever.
+    var bitmapPromises = [];
+    ASSETS.forEach(function (asset) {
       if (!asset.path) {
         loaded[asset.id] = null;
-        return Promise.resolve();
+        return;
       }
       if (asset.type === "bitmap") {
-        return new Promise(function (resolve) {
+        bitmapPromises.push(new Promise(function (resolve) {
           var img = new Image();
           img.onload = function () { loaded[asset.id] = img; resolve(); };
           img.onerror = function () { loaded[asset.id] = null; resolve(); };
           img.src = asset.path;
-        });
+        }));
+        return;
       }
       if (asset.type === "audio") {
-        return new Promise(function (resolve) {
+        try {
           var audio = new Audio();
           audio.preload = "auto";
-          var done = false;
-          function finish() {
-            if (done) return;
-            done = true;
-            loaded[asset.id] = audio;
-            resolve();
-          }
-          audio.oncanplaythrough = finish;
-          audio.onloadeddata = finish;
-          audio.onerror = function () { loaded[asset.id] = null; resolve(); };
+          loaded[asset.id] = audio;
+          audio.addEventListener("error", function () { loaded[asset.id] = null; });
           audio.src = asset.path;
-        });
+        } catch (_) {
+          loaded[asset.id] = null;
+        }
       }
-      return Promise.resolve();
     });
-    return Promise.all(promises);
+    return Promise.all(bitmapPromises);
   }
 
   ${engine}
@@ -312,6 +363,15 @@ function buildBundleJs(opts) {
   };
   var __swoof_root = root;
 
+  // Wire AS3 stage size + bitmap assets into BitmapData for beginBitmapFill / Bitmap
+  if (typeof __swoof_swflib !== 'undefined' && __swoof_swflib.stage) {
+    __swoof_swflib.stage.stageWidth = STAGE_WIDTH;
+    __swoof_swflib.stage.stageHeight = STAGE_HEIGHT;
+    __swoof_swflib.stage.frameRate = FRAME_RATE;
+    __swoof_swflib.stage.loaderInfo.width = STAGE_WIDTH;
+    __swoof_swflib.stage.loaderInfo.height = STAGE_HEIGHT;
+  }
+
   window.__swoof = {
     stageWidth: STAGE_WIDTH,
     stageHeight: STAGE_HEIGHT,
@@ -325,6 +385,13 @@ function buildBundleJs(opts) {
     characters: CHARACTERS,
     frames: FRAMES,
     root: root,
+    symbolClasses: SYMBOL_CLASSES,
+    playSound: function (id, loops) {
+      if (typeof __swoof_swflib !== 'undefined' && __swoof_swflib.playSound) {
+        return __swoof_swflib.playSound(id, loops);
+      }
+      return null;
+    },
   };
 
   // --- transpiled ActionScript ---
@@ -334,16 +401,82 @@ function buildBundleJs(opts) {
   // --- boot ---
   // Scene timeline may stop() on frame 0/menu — heartbeat still runs sprites + onEnterFrame.
   // AVM2-only movies (no root FRAME_SCRIPTS) stay stopped on scene 0 until AS navigates.
+  function bindBitmapAssets() {
+    window.__swoof.bitmapData = Object.create(null);
+    if (typeof BitmapData === 'undefined') return;
+    for (var i = 0; i < ASSETS.length; i++) {
+      var a = ASSETS[i];
+      if (a.type !== 'bitmap' || !loaded[a.id]) continue;
+      var img = loaded[a.id];
+      var bd = new BitmapData(img.naturalWidth || a.width || 0, img.naturalHeight || a.height || 0, true);
+      bd._img = img;
+      window.__swoof.bitmapData[a.id] = bd;
+    }
+  }
+
+  function resolveLinkedClass(name) {
+    if (!name || typeof name !== 'string') return null;
+    if (typeof globalThis[name] === 'function') return globalThis[name];
+    var parts = name.split('.');
+    var cur = globalThis;
+    for (var i = 0; i < parts.length; i++) {
+      if (cur == null) break;
+      cur = cur[parts[i]];
+    }
+    if (typeof cur === 'function') return cur;
+    var shortName = parts[parts.length - 1];
+    if (typeof globalThis[shortName] === 'function') return globalThis[shortName];
+    return null;
+  }
+
+  function bootDocumentClass() {
+    // characterId 0 = document class (e.g. pb2_re34_fla.MainTimeline)
+    for (var i = 0; i < SYMBOL_CLASSES.length; i++) {
+      var sc = SYMBOL_CLASSES[i];
+      if (sc.id !== 0) continue;
+      var Cls = resolveLinkedClass(sc.name);
+      if (typeof Cls !== 'function') {
+        if (typeof console !== 'undefined') console.warn('swoof: missing document class', sc.name);
+        continue;
+      }
+      try {
+        var main = new Cls();
+        main.totalFrames = FRAME_COUNT;
+        main.framesLoaded = FRAME_COUNT;
+        main.currentFrame = (timeline.frame | 0) + 1;
+        // Mark as host-driven so goto/stop/play hit the PlaceObject timeline.
+        main._swoofHostTimeline = true;
+        if (typeof __swoof_swflib !== 'undefined' && __swoof_swflib.stage) {
+          __swoof_swflib.stage.addChild(main);
+          globalThis.stage = __swoof_swflib.stage;
+        }
+        window.__swoof.main = main;
+        // Attach named PlaceObject instances before frame scripts run
+        // (frame1 does this.darkness.alpha / this.conti.visible = …).
+        if (typeof syncNamedInstances === 'function') syncNamedInstances(main);
+        // Run AS3 frame scripts for the landed frame (addFrameScript index 0 = frame1).
+        if (typeof runAs3FrameScripts === 'function') {
+          try { runAs3FrameScripts(main, timeline.frame | 0); } catch (e0) {
+            if (typeof console !== 'undefined') console.warn('swoof: as3 frame scripts', e0 && e0.message ? e0.message : e0);
+          }
+        }
+      } catch (err) {
+        if (typeof console !== 'undefined') console.warn('swoof: document class', sc.name, err && err.message ? err.message : err);
+      }
+    }
+  }
+
   window.addEventListener("load", function () {
     loadAssets().then(function () {
+      bindBitmapAssets();
       timeline.rebuild();
-      var hasRootScripts = false;
-      for (var i = 0; i < FRAME_SCRIPTS.length; i++) {
-        if (FRAME_SCRIPTS[i] && FRAME_SCRIPTS[i].length) { hasRootScripts = true; break; }
-      }
-      timeline.playing = hasRootScripts;
+      // Always boot stopped — frame-0 scripts call play()/stop() as needed.
+      // (Old: playing=!!FRAME_SCRIPTS raced past preloader into buffer_sound.)
+      timeline.playing = false;
       timeline.enter();
+      bootDocumentClass();
       timeline.start(); // heartbeat always (sprites animate even when scene is stopped)
+      try { timeline.render(); } catch (_) {}
     });
   });
 })();

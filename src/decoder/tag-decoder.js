@@ -105,10 +105,10 @@ function decodeTagInner(raw, doc, diagnostics) {
       return decodePlaceObject1(r);
 
     case TAG.PlaceObject2:
-      return decodePlaceObject2(r);
+      return decodePlaceObject2(r, doc && doc.header && doc.header.version);
 
     case TAG.PlaceObject3:
-      return decodePlaceObject3(r);
+      return decodePlaceObject3(r, doc && doc.header && doc.header.version);
 
     // --- RemoveObject ---
     case TAG.RemoveObject:
@@ -308,7 +308,7 @@ function decodePlaceObject1(r) {
   };
 }
 
-function decodePlaceObject2(r) {
+function decodePlaceObject2(r, swfVersion) {
   const flags = r.readUI8();
   const move        = !!(flags & 0x01);
   const hasCharId   = !!(flags & 0x02);
@@ -326,11 +326,16 @@ function decodePlaceObject2(r) {
   if (hasRatio) r.readUI16();
   const name = hasName ? r.readString() : undefined;
   if (hasClip) r.readUI16();
+  let clipActions;
+  if (hasActions) {
+    try { clipActions = decodeClipActions(r, swfVersion); }
+    catch (_) { clipActions = undefined; }
+  }
 
-  return { type: 'PlaceObject2', depth, characterId, matrix, move, name };
+  return { type: 'PlaceObject2', depth, characterId, matrix, move, name, clipActions };
 }
 
-function decodePlaceObject3(r) {
+function decodePlaceObject3(r, swfVersion) {
   const flags1 = r.readUI8();
   const flags2 = r.readUI8();
   const move        = !!(flags1 & 0x01);
@@ -349,8 +354,82 @@ function decodePlaceObject3(r) {
   if (hasRatio) r.readUI16();
   const name = hasName ? r.readString() : undefined;
   if (hasClip) r.readUI16();
+  // PlaceObject3 has extra filter/blend fields before clip actions when flags2 bits set —
+  // skip known optional blocks so we can still reach CLIPACTIONS.
+  if (flags2 & 0x01) r.readString(); // class name
+  if (flags2 & 0x02) { /* surface filter list */ try { skipFilters(r); } catch (_) {} }
+  if (flags2 & 0x04) r.readUI8(); // blend mode
+  if (flags2 & 0x08) r.readUI8(); // bitmap cache
+  if (flags2 & 0x10) r.readUI8(); // visible
+  if (flags2 & 0x20) r.readUI32(); // background color
+  let clipActions;
+  if (hasActions) {
+    try { clipActions = decodeClipActions(r, swfVersion); }
+    catch (_) { clipActions = undefined; }
+  }
 
-  return { type: 'PlaceObject3', depth, characterId, matrix, move, name };
+  return { type: 'PlaceObject3', depth, characterId, matrix, move, name, clipActions };
+}
+
+/**
+ * SWF CLIPACTIONS → [{ eventFlags, keyCode?, bytecode }]
+ * Event flag bits (SWF6+ UI32): press=0x400, release=0x800, enterFrame=0x2, …
+ * @param {BitReader} r
+ * @param {number} [swfVersion]
+ */
+function decodeClipActions(r, swfVersion) {
+  const v = swfVersion || 9;
+  const wide = v >= 6;
+  try { r.readUI16(); } catch (_) { return []; } // reserved
+  try {
+    if (wide) r.readUI32();
+    else r.readUI16();
+  } catch (_) { return []; } // allEventFlags
+
+  /** @type {{ eventFlags: number, keyCode?: number, bytecode: Uint8Array }[]} */
+  const out = [];
+  for (;;) {
+    let eventFlags;
+    try {
+      eventFlags = wide ? r.readUI32() : r.readUI16();
+    } catch (_) { break; }
+    if (!eventFlags) break;
+    let size;
+    try { size = r.readUI32(); } catch (_) { break; }
+    if (size < 0 || size > 1e7) break;
+    let keyCode;
+    let payload = size;
+    if (eventFlags & 0x20000) { // ClipEventKeyPress
+      try { keyCode = r.readUI8(); } catch (_) { break; }
+      payload = size - 1;
+    }
+    if (payload < 0) break;
+    const start = r.bytePos;
+    const end = start + payload;
+    if (end > r.length) break;
+    const bytecode = r._bytes.slice(start, end);
+    r.seek(end);
+    out.push(keyCode != null ? { eventFlags, keyCode, bytecode } : { eventFlags, bytecode });
+  }
+  return out;
+}
+
+/** Best-effort skip of FILTERLIST so PlaceObject3 clip actions stay reachable. */
+function skipFilters(r) {
+  const n = r.readUI8();
+  for (let i = 0; i < n; i++) {
+    const type = r.readUI8();
+    // Incomplete skip — if we mis-parse, clipActions may be empty (safe).
+    if (type === 0) { // DropShadow
+      r.readRGBA(); r.readUI16(); r.readUI16(); r.readUI16(); r.readUI16(); r.readUI16(); r.readUI8();
+    } else if (type === 1) { // Blur
+      r.readUI16(); r.readUI16(); r.readUI8();
+    } else if (type === 2) { // Glow
+      r.readRGBA(); r.readUI16(); r.readUI16(); r.readUI16(); r.readUI8();
+    } else {
+      break;
+    }
+  }
 }
 
 function decodeDefineShape(r, rawData, version) {
@@ -406,21 +485,63 @@ function decodeDefineFont2(r, rawData, version) {
 }
 
 function decodeDefineEditText(r, rawData) {
+  // SWF DefineEditText: UI16 flags —
+  // bit0 HasText, bit1 WordWrap, bit2 Multiline, bit3 Password, bit4 ReadOnly,
+  // bit5 HasTextColor, bit6 HasMaxLength, bit7 HasFont, bit8 HasFontClass, bit9 AutoSize,
+  // bit10 HasLayout, bit11 NoSelect, bit12 Border, bit13 WasStatic, bit14 HTML, bit15 UseOutlines
   const characterId = r.readUI16();
   const bounds = r.readRect();
   r.align();
   const flags = r.readUI16();
-  const hasText     = !!(flags & 0x0001);
-  const readOnly    = !!(flags & 0x0800);
-  const hasFont     = !!(flags & 0x0002);
-  if (hasFont) { r.readUI16(); r.readUI16(); } // fontId, fontHeight
-  if (flags & 0x0004) r.readRGB();              // textColor (3 bytes if no alpha)
-  if (flags & 0x0008) r.readSI16();             // maxLength
-  if (flags & 0x0020) r.readUI8();              // align
-  r.readUI16(); r.readUI16(); r.readUI16(); r.readUI16(); // leftMargin, rightMargin, indent, leading
+  const hasText = !!(flags & 0x0001);
+  const multiline = !!(flags & 0x0004);
+  const readOnly = !!(flags & 0x0010);
+  const hasTextColor = !!(flags & 0x0020);
+  const hasMaxLength = !!(flags & 0x0040);
+  const hasFont = !!(flags & 0x0080);
+  const hasFontClass = !!(flags & 0x0100);
+  const hasLayout = !!(flags & 0x0400);
+  const html = !!(flags & 0x4000);
+
+  let fontId = 0;
+  let fontHeight = 240; // twips
+  let color = '#ffffff';
+  if (hasFont) {
+    fontId = r.readUI16();
+    fontHeight = r.readUI16();
+  }
+  if (hasFontClass) r.readString();
+  if (hasTextColor) {
+    const red = r.readUI8();
+    const green = r.readUI8();
+    const blue = r.readUI8();
+    const alpha = r.readUI8();
+    color = `rgba(${red},${green},${blue},${alpha / 255})`;
+  }
+  if (hasMaxLength) r.readUI16();
+  if (hasLayout) {
+    r.readUI8();
+    r.readUI16();
+    r.readUI16();
+    r.readUI16();
+    r.readUI16();
+  }
   const variableName = r.readString();
-  const initialText = hasText ? r.readString() : undefined;
-  return { type: 'EditText', characterId, bounds, variableName, initialText, readOnly, rawData };
+  const initialText = hasText ? r.readString() : '';
+  return {
+    type: 'EditText',
+    characterId,
+    bounds,
+    variableName,
+    initialText,
+    readOnly,
+    fontId,
+    fontHeight,
+    color,
+    multiline,
+    html,
+    rawData,
+  };
 }
 
 function decodeDefineBitsLossless(r, rawData, version, diagnostics) {

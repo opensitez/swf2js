@@ -53,39 +53,326 @@
   Matrix.prototype.clone = function () {
     return new Matrix(this.a, this.b, this.c, this.d, this.tx, this.ty);
   };
-  Matrix.prototype.concat = function () { return this; };
-  Matrix.prototype.translate = function (x, y) { this.tx += x; this.ty += y; return this; };
-  Matrix.prototype.scale = function (sx, sy) { this.a *= sx; this.d *= sy; return this; };
-  Matrix.prototype.rotate = function () { return this; };
+  Matrix.prototype.copyFrom = function (m) {
+    if (!m) return this;
+    this.a = m.a; this.b = m.b; this.c = m.c; this.d = m.d; this.tx = m.tx; this.ty = m.ty;
+    return this;
+  };
+  Matrix.prototype.concat = function (m) {
+    if (!m) return this;
+    var a = this.a * m.a + this.b * m.c;
+    var b = this.a * m.b + this.b * m.d;
+    var c = this.c * m.a + this.d * m.c;
+    var d = this.c * m.b + this.d * m.d;
+    var tx = this.tx * m.a + this.ty * m.c + m.tx;
+    var ty = this.tx * m.b + this.ty * m.d + m.ty;
+    this.a = a; this.b = b; this.c = c; this.d = d; this.tx = tx; this.ty = ty;
+    return this;
+  };
+  Matrix.prototype.translate = function (x, y) {
+    this.tx += +x || 0;
+    this.ty += +y || 0;
+    return this;
+  };
+  Matrix.prototype.scale = function (sx, sy) {
+    sx = sx == null ? 1 : +sx;
+    sy = sy == null ? sx : +sy;
+    this.a *= sx; this.b *= sy; this.c *= sx; this.d *= sy;
+    this.tx *= sx; this.ty *= sy;
+    return this;
+  };
+  Matrix.prototype.rotate = function (angle) {
+    angle = +angle || 0;
+    var cos = Math.cos(angle);
+    var sin = Math.sin(angle);
+    var a = this.a * cos - this.b * sin;
+    var b = this.a * sin + this.b * cos;
+    var c = this.c * cos - this.d * sin;
+    var d = this.c * sin + this.d * cos;
+    var tx = this.tx * cos - this.ty * sin;
+    var ty = this.tx * sin + this.ty * cos;
+    this.a = a; this.b = b; this.c = c; this.d = d; this.tx = tx; this.ty = ty;
+    return this;
+  };
+  Matrix.prototype.invert = function () {
+    var a = this.a, b = this.b, c = this.c, d = this.d, tx = this.tx, ty = this.ty;
+    var det = a * d - b * c;
+    if (!det) {
+      this.identity();
+      return this;
+    }
+    det = 1 / det;
+    this.a = d * det;
+    this.b = -b * det;
+    this.c = -c * det;
+    this.d = a * det;
+    this.tx = (c * ty - d * tx) * det;
+    this.ty = (b * tx - a * ty) * det;
+    return this;
+  };
+  Matrix.prototype.transformPoint = function (p) {
+    p = p || new Point();
+    return new Point(this.a * p.x + this.c * p.y + this.tx, this.b * p.x + this.d * p.y + this.ty);
+  };
+  Matrix.prototype.deltaTransformPoint = function (p) {
+    p = p || new Point();
+    return new Point(this.a * p.x + this.c * p.y, this.b * p.x + this.d * p.y);
+  };
+  Matrix.prototype.createBox = function (scaleX, scaleY, rotation, tx, ty) {
+    this.identity();
+    if (rotation) this.rotate(rotation);
+    this.scale(scaleX == null ? 1 : scaleX, scaleY == null ? 1 : scaleY);
+    this.translate(tx || 0, ty || 0);
+    return this;
+  };
+  Matrix.prototype.createGradientBox = function (width, height, rotation, tx, ty) {
+    this.createBox((width || 0) / 1638.4, (height || 0) / 1638.4, rotation || 0,
+      (tx || 0) + (width || 0) / 2, (ty || 0) + (height || 0) / 2);
+    return this;
+  };
 
-  function Point(x, y) { this.x = x || 0; this.y = y || 0; }
+  function Point(x, y) { this.x = +x || 0; this.y = +y || 0; }
+  Object.defineProperty(Point.prototype, 'length', {
+    get: function () { return Math.sqrt(this.x * this.x + this.y * this.y); },
+  });
   Point.prototype.clone = function () { return new Point(this.x, this.y); };
+  Point.prototype.setTo = function (x, y) { this.x = +x || 0; this.y = +y || 0; return this; };
+  Point.prototype.offset = function (dx, dy) { this.x += +dx || 0; this.y += +dy || 0; return this; };
+  Point.prototype.equals = function (p) { return !!p && this.x === p.x && this.y === p.y; };
+  Point.prototype.add = function (p) { return new Point(this.x + ((p && p.x) || 0), this.y + ((p && p.y) || 0)); };
+  Point.prototype.subtract = function (p) { return new Point(this.x - ((p && p.x) || 0), this.y - ((p && p.y) || 0)); };
+  Point.prototype.normalize = function (thickness) {
+    var len = this.length;
+    if (len) {
+      thickness = thickness == null ? 1 : +thickness;
+      this.x = (this.x / len) * thickness;
+      this.y = (this.y / len) * thickness;
+    }
+    return this;
+  };
   Point.distance = function (a, b) {
     var dx = ((a && a.x) || 0) - ((b && b.x) || 0);
     var dy = ((a && a.y) || 0) - ((b && b.y) || 0);
     return Math.sqrt(dx * dx + dy * dy);
   };
+  Point.interpolate = function (a, b, f) {
+    f = +f || 0;
+    return new Point(((a && a.x) || 0) + ((((b && b.x) || 0) - ((a && a.x) || 0)) * f),
+      ((a && a.y) || 0) + ((((b && b.y) || 0) - ((a && a.y) || 0)) * f));
+  };
+  Point.polar = function (len, angle) {
+    return new Point((+len || 0) * Math.cos(+angle || 0), (+len || 0) * Math.sin(+angle || 0));
+  };
 
   function Rectangle(x, y, w, h) {
-    this.x = x || 0; this.y = y || 0; this.width = w || 0; this.height = h || 0;
+    this.x = +x || 0; this.y = +y || 0; this.width = +w || 0; this.height = +h || 0;
   }
   Object.defineProperties(Rectangle.prototype, {
-    left: { get: function () { return this.x; } },
-    top: { get: function () { return this.y; } },
-    right: { get: function () { return this.x + this.width; } },
-    bottom: { get: function () { return this.y + this.height; } },
+    left: {
+      get: function () { return this.x; },
+      set: function (v) { this.width += this.x - v; this.x = v; },
+    },
+    top: {
+      get: function () { return this.y; },
+      set: function (v) { this.height += this.y - v; this.y = v; },
+    },
+    right: {
+      get: function () { return this.x + this.width; },
+      set: function (v) { this.width = v - this.x; },
+    },
+    bottom: {
+      get: function () { return this.y + this.height; },
+      set: function (v) { this.height = v - this.y; },
+    },
+    topLeft: {
+      get: function () { return new Point(this.x, this.y); },
+      set: function (p) { if (p) { this.x = p.x; this.y = p.y; } },
+    },
+    bottomRight: {
+      get: function () { return new Point(this.right, this.bottom); },
+      set: function (p) { if (p) { this.right = p.x; this.bottom = p.y; } },
+    },
+    size: {
+      get: function () { return new Point(this.width, this.height); },
+      set: function (p) { if (p) { this.width = p.x; this.height = p.y; } },
+    },
   });
   Rectangle.prototype.clone = function () {
     return new Rectangle(this.x, this.y, this.width, this.height);
   };
+  Rectangle.prototype.setTo = function (x, y, w, h) {
+    this.x = +x || 0; this.y = +y || 0; this.width = +w || 0; this.height = +h || 0;
+    return this;
+  };
+  Rectangle.prototype.copyFrom = function (r) {
+    if (!r) return this;
+    return this.setTo(r.x, r.y, r.width, r.height);
+  };
   Rectangle.prototype.contains = function (x, y) {
     return x >= this.x && y >= this.y && x < this.x + this.width && y < this.y + this.height;
+  };
+  Rectangle.prototype.containsPoint = function (p) {
+    return !!p && this.contains(p.x, p.y);
+  };
+  Rectangle.prototype.containsRect = function (r) {
+    return !!r && r.x >= this.x && r.y >= this.y &&
+      r.x + r.width <= this.x + this.width && r.y + r.height <= this.y + this.height;
+  };
+  Rectangle.prototype.isEmpty = function () {
+    return this.width <= 0 || this.height <= 0;
+  };
+  Rectangle.prototype.offset = function (dx, dy) {
+    this.x += +dx || 0; this.y += +dy || 0;
+    return this;
+  };
+  Rectangle.prototype.offsetPoint = function (p) {
+    if (p) this.offset(p.x, p.y);
+    return this;
+  };
+  Rectangle.prototype.inflate = function (dx, dy) {
+    this.x -= +dx || 0; this.width += 2 * (+dx || 0);
+    this.y -= +dy || 0; this.height += 2 * (+dy || 0);
+    return this;
+  };
+  Rectangle.prototype.union = function (r) {
+    if (!r || r.isEmpty()) return this.clone();
+    if (this.isEmpty()) return r.clone();
+    var x = Math.min(this.x, r.x);
+    var y = Math.min(this.y, r.y);
+    return new Rectangle(x, y,
+      Math.max(this.right, r.x + r.width) - x,
+      Math.max(this.bottom, r.y + r.height) - y);
+  };
+  Rectangle.prototype.intersection = function (r) {
+    if (!r) return new Rectangle();
+    var x = Math.max(this.x, r.x);
+    var y = Math.max(this.y, r.y);
+    var w = Math.min(this.right, r.x + r.width) - x;
+    var h = Math.min(this.bottom, r.y + r.height) - y;
+    if (w <= 0 || h <= 0) return new Rectangle();
+    return new Rectangle(x, y, w, h);
+  };
+  Rectangle.prototype.intersects = function (r) {
+    return !this.intersection(r).isEmpty();
   };
 
   function Transform() {
     this.matrix = new Matrix();
     this.colorTransform = new ColorTransform();
+    this.matrix3D = null;
+    this.perspectiveProjection = null;
   }
+
+  /** AS3 Vector.<T> — Array with fixed flag. */
+  function Vector(length, fixed) {
+    var a = [];
+    a.length = length | 0;
+    a.fixed = !!fixed;
+    return a;
+  }
+
+  function Vector3D(x, y, z, w) {
+    this.x = +x || 0; this.y = +y || 0; this.z = +z || 0; this.w = w == null ? 0 : +w;
+  }
+  Object.defineProperty(Vector3D.prototype, 'length', {
+    get: function () { return Math.sqrt(this.x * this.x + this.y * this.y + this.z * this.z); },
+  });
+  Object.defineProperty(Vector3D.prototype, 'lengthSquared', {
+    get: function () { return this.x * this.x + this.y * this.y + this.z * this.z; },
+  });
+  Vector3D.prototype.clone = function () { return new Vector3D(this.x, this.y, this.z, this.w); };
+  Vector3D.prototype.setTo = function (x, y, z) {
+    this.x = +x || 0; this.y = +y || 0; this.z = +z || 0;
+    return this;
+  };
+  Vector3D.prototype.normalize = function () {
+    var len = this.length;
+    if (len) { this.x /= len; this.y /= len; this.z /= len; }
+    return len;
+  };
+  Vector3D.prototype.scaleBy = function (s) {
+    s = +s || 0;
+    this.x *= s; this.y *= s; this.z *= s;
+    return this;
+  };
+  Vector3D.prototype.incrementBy = function (v) {
+    if (v) { this.x += v.x; this.y += v.y; this.z += v.z; }
+    return this;
+  };
+  Vector3D.prototype.decrementBy = function (v) {
+    if (v) { this.x -= v.x; this.y -= v.y; this.z -= v.z; }
+    return this;
+  };
+  Vector3D.prototype.dotProduct = function (v) {
+    return v ? this.x * v.x + this.y * v.y + this.z * v.z : 0;
+  };
+  Vector3D.prototype.crossProduct = function (v) {
+    v = v || new Vector3D();
+    return new Vector3D(
+      this.y * v.z - this.z * v.y,
+      this.z * v.x - this.x * v.z,
+      this.x * v.y - this.y * v.x
+    );
+  };
+  Vector3D.distance = function (a, b) {
+    return Point.distance(
+      { x: (a && a.x) || 0, y: (a && a.y) || 0 },
+      { x: (b && b.x) || 0, y: (b && b.y) || 0 }
+    );
+  };
+  Vector3D.X_AXIS = new Vector3D(1, 0, 0);
+  Vector3D.Y_AXIS = new Vector3D(0, 1, 0);
+  Vector3D.Z_AXIS = new Vector3D(0, 0, 1);
+
+  function _mat4Mul(a, b) {
+    var o = new Array(16);
+    for (var c = 0; c < 4; c++) {
+      for (var r = 0; r < 4; r++) {
+        o[c * 4 + r] =
+          a[0 * 4 + r] * b[c * 4 + 0] +
+          a[1 * 4 + r] * b[c * 4 + 1] +
+          a[2 * 4 + r] * b[c * 4 + 2] +
+          a[3 * 4 + r] * b[c * 4 + 3];
+      }
+    }
+    return o;
+  }
+  function Matrix3D(v) {
+    this.rawData = v && v.length === 16 ? v.slice() : [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+  }
+  Matrix3D.prototype.clone = function () { return new Matrix3D(this.rawData.slice()); };
+  Matrix3D.prototype.identity = function () {
+    this.rawData = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+    return this;
+  };
+  Matrix3D.prototype.append = function (m) {
+    if (m && m.rawData) this.rawData = _mat4Mul(this.rawData, m.rawData);
+    return this;
+  };
+  Matrix3D.prototype.prepend = function (m) {
+    if (m && m.rawData) this.rawData = _mat4Mul(m.rawData, this.rawData);
+    return this;
+  };
+  Matrix3D.prototype.appendTranslation = function (x, y, z) {
+    return this.append(new Matrix3D([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, +x || 0, +y || 0, +z || 0, 1]));
+  };
+  Matrix3D.prototype.prependTranslation = function (x, y, z) {
+    return this.prepend(new Matrix3D([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, +x || 0, +y || 0, +z || 0, 1]));
+  };
+  Matrix3D.prototype.copyFrom = function (m) {
+    if (m && m.rawData) this.rawData = m.rawData.slice();
+    return this;
+  };
+  Matrix3D.prototype.copyRawDataFrom = function (v) {
+    if (v && v.length) {
+      for (var i = 0; i < 16; i++) this.rawData[i] = +v[i] || 0;
+    }
+    return this;
+  };
+  Matrix3D.prototype.copyRawDataTo = function (v) {
+    if (!v) return;
+    for (var i = 0; i < 16; i++) v[i] = this.rawData[i];
+  };
 
   // ---- events ----
   function Event(type, bubbles, cancelable) {
@@ -100,10 +387,98 @@
   Event.prototype.preventDefault = function () {};
   Event.ENTER_FRAME = 'enterFrame';
   Event.ADDED = 'added';
+  Event.ADDED_TO_STAGE = 'addedToStage';
   Event.REMOVED = 'removed';
+  Event.REMOVED_FROM_STAGE = 'removedFromStage';
+  Event.FRAME_CONSTRUCTED = 'frameConstructed';
+  Event.EXIT_FRAME = 'exitFrame';
+  Event.RENDER = 'render';
   Event.COMPLETE = 'complete';
   Event.INIT = 'init';
   Event.RESIZE = 'resize';
+  Event.IO_ERROR = 'ioError';
+  Event.OPEN = 'open';
+  Event.SOUND_COMPLETE = 'soundComplete';
+  Event.CHANGE = 'change';
+  Event.SELECT = 'select';
+  Event.CANCEL = 'cancel';
+  Event.CLOSE = 'close';
+  Event.ACTIVATE = 'activate';
+  Event.DEACTIVATE = 'deactivate';
+  Event.FULLSCREEN = 'fullScreen';
+  Event.MOUSE_LEAVE = 'mouseLeave';
+
+  function IOErrorEvent(type, bubbles, cancelable, text, id) {
+    Event.call(this, type || Event.IO_ERROR, bubbles, cancelable);
+    this.text = text || '';
+    this.errorID = id | 0;
+  }
+  IOErrorEvent.prototype = Object.create(Event.prototype);
+  IOErrorEvent.prototype.constructor = IOErrorEvent;
+  IOErrorEvent.IO_ERROR = 'ioError';
+
+  function ProgressEvent(type, bubbles, cancelable, bytesLoaded, bytesTotal) {
+    Event.call(this, type || ProgressEvent.PROGRESS, bubbles, cancelable);
+    this.bytesLoaded = bytesLoaded | 0;
+    this.bytesTotal = bytesTotal | 0;
+  }
+  ProgressEvent.prototype = Object.create(Event.prototype);
+  ProgressEvent.prototype.constructor = ProgressEvent;
+  ProgressEvent.PROGRESS = 'progress';
+  ProgressEvent.SOCKET_DATA = 'socketData';
+
+  function TimerEvent(type, bubbles, cancelable) {
+    Event.call(this, type || TimerEvent.TIMER, bubbles, cancelable);
+  }
+  TimerEvent.prototype = Object.create(Event.prototype);
+  TimerEvent.prototype.constructor = TimerEvent;
+  TimerEvent.TIMER = 'timer';
+  TimerEvent.TIMER_COMPLETE = 'timerComplete';
+
+  function SecurityErrorEvent(type, bubbles, cancelable, text, id) {
+    Event.call(this, type || SecurityErrorEvent.SECURITY_ERROR, bubbles, cancelable);
+    this.text = text || '';
+    this.errorID = id | 0;
+  }
+  SecurityErrorEvent.prototype = Object.create(Event.prototype);
+  SecurityErrorEvent.prototype.constructor = SecurityErrorEvent;
+  SecurityErrorEvent.SECURITY_ERROR = 'securityError';
+
+  function KeyboardEvent(type, bubbles, cancelable, charCode, keyCode) {
+    Event.call(this, type || KeyboardEvent.KEY_DOWN, bubbles, cancelable);
+    this.charCode = charCode | 0;
+    this.keyCode = keyCode | 0;
+    this.keyLocation = 0;
+    this.ctrlKey = false;
+    this.altKey = false;
+    this.shiftKey = false;
+  }
+  KeyboardEvent.prototype = Object.create(Event.prototype);
+  KeyboardEvent.prototype.constructor = KeyboardEvent;
+  KeyboardEvent.KEY_DOWN = 'keyDown';
+  KeyboardEvent.KEY_UP = 'keyUp';
+
+  var StageScaleMode = {
+    SHOW_ALL: 'showAll',
+    NO_SCALE: 'noScale',
+    EXACT_FIT: 'exactFit',
+    NO_BORDER: 'noBorder',
+  };
+  var StageAlign = {
+    TOP: 'T', BOTTOM: 'B', LEFT: 'L', RIGHT: 'R',
+    TOP_LEFT: 'TL', TOP_RIGHT: 'TR', BOTTOM_LEFT: 'BL', BOTTOM_RIGHT: 'BR',
+  };
+  var StageQuality = {
+    LOW: 'low', MEDIUM: 'medium', HIGH: 'high', BEST: 'best',
+  };
+  var TextFieldType = {
+    DYNAMIC: 'dynamic', INPUT: 'input',
+  };
+  var BlendMode = {
+    NORMAL: 'normal', LAYER: 'layer', MULTIPLY: 'multiply', SCREEN: 'screen',
+    LIGHTEN: 'lighten', DARKEN: 'darken', ADD: 'add', SUBTRACT: 'subtract',
+    DIFFERENCE: 'difference', INVERT: 'invert', OVERLAY: 'overlay', HARDLIGHT: 'hardlight',
+  };
 
   function EventDispatcher() { this._listeners = Object.create(null); }
   EventDispatcher.prototype.addEventListener = function (type, fn) {
@@ -128,6 +503,41 @@
     return !!(this._listeners[type] && this._listeners[type].length);
   };
 
+  function Timer(delay, repeatCount) {
+    EventDispatcher.call(this);
+    this.delay = +delay || 0;
+    this.repeatCount = repeatCount | 0;
+    this.currentCount = 0;
+    this.running = false;
+    this._id = null;
+  }
+  Timer.prototype = Object.create(EventDispatcher.prototype);
+  Timer.prototype.constructor = Timer;
+  Timer.prototype.start = function () {
+    if (this.running) return;
+    var self = this;
+    this.running = true;
+    this._id = setInterval(function () {
+      self.currentCount++;
+      try { self.dispatchEvent(new TimerEvent(TimerEvent.TIMER)); } catch (_) {}
+      if (self.repeatCount > 0 && self.currentCount >= self.repeatCount) {
+        self.stop();
+        try { self.dispatchEvent(new TimerEvent(TimerEvent.TIMER_COMPLETE)); } catch (_) {}
+      }
+    }, Math.max(1, this.delay | 0));
+  };
+  Timer.prototype.stop = function () {
+    this.running = false;
+    if (this._id != null) {
+      clearInterval(this._id);
+      this._id = null;
+    }
+  };
+  Timer.prototype.reset = function () {
+    this.stop();
+    this.currentCount = 0;
+  };
+
   function MouseEvent(type, bubbles, cancelable) {
     Event.call(this, type || 'mouseEvent', bubbles, cancelable);
     this.localX = 0;
@@ -143,23 +553,101 @@
   MouseEvent.MOUSE_OUT = 'mouseOut';
 
   // ---- display ----
+  function makeLoaderInfo() {
+    var bytes = new ByteArray();
+    // Minimal SWF-like payload so version_hash can iterate bytes[i]
+    bytes.writeUTFBytes('FWS');
+    bytes.writeByte(9);
+    bytes.writeUnsignedInt(64);
+    bytes.position = 0;
+    return {
+      bytesLoaded: 1,
+      bytesTotal: 1,
+      bytes: bytes,
+      // Non-empty so `.url.search("http")` / `.indexOf("file:")` don't throw
+      url: 'http://localhost/swoof.swf',
+      parameters: {},
+      contentType: 'application/x-shockwave-flash',
+      swfVersion: 9,
+      width: 0,
+      height: 0,
+      frameRate: 30,
+    };
+  }
   function DisplayObject() {
     EventDispatcher.call(this);
-    this.x = 0; this.y = 0; this.scaleX = 1; this.scaleY = 1;
-    this.rotation = 0; this.alpha = 1; this.visible = true;
+    this.x = 0; this.y = 0; this.z = 0;
+    this.scaleX = 1; this.scaleY = 1; this.scaleZ = 1;
+    this.rotation = 0; this.rotationX = 0; this.rotationY = 0; this.rotationZ = 0;
+    this.alpha = 1; this.visible = true;
     this.width = 0; this.height = 0; this.name = '';
     this.parent = null; this.stage = null; this.mask = null; this.filters = null;
+    this.root = null;
     this.transform = new Transform();
+    this.loaderInfo = makeLoaderInfo();
   }
   DisplayObject.prototype = Object.create(EventDispatcher.prototype);
   DisplayObject.prototype.constructor = DisplayObject;
   DisplayObject.prototype.getBounds = function () {
-    return new Rectangle(this.x, this.y, this.width, this.height);
+    return new Rectangle(this.x, this.y, this.width || 0, this.height || 0);
   };
-  DisplayObject.prototype.hitTestObject = function () { return false; };
-  DisplayObject.prototype.hitTestPoint = function () { return false; };
-  DisplayObject.prototype.localToGlobal = function (p) { return p || new Point(); };
-  DisplayObject.prototype.globalToLocal = function (p) { return p || new Point(); };
+  DisplayObject.prototype.getRect = function () { return this.getBounds(); };
+  DisplayObject.prototype.hitTestObject = function (obj) {
+    if (!obj) return false;
+    var a = this.getBounds();
+    var b = obj.getBounds ? obj.getBounds() : null;
+    return !!(b && a.intersects(b));
+  };
+  DisplayObject.prototype.hitTestPoint = function (x, y, shapeFlag) {
+    var g = this.localToGlobal(new Point(0, 0));
+    var w = this.width || 0;
+    var h = this.height || 0;
+    return x >= g.x && y >= g.y && x < g.x + w && y < g.y + h;
+  };
+  DisplayObject.prototype.localToGlobal = function (p) {
+    p = p ? new Point(p.x, p.y) : new Point();
+    var node = this;
+    while (node) {
+      var rot = ((+node.rotation || 0) * Math.PI) / 180;
+      var sx = node.scaleX == null ? 1 : +node.scaleX;
+      var sy = node.scaleY == null ? 1 : +node.scaleY;
+      var x = p.x * sx;
+      var y = p.y * sy;
+      if (rot) {
+        var cos = Math.cos(rot), sin = Math.sin(rot);
+        var nx = x * cos - y * sin;
+        var ny = x * sin + y * cos;
+        x = nx; y = ny;
+      }
+      p.x = x + (+node.x || 0);
+      p.y = y + (+node.y || 0);
+      node = node.parent;
+    }
+    return p;
+  };
+  DisplayObject.prototype.globalToLocal = function (p) {
+    p = p ? new Point(p.x, p.y) : new Point();
+    var chain = [];
+    var node = this;
+    while (node) { chain.push(node); node = node.parent; }
+    for (var i = chain.length - 1; i >= 0; i--) {
+      node = chain[i];
+      p.x -= +node.x || 0;
+      p.y -= +node.y || 0;
+      var rot = ((+node.rotation || 0) * Math.PI) / 180;
+      var sx = node.scaleX == null ? 1 : +node.scaleX;
+      var sy = node.scaleY == null ? 1 : +node.scaleY;
+      if (rot) {
+        var cos = Math.cos(-rot), sin = Math.sin(-rot);
+        var nx = p.x * cos - p.y * sin;
+        var ny = p.x * sin + p.y * cos;
+        p.x = nx; p.y = ny;
+      }
+      if (sx) p.x /= sx;
+      if (sy) p.y /= sy;
+    }
+    return p;
+  };
 
   function InteractiveObject() {
     DisplayObject.call(this);
@@ -336,30 +824,208 @@
     DisplayObjectContainer.call(this);
     this.graphics = new Graphics();
     this.buttonMode = false;
+    this.useHandCursor = true;
   }
   Sprite.prototype = Object.create(DisplayObjectContainer.prototype);
   Sprite.prototype.constructor = Sprite;
 
+  function Shape() {
+    DisplayObject.call(this);
+    this.graphics = new Graphics();
+  }
+  Shape.prototype = Object.create(DisplayObject.prototype);
+  Shape.prototype.constructor = Shape;
+
+  function TextFormat(font, size, color, bold, italic, underline, url, target, align, leftMargin, rightMargin, indent, leading) {
+    this.font = font || null;
+    this.size = size == null ? null : size;
+    this.color = color == null ? null : color;
+    this.bold = bold == null ? null : !!bold;
+    this.italic = italic == null ? null : !!italic;
+    this.underline = underline == null ? null : !!underline;
+    this.url = url || null;
+    this.target = target || null;
+    this.align = align || null;
+    this.leftMargin = leftMargin == null ? null : leftMargin;
+    this.rightMargin = rightMargin == null ? null : rightMargin;
+    this.indent = indent == null ? null : indent;
+    this.leading = leading == null ? null : leading;
+    this.letterSpacing = null;
+    this.kerning = null;
+    this.tabStops = null;
+    this.bullet = null;
+  }
+  TextFormat.prototype.clone = function () {
+    var t = new TextFormat(this.font, this.size, this.color, this.bold, this.italic, this.underline,
+      this.url, this.target, this.align, this.leftMargin, this.rightMargin, this.indent, this.leading);
+    t.letterSpacing = this.letterSpacing;
+    t.kerning = this.kerning;
+    return t;
+  };
+
+  function TextField() {
+    InteractiveObject.call(this);
+    this.type = TextFieldType.DYNAMIC;
+    this.text = '';
+    this.htmlText = '';
+    this.defaultTextFormat = new TextFormat();
+    this.textColor = 0;
+    this.background = false;
+    this.backgroundColor = 0xffffff;
+    this.border = false;
+    this.borderColor = 0;
+    this.selectable = true;
+    this.wordWrap = false;
+    this.multiline = false;
+    this.embedFonts = false;
+    this.autoSize = 'none';
+    this.maxChars = 0;
+    this.restrict = null;
+    this.scrollH = 0;
+    this.scrollV = 1;
+    this.maxScrollH = 0;
+    this.maxScrollV = 1;
+    this.numLines = 1;
+    this.length = 0;
+    this.mouseWheelEnabled = true;
+  }
+  TextField.prototype = Object.create(InteractiveObject.prototype);
+  TextField.prototype.constructor = TextField;
+  TextField.prototype.appendText = function (s) {
+    this.text = (this.text || '') + (s == null ? '' : String(s));
+    this.length = this.text.length;
+    this.htmlText = this.text;
+  };
+  TextField.prototype.replaceText = function (begin, end, text) {
+    var t = this.text || '';
+    this.text = t.slice(0, begin | 0) + (text == null ? '' : String(text)) + t.slice(end | 0);
+    this.length = this.text.length;
+    this.htmlText = this.text;
+  };
+  TextField.prototype.setTextFormat = function (format) {
+    if (format) this.defaultTextFormat = format;
+  };
+  TextField.prototype.getTextFormat = function () {
+    return this.defaultTextFormat ? this.defaultTextFormat.clone() : new TextFormat();
+  };
+  TextField.prototype.setSelection = function () {};
+  TextField.prototype.getLineText = function () { return this.text || ''; };
+  TextField.prototype.getLineMetrics = function () {
+    return { ascent: 10, descent: 3, height: 13, width: this.width || 0, leading: 0, x: 0 };
+  };
+
+  function LoaderInfo() {
+    EventDispatcher.call(this);
+    var li = makeLoaderInfo();
+    for (var k in li) this[k] = li[k];
+    this.content = null;
+    this.loader = null;
+    this.sharedEvents = new EventDispatcher();
+    this.applicationDomain = null;
+  }
+  LoaderInfo.prototype = Object.create(EventDispatcher.prototype);
+  LoaderInfo.prototype.constructor = LoaderInfo;
+
+  function Loader() {
+    DisplayObjectContainer.call(this);
+    this.content = null;
+    this.contentLoaderInfo = new LoaderInfo();
+    this.contentLoaderInfo.loader = this;
+  }
+  Loader.prototype = Object.create(DisplayObjectContainer.prototype);
+  Loader.prototype.constructor = Loader;
+  Loader.prototype.load = function (request, context) {
+    var self = this;
+    var info = this.contentLoaderInfo;
+    info.url = request && request.url || '';
+    setTimeout(function () {
+      try { info.dispatchEvent(new Event(Event.INIT)); } catch (_) {}
+      try { info.dispatchEvent(new Event(Event.COMPLETE)); } catch (_) {}
+      try { self.dispatchEvent(new Event(Event.COMPLETE)); } catch (_) {}
+    }, 0);
+  };
+  Loader.prototype.loadBytes = function (bytes, context) {
+    this.load({ url: '' }, context);
+  };
+  Loader.prototype.unload = function () {
+    this.content = null;
+    this.contentLoaderInfo.content = null;
+  };
+  Loader.prototype.unloadAndStop = function () { this.unload(); };
+  Loader.prototype.close = function () {};
+
   function MovieClip() {
+    // AS3 cast: MovieClip(obj) → obj (not a construct)
+    if (!(this instanceof MovieClip)) {
+      return arguments.length ? arguments[0] : undefined;
+    }
     Sprite.call(this);
     this.currentFrame = 1;
     this.totalFrames = 1;
     this.framesLoaded = 1;
     this.currentLabel = null;
     this.currentLabels = [];
+    this.scenes = [{ name: 'Scene 1', numFrames: 1 }];
+    this.currentScene = this.scenes[0];
     this.enabled = true;
     this.trackAsMenu = false;
+    this._playing = true;
   }
   MovieClip.prototype = Object.create(Sprite.prototype);
   MovieClip.prototype.constructor = MovieClip;
-  MovieClip.prototype.play = function () {};
-  MovieClip.prototype.stop = function () {};
-  MovieClip.prototype.gotoAndPlay = function () {};
-  MovieClip.prototype.gotoAndStop = function () {};
+  function _hostTimeline() {
+    try {
+      return (typeof global !== 'undefined' && global.__swoof && global.__swoof.timeline) || null;
+    } catch (_) { return null; }
+  }
+  MovieClip.prototype.play = function () {
+    this._playing = true;
+    if (this._swoofHostTimeline) {
+      var tl = _hostTimeline();
+      if (tl && tl.play) tl.play();
+    }
+  };
+  MovieClip.prototype.stop = function () {
+    this._playing = false;
+    if (this._swoofHostTimeline) {
+      var tl = _hostTimeline();
+      if (tl && tl.stop) tl.stop();
+    }
+  };
+  MovieClip.prototype.gotoAndPlay = function (f) {
+    if (typeof f === 'number') this.currentFrame = f | 0;
+    this._playing = true;
+    if (this._swoofHostTimeline) {
+      var tl = _hostTimeline();
+      if (tl && tl.gotoAndPlay) { tl.gotoAndPlay(f); return; }
+    }
+  };
+  MovieClip.prototype.gotoAndStop = function (f) {
+    if (typeof f === 'number') this.currentFrame = f | 0;
+    this._playing = false;
+    if (this._swoofHostTimeline) {
+      var tl = _hostTimeline();
+      if (tl && tl.gotoAndStop) { tl.gotoAndStop(f); return; }
+    }
+  };
   MovieClip.prototype.nextFrame = function () { this.currentFrame++; };
   MovieClip.prototype.prevFrame = function () { if (this.currentFrame > 1) this.currentFrame--; };
   MovieClip.prototype.getBytesLoaded = function () { return 1; };
   MovieClip.prototype.getBytesTotal = function () { return 1; };
+  /**
+   * Flash Player API: addFrameScript(frameIndex0, fn, frameIndex0, fn, ...)
+   * frame indices are 0-based (constructor of timeline scripts).
+   */
+  MovieClip.prototype.addFrameScript = function () {
+    if (!this._frameScripts) this._frameScripts = Object.create(null);
+    for (var i = 0; i + 1 < arguments.length; i += 2) {
+      var fi = arguments[i] | 0;
+      var fn = arguments[i + 1];
+      if (typeof fn !== 'function') continue;
+      if (!this._frameScripts[fi]) this._frameScripts[fi] = [];
+      this._frameScripts[fi].push(fn);
+    }
+  };
 
   function SimpleButton() {
     InteractiveObject.call(this);
@@ -372,25 +1038,131 @@
   SimpleButton.prototype = Object.create(InteractiveObject.prototype);
   SimpleButton.prototype.constructor = SimpleButton;
 
-  function BitmapData(w, h, transparent) {
-    this.width = w || 0;
-    this.height = h || 0;
+  function BitmapData(w, h, transparent, fillColor) {
+    this.width = Math.max(0, w | 0);
+    this.height = Math.max(0, h | 0);
     this.transparent = transparent !== false;
     this.rect = new Rectangle(0, 0, this.width, this.height);
+    this._canvas = null;
+    this._ctx = null;
     this._img = null;
+    if (this.width && this.height && typeof document !== 'undefined') {
+      this._canvas = document.createElement('canvas');
+      this._canvas.width = this.width;
+      this._canvas.height = this.height;
+      this._ctx = this._canvas.getContext('2d');
+      this._img = this._canvas;
+      if (fillColor != null) this.fillRect(this.rect, fillColor >>> 0);
+    }
   }
+  BitmapData.prototype._ensure = function () {
+    if (this._ctx) return true;
+    if (!this.width || !this.height || typeof document === 'undefined') return false;
+    this._canvas = document.createElement('canvas');
+    this._canvas.width = this.width;
+    this._canvas.height = this.height;
+    this._ctx = this._canvas.getContext('2d');
+    this._img = this._canvas;
+    return true;
+  };
   BitmapData.prototype.clone = function () {
     var b = new BitmapData(this.width, this.height, this.transparent);
-    b._img = this._img;
+    if (this._canvas && b._ensure()) b._ctx.drawImage(this._canvas, 0, 0);
+    else if (this._img && b._ensure()) {
+      try { b._ctx.drawImage(this._img, 0, 0); } catch (_) {}
+    }
     return b;
   };
-  BitmapData.prototype.dispose = function () { this._img = null; };
-  BitmapData.prototype.fillRect = function () {};
-  BitmapData.prototype.copyPixels = function () {};
-  BitmapData.prototype.colorTransform = function () {};
-  BitmapData.prototype.getPixel = function () { return 0; };
-  BitmapData.prototype.setPixel = function () {};
-  BitmapData.prototype.draw = function () {};
+  BitmapData.prototype.dispose = function () {
+    this._ctx = null;
+    this._canvas = null;
+    this._img = null;
+    this.width = 0;
+    this.height = 0;
+  };
+  BitmapData.prototype.fillRect = function (rect, color) {
+    if (!this._ensure() || !rect) return;
+    var a = this.transparent ? ((color >>> 24) & 255) / 255 : 1;
+    var r = (color >>> 16) & 255;
+    var g = (color >>> 8) & 255;
+    var b = color & 255;
+    this._ctx.fillStyle = 'rgba(' + r + ',' + g + ',' + b + ',' + a + ')';
+    this._ctx.fillRect(rect.x || 0, rect.y || 0, rect.width || 0, rect.height || 0);
+  };
+  BitmapData.prototype.copyPixels = function (source, sourceRect, destPoint, alphaBitmapData, alphaPoint, mergeAlpha) {
+    if (!this._ensure() || !source || !sourceRect || !destPoint) return;
+    var srcImg = source._canvas || source._img;
+    if (!srcImg) return;
+    try {
+      this._ctx.drawImage(
+        srcImg,
+        sourceRect.x || 0, sourceRect.y || 0, sourceRect.width || 0, sourceRect.height || 0,
+        destPoint.x || 0, destPoint.y || 0, sourceRect.width || 0, sourceRect.height || 0
+      );
+    } catch (_) {}
+  };
+  BitmapData.prototype.colorTransform = function (rect, ct) {
+    if (!this._ensure() || !rect || !ct) return;
+    try {
+      var img = this._ctx.getImageData(rect.x || 0, rect.y || 0, rect.width || 0, rect.height || 0);
+      var d = img.data;
+      for (var i = 0; i < d.length; i += 4) {
+        d[i] = d[i] * ct.redMultiplier + ct.redOffset;
+        d[i + 1] = d[i + 1] * ct.greenMultiplier + ct.greenOffset;
+        d[i + 2] = d[i + 2] * ct.blueMultiplier + ct.blueOffset;
+        d[i + 3] = d[i + 3] * ct.alphaMultiplier + ct.alphaOffset;
+      }
+      this._ctx.putImageData(img, rect.x || 0, rect.y || 0);
+    } catch (_) {}
+  };
+  BitmapData.prototype.getPixel = function (x, y) {
+    if (!this._ensure()) return 0;
+    try {
+      var d = this._ctx.getImageData(x | 0, y | 0, 1, 1).data;
+      return ((d[0] << 16) | (d[1] << 8) | d[2]) >>> 0;
+    } catch (_) { return 0; }
+  };
+  BitmapData.prototype.getPixel32 = function (x, y) {
+    if (!this._ensure()) return 0;
+    try {
+      var d = this._ctx.getImageData(x | 0, y | 0, 1, 1).data;
+      return ((d[3] << 24) | (d[0] << 16) | (d[1] << 8) | d[2]) >>> 0;
+    } catch (_) { return 0; }
+  };
+  BitmapData.prototype.setPixel = function (x, y, color) {
+    this.setPixel32(x, y, 0xff000000 | (color & 0xffffff));
+  };
+  BitmapData.prototype.setPixel32 = function (x, y, color) {
+    if (!this._ensure()) return;
+    var a = (color >>> 24) & 255;
+    var r = (color >>> 16) & 255;
+    var g = (color >>> 8) & 255;
+    var b = color & 255;
+    this._ctx.fillStyle = 'rgba(' + r + ',' + g + ',' + b + ',' + (a / 255) + ')';
+    this._ctx.fillRect(x | 0, y | 0, 1, 1);
+  };
+  BitmapData.prototype.draw = function (source, matrix, colorTransform, blendMode, clipRect, smoothing) {
+    if (!this._ensure() || !source) return;
+    var img = source._canvas || source._img ||
+      (source.bitmapData && (source.bitmapData._canvas || source.bitmapData._img)) ||
+      source;
+    if (!img || typeof img !== 'object') return;
+    this._ctx.save();
+    if (matrix) {
+      this._ctx.setTransform(matrix.a, matrix.b, matrix.c, matrix.d, matrix.tx, matrix.ty);
+    }
+    try { this._ctx.drawImage(img, 0, 0); } catch (_) {}
+    this._ctx.restore();
+  };
+  BitmapData.prototype.noise = function () {};
+  BitmapData.prototype.scroll = function (x, y) {
+    if (!this._ensure()) return;
+    try {
+      var img = this._ctx.getImageData(0, 0, this.width, this.height);
+      this._ctx.clearRect(0, 0, this.width, this.height);
+      this._ctx.putImageData(img, x | 0, y | 0);
+    } catch (_) {}
+  };
 
   /** DisplayObject wrapping a loaded HTMLImage / BitmapData. */
   function Bitmap(bitmapData) {
@@ -406,16 +1178,73 @@
   Bitmap.prototype.constructor = Bitmap;
 
   // ---- media / filters / ui / system ----
+  function SoundTransform(vol, pan) {
+    this.volume = vol == null ? 1 : +vol;
+    this.pan = pan == null ? 0 : +pan;
+    this.leftToLeft = 1;
+    this.leftToRight = 0;
+    this.rightToLeft = 0;
+    this.rightToRight = 1;
+  }
+  function SoundChannel() {
+    EventDispatcher.call(this);
+    this.position = 0;
+    this.soundTransform = new SoundTransform();
+    this._audio = null;
+  }
+  SoundChannel.prototype = Object.create(EventDispatcher.prototype);
+  SoundChannel.prototype.constructor = SoundChannel;
+  SoundChannel.prototype.stop = function () {
+    if (this._audio) {
+      try { this._audio.pause(); this._audio.currentTime = 0; } catch (_) {}
+      this._audio = null;
+    }
+  };
+  Object.defineProperty(SoundChannel.prototype, 'leftPeak', { get: function () { return 0; } });
+  Object.defineProperty(SoundChannel.prototype, 'rightPeak', { get: function () { return 0; } });
+
   function Sound() {
     EventDispatcher.call(this);
     this.length = 0;
     this.url = null;
+    this.bytesLoaded = 0;
+    this.bytesTotal = 0;
+    this.isStreaming = false;
     this._id = null;
     this._channel = null;
+    this._audio = null;
   }
   Sound.prototype = Object.create(EventDispatcher.prototype);
   Sound.prototype.constructor = Sound;
-  Sound.prototype.load = function () {};
+  Sound.prototype.load = function (req) {
+    var self = this;
+    var url = req && (req.url || req) || this.url;
+    if (!url || typeof Audio === 'undefined') {
+      setTimeout(function () {
+        try { self.dispatchEvent(new IOErrorEvent(IOErrorEvent.IO_ERROR)); } catch (_) {}
+      }, 0);
+      return;
+    }
+    this.url = url;
+    try {
+      var audio = new Audio();
+      audio.preload = 'auto';
+      this._audio = audio;
+      audio.oncanplaythrough = function () {
+        self.length = (audio.duration || 0) * 1000;
+        self.bytesLoaded = self.bytesTotal = 1;
+        try { self.dispatchEvent(new Event(Event.COMPLETE)); } catch (_) {}
+      };
+      audio.onerror = function () {
+        try { self.dispatchEvent(new IOErrorEvent(IOErrorEvent.IO_ERROR)); } catch (_) {}
+      };
+      audio.src = url;
+    } catch (_) {
+      setTimeout(function () {
+        try { self.dispatchEvent(new IOErrorEvent(IOErrorEvent.IO_ERROR)); } catch (_) {}
+      }, 0);
+    }
+  };
   /** AS2: attachSound(id) then start(). id is library linkage / character id. */
   Sound.prototype.attachSound = function (id) {
     this._id = id;
@@ -423,91 +1252,774 @@
   Sound.prototype.start = function (secondsOffset, loops) {
     return this.play(secondsOffset, loops);
   };
-  Sound.prototype.play = function (startTime, loops) {
+  Sound.prototype.play = function (startTime, loops, sndTransform) {
     var id = this._id;
     var loaded = (typeof global !== 'undefined' && global.__swoof && global.__swoof.loaded) || null;
-    var src = null;
-    if (loaded && id != null && loaded[id]) src = loaded[id];
-    if (!src && loaded && this.url) {
-      // ignore
+    var src = this._audio;
+    if (!src && loaded && id != null && loaded[id]) src = loaded[id];
+    if (!src && this.url && typeof Audio !== 'undefined') {
+      try { src = new Audio(this.url); } catch (_) { src = null; }
     }
+    var ch = new SoundChannel();
+    if (sndTransform) ch.soundTransform = sndTransform;
     if (!src || typeof Audio === 'undefined') {
-      return { stop: function () {}, close: function () {} };
+      this._channel = ch;
+      return ch;
     }
     try {
       var a = src.cloneNode ? src.cloneNode(true) : new Audio(src.src || src);
       a.loop = (loops | 0) > 1;
       if (startTime) a.currentTime = +startTime || 0;
+      a.volume = Math.max(0, Math.min(1, ch.soundTransform.volume));
       var p = a.play();
       if (p && p.catch) p.catch(function () {});
-      this._channel = a;
-      return {
-        stop: function () { try { a.pause(); } catch (_) {} },
-        close: function () { try { a.pause(); } catch (_) {} },
-      };
-    } catch (_) {
-      return { stop: function () {}, close: function () {} };
-    }
+      ch._audio = a;
+      this._channel = ch;
+      a.addEventListener('ended', function () {
+        try { ch.dispatchEvent(new Event(Event.SOUND_COMPLETE)); } catch (_) {}
+      });
+    } catch (_) {}
+    return ch;
   };
   Sound.prototype.stop = function () {
-    if (this._channel) {
-      try { this._channel.pause(); } catch (_) {}
-      this._channel = null;
-    }
+    if (this._channel) this._channel.stop();
+    this._channel = null;
   };
   Sound.prototype.close = function () { this.stop(); };
 
   function BitmapFilter() {}
   BitmapFilter.prototype.clone = function () { return new BitmapFilter(); };
 
-  var Mouse = {
-    hide: function () {},
-    show: function () {},
-    cursor: 'auto',
+  function ColorMatrixFilter(matrix) {
+    BitmapFilter.call(this);
+    this.matrix = matrix || [
+      1, 0, 0, 0, 0,
+      0, 1, 0, 0, 0,
+      0, 0, 1, 0, 0,
+      0, 0, 0, 1, 0,
+    ];
+  }
+  ColorMatrixFilter.prototype = Object.create(BitmapFilter.prototype);
+  ColorMatrixFilter.prototype.constructor = ColorMatrixFilter;
+  ColorMatrixFilter.prototype.clone = function () {
+    return new ColorMatrixFilter(this.matrix.slice());
   };
 
+  var Mouse = {
+    _cursor: 'auto',
+    _hidden: false,
+    get cursor() { return this._cursor; },
+    set cursor(v) {
+      this._cursor = v || 'auto';
+      if (typeof document !== 'undefined' && document.body) {
+        document.body.style.cursor = this._hidden ? 'none' : this._cursor;
+      }
+    },
+    hide: function () {
+      this._hidden = true;
+      if (typeof document !== 'undefined' && document.body) document.body.style.cursor = 'none';
+    },
+    show: function () {
+      this._hidden = false;
+      if (typeof document !== 'undefined' && document.body) document.body.style.cursor = this._cursor || 'auto';
+    },
+  };
+
+  var Keyboard = {
+    BACKSPACE: 8, TAB: 9, ENTER: 13, SHIFT: 16, CONTROL: 17, ALT: 18, ESCAPE: 27,
+    SPACE: 32, PAGE_UP: 33, PAGE_DOWN: 34, END: 35, HOME: 36,
+    LEFT: 37, UP: 38, RIGHT: 39, DOWN: 40, INSERT: 45, DELETE: 46,
+    NUMBER_0: 48, NUMBER_1: 49, NUMBER_2: 50, NUMBER_3: 51, NUMBER_4: 52,
+    NUMBER_5: 53, NUMBER_6: 54, NUMBER_7: 55, NUMBER_8: 56, NUMBER_9: 57,
+    A: 65, B: 66, C: 67, D: 68, E: 69, F: 70, G: 71, H: 72, I: 73, J: 74,
+    K: 75, L: 76, M: 77, N: 78, O: 79, P: 80, Q: 81, R: 82, S: 83, T: 84,
+    U: 85, V: 86, W: 87, X: 88, Y: 89, Z: 90,
+    F1: 112, F2: 113, F3: 114, F4: 115, F5: 116, F6: 117,
+    F7: 118, F8: 119, F9: 120, F10: 121, F11: 122, F12: 123,
+    NUMPAD_0: 96, NUMPAD_1: 97, NUMPAD_2: 98, NUMPAD_3: 99, NUMPAD_4: 100,
+    NUMPAD_5: 101, NUMPAD_6: 102, NUMPAD_7: 103, NUMPAD_8: 104, NUMPAD_9: 105,
+    NUMPAD_MULTIPLY: 106, NUMPAD_ADD: 107, NUMPAD_SUBTRACT: 109, NUMPAD_DECIMAL: 110, NUMPAD_DIVIDE: 111,
+    SEMICOLON: 186, EQUAL: 187, COMMA: 188, MINUS: 189, PERIOD: 190, SLASH: 191,
+    BACKQUOTE: 192, LEFTBRACKET: 219, BACKSLASH: 220, RIGHTBRACKET: 221, QUOTE: 222,
+    capsLock: false, numLock: false,
+  };
   var Key = {
     _down: Object.create(null),
+    _last: 0,
     isDown: function (code) { return !!this._down[code]; },
-    getCode: function () { return 0; },
-    getAscii: function () { return 0; },
+    getCode: function () { return this._last; },
+    getAscii: function () { return this._last; },
     SPACE: 32, ENTER: 13, UP: 38, DOWN: 40, LEFT: 37, RIGHT: 39,
   };
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('keydown', function (e) {
+      Key._down[e.keyCode] = true;
+      Key._last = e.keyCode;
+    }, true);
+    window.addEventListener('keyup', function (e) {
+      Key._down[e.keyCode] = false;
+      Key._last = e.keyCode;
+    }, true);
+  }
 
-  var Stage = {
-    width: 0,
-    height: 0,
-    scaleMode: 'noScale',
-    align: 'TL',
-    quality: 'high',
-    showMenu: false,
-  };
+  function StageClass() {
+    DisplayObjectContainer.call(this);
+    this.name = 'stage';
+    this.stage = this;
+    this.frameRate = 30;
+    this.stageWidth = 0;
+    this.stageHeight = 0;
+    this.scaleMode = 'noScale';
+    this.align = 'TL';
+    this.quality = 'high';
+    this.showMenu = false;
+    this.loaderInfo = makeLoaderInfo();
+  }
+  StageClass.prototype = Object.create(DisplayObjectContainer.prototype);
+  StageClass.prototype.constructor = StageClass;
+  Object.defineProperty(StageClass.prototype, 'width', {
+    get: function () { return this.stageWidth; },
+    set: function () {},
+  });
+  Object.defineProperty(StageClass.prototype, 'height', {
+    get: function () { return this.stageHeight; },
+    set: function () {},
+  });
+
+  var stageSingleton = new StageClass();
+  stageSingleton._mouseX = 0;
+  stageSingleton._mouseY = 0;
+  Object.defineProperty(stageSingleton, 'mouseX', {
+    get: function () { return this._mouseX; },
+    configurable: true,
+  });
+  Object.defineProperty(stageSingleton, 'mouseY', {
+    get: function () { return this._mouseY; },
+    configurable: true,
+  });
+  Object.defineProperty(DisplayObject.prototype, 'mouseX', {
+    get: function () {
+      var st = this.stage || stageSingleton;
+      var g = this.globalToLocal(new Point(st.mouseX || 0, st.mouseY || 0));
+      return g.x;
+    },
+  });
+  Object.defineProperty(DisplayObject.prototype, 'mouseY', {
+    get: function () {
+      var st = this.stage || stageSingleton;
+      var g = this.globalToLocal(new Point(st.mouseX || 0, st.mouseY || 0));
+      return g.y;
+    },
+  });
+  if (typeof document !== 'undefined') {
+    var _bindMouse = function () {
+      var canvas = document.getElementById('stage');
+      if (!canvas) return;
+      var update = function (e) {
+        var rect = canvas.getBoundingClientRect();
+        var sx = canvas.width / Math.max(1, rect.width);
+        var sy = canvas.height / Math.max(1, rect.height);
+        stageSingleton._mouseX = (e.clientX - rect.left) * sx;
+        stageSingleton._mouseY = (e.clientY - rect.top) * sy;
+      };
+      canvas.addEventListener('mousemove', update, true);
+      canvas.addEventListener('mousedown', update, true);
+      canvas.addEventListener('mouseup', update, true);
+    };
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', _bindMouse);
+    } else {
+      _bindMouse();
+    }
+  }
+  // Flash `stage` global / _getlex("stage")
+  try { global.stage = stageSingleton; } catch (_) {}
+
+  /**
+   * Paint an AS3 display list subtree (graphics + Bitmap + children).
+   * @param {CanvasRenderingContext2D} ctx
+   * @param {object} node
+   * @param {number} [depth]
+   */
+  function renderDisplayTree(ctx, node, depth) {
+    if (!ctx || !node || node.visible === false) return;
+    if ((depth | 0) > 64) return;
+    var x = +node.x || 0;
+    var y = +node.y || 0;
+    var sx = node.scaleX == null ? 1 : +node.scaleX;
+    var sy = node.scaleY == null ? 1 : +node.scaleY;
+    var rot = ((+node.rotation || 0) * Math.PI) / 180;
+    var alpha = node.alpha == null ? 1 : +node.alpha;
+    ctx.save();
+    ctx.globalAlpha *= alpha > 0 ? alpha : 0;
+    ctx.translate(x, y);
+    if (rot) ctx.rotate(rot);
+    if (sx !== 1 || sy !== 1) ctx.scale(sx, sy);
+
+    if (node.graphics && typeof node.graphics._paint === 'function') {
+      try { node.graphics._paint(ctx); } catch (_) {}
+    }
+    if (node instanceof Bitmap || (node.bitmapData && node.bitmapData._img)) {
+      var img = (node.bitmapData && node.bitmapData._img) || node._img;
+      if (img) {
+        try { ctx.drawImage(img, 0, 0); } catch (_) {}
+      }
+    }
+    var kids = node._children;
+    if (kids && kids.length) {
+      for (var i = 0; i < kids.length; i++) {
+        renderDisplayTree(ctx, kids[i], (depth | 0) + 1);
+      }
+    }
+    ctx.restore();
+  }
 
   var SharedObject = {
-    getLocal: function (name) {
+    getLocal: function (name, localPath, secure) {
+      var key = 'swoof.so.' + String(name || 'default') + (localPath ? '.' + localPath : '');
+      var data = {};
+      try {
+        if (typeof localStorage !== 'undefined') {
+          var raw = localStorage.getItem(key);
+          if (raw) data = JSON.parse(raw) || {};
+        }
+      } catch (_) { data = {}; }
       return {
-        data: {},
-        flush: function () { return true; },
-        clear: function () {},
+        data: data,
+        size: 0,
+        fps: 0,
+        objectEncoding: 3,
+        client: null,
+        flush: function () {
+          try {
+            if (typeof localStorage !== 'undefined') {
+              localStorage.setItem(key, JSON.stringify(this.data || {}));
+            }
+            return 'flushed';
+          } catch (_) {
+            return 'pending';
+          }
+        },
+        clear: function () {
+          this.data = {};
+          try {
+            if (typeof localStorage !== 'undefined') localStorage.removeItem(key);
+          } catch (_) {}
+        },
+        close: function () {},
+        setProperty: function (prop, value) {
+          this.data[prop] = value;
+        },
       };
     },
+    getRemote: function () { return SharedObject.getLocal.apply(SharedObject, arguments); },
+    deleteAll: function () { return 0; },
+    getDiskUsage: function () { return 0; },
   };
 
+  var Capabilities = {
+    version: 'MAC 11,0,0,0',
+    os: 'Mac',
+    playerType: 'PlugIn',
+    language: 'en',
+    isDebugger: false,
+    screenResolutionX: 1920,
+    screenResolutionY: 1080,
+  };
+  var Security = {
+    allowDomain: function () {},
+    allowInsecureDomain: function () {},
+    sandboxType: 'remote',
+  };
   var System = {
-    security: {
-      allowDomain: function () {},
-      allowInsecureDomain: function () {},
-      sandboxType: 'remote',
-    },
-    capabilities: {
-      version: 'MAC 9,0,0,0',
-      os: 'Mac',
-      playerType: 'PlugIn',
-      language: 'en',
-    },
+    security: Security,
+    capabilities: Capabilities,
     setClipboard: function () {},
     totalMemory: 0,
   };
+
+  function URLRequest(url) {
+    this.url = url || '';
+    this.method = 'GET';
+    this.data = null;
+    this.contentType = null;
+    this.requestHeaders = [];
+    this.digest = null;
+  }
+  function URLVariables(source) {
+    if (source && typeof source === 'string') {
+      var parts = source.split('&');
+      for (var i = 0; i < parts.length; i++) {
+        var kv = parts[i].split('=');
+        this[decodeURIComponent(kv[0] || '')] = decodeURIComponent(kv[1] || '');
+      }
+    }
+  }
+  URLVariables.prototype.toString = function () {
+    var out = [];
+    for (var k in this) {
+      if (!Object.prototype.hasOwnProperty.call(this, k)) continue;
+      if (typeof this[k] === 'function') continue;
+      out.push(encodeURIComponent(k) + '=' + encodeURIComponent(String(this[k])));
+    }
+    return out.join('&');
+  };
+  function URLLoader() {
+    EventDispatcher.call(this);
+    this.data = null;
+    this.dataFormat = 'text';
+    this.bytesLoaded = 0;
+    this.bytesTotal = 0;
+    this._xhr = null;
+  }
+  URLLoader.prototype = Object.create(EventDispatcher.prototype);
+  URLLoader.prototype.constructor = URLLoader;
+  URLLoader.prototype.load = function (request) {
+    var self = this;
+    var url = request && request.url;
+    if (!url) {
+      setTimeout(function () {
+        try { self.dispatchEvent(new IOErrorEvent(IOErrorEvent.IO_ERROR, false, false, 'No URL')); } catch (_) {}
+      }, 0);
+      return;
+    }
+    // Prefer fetch/XHR when available; fall back to offline marker for file:// / blocked hosts
+    try {
+      if (typeof XMLHttpRequest !== 'undefined') {
+        var xhr = new XMLHttpRequest();
+        this._xhr = xhr;
+        var method = (request.method || 'GET').toUpperCase();
+        xhr.open(method, url, true);
+        xhr.responseType = this.dataFormat === 'binary' ? 'arraybuffer' : 'text';
+        xhr.onprogress = function (ev) {
+          self.bytesLoaded = ev.loaded | 0;
+          self.bytesTotal = ev.total | 0;
+          try {
+            self.dispatchEvent(new ProgressEvent(ProgressEvent.PROGRESS, false, false, self.bytesLoaded, self.bytesTotal));
+          } catch (_) {}
+        };
+        xhr.onload = function () {
+          if (xhr.status >= 200 && xhr.status < 300 || xhr.status === 0) {
+            if (self.dataFormat === 'binary') {
+              var ba = new ByteArray();
+              var u8 = new Uint8Array(xhr.response || []);
+              for (var i = 0; i < u8.length; i++) ba.writeByte(u8[i]);
+              ba.position = 0;
+              self.data = ba;
+            } else if (self.dataFormat === 'variables') {
+              self.data = new URLVariables(String(xhr.responseText || ''));
+            } else {
+              self.data = String(xhr.responseText || '');
+            }
+            try { self.dispatchEvent(new Event(Event.COMPLETE)); } catch (_) {}
+          } else {
+            try {
+              self.dispatchEvent(new IOErrorEvent(IOErrorEvent.IO_ERROR, false, false, 'HTTP ' + xhr.status));
+            } catch (_) {}
+          }
+        };
+        xhr.onerror = function () {
+          // Network failure — complete with sentinel so games (Plazma NetworkLoad) can continue offline
+          self.data = 'x';
+          try { self.dispatchEvent(new Event(Event.COMPLETE)); } catch (_) {}
+        };
+        var body = null;
+        if (method !== 'GET' && request.data != null) {
+          body = typeof request.data === 'string' ? request.data :
+            (request.data.toString ? request.data.toString() : String(request.data));
+          if (request.contentType) xhr.setRequestHeader('Content-Type', request.contentType);
+        }
+        try { self.dispatchEvent(new Event(Event.OPEN)); } catch (_) {}
+        xhr.send(body);
+        return;
+      }
+    } catch (_) {}
+    setTimeout(function () {
+      self.data = 'x';
+      try { self.dispatchEvent(new Event(Event.COMPLETE)); } catch (_) {}
+    }, 0);
+  };
+  URLLoader.prototype.close = function () {
+    if (this._xhr) {
+      try { this._xhr.abort(); } catch (_) {}
+      this._xhr = null;
+    }
+  };
+  var URLRequestMethod = { GET: 'GET', POST: 'POST', PUT: 'PUT', DELETE: 'DELETE' };
+
+  function navigateToURL(request, windowName) {
+    var url = request && (request.url || request);
+    if (!url || typeof window === 'undefined') return;
+    try {
+      window.open(String(url), windowName || '_blank');
+    } catch (_) {
+      try { window.location.href = String(url); } catch (_) {}
+    }
+  }
+
+  var ExternalInterface = {
+    available: typeof window !== 'undefined',
+    active: false,
+    objectID: null,
+    addCallback: function (name, fn) {
+      if (typeof window === 'undefined' || !name) return;
+      window[name] = fn;
+      this.active = true;
+    },
+    call: function (name) {
+      if (typeof window === 'undefined' || !name) return null;
+      var fn = window[name];
+      if (typeof fn !== 'function') return null;
+      var args = Array.prototype.slice.call(arguments, 1);
+      try { return fn.apply(window, args); } catch (_) { return null; }
+    },
+  };
+
+  function asInt(v) { return v | 0; }
+  function asUint(v) { return v >>> 0; }
+
+  function getTimer() {
+    return Date.now() & 0x7fffffff;
+  }
+
+  var Endian = {
+    BIG_ENDIAN: 'bigEndian',
+    LITTLE_ENDIAN: 'littleEndian',
+  };
+
+  /**
+   * flash.utils.ByteArray — growable binary buffer with AS3 read/write API.
+   * Indexed access `ba[i]` reads/writes unsigned bytes (0..255).
+   */
+  function ByteArray() {
+    var buf = new ArrayBuffer(0);
+    var view = new DataView(buf);
+    var u8 = new Uint8Array(buf);
+    var pos = 0;
+    var len = 0;
+    var little = false; // AS3 default: BIG_ENDIAN
+
+    function ensure(writeEnd) {
+      if (writeEnd <= buf.byteLength) return;
+      var cap = buf.byteLength || 16;
+      while (cap < writeEnd) cap = cap < 1024 ? cap * 2 : (cap + (cap >> 1));
+      var next = new ArrayBuffer(cap);
+      new Uint8Array(next).set(u8);
+      buf = next;
+      view = new DataView(buf);
+      u8 = new Uint8Array(buf);
+    }
+
+    function setLen(n) {
+      n = n | 0;
+      if (n < 0) n = 0;
+      if (n > buf.byteLength) ensure(n);
+      len = n;
+      if (pos > len) pos = len;
+    }
+
+    function writeBytesRaw(src, offset, length) {
+      offset = offset | 0;
+      length = length == null ? src.length - offset : length | 0;
+      ensure(pos + length);
+      for (var i = 0; i < length; i++) u8[pos + i] = src[offset + i] & 0xff;
+      pos += length;
+      if (pos > len) len = pos;
+    }
+
+    var api = {
+      get position() { return pos; },
+      set position(v) {
+        v = v | 0;
+        if (v < 0) v = 0;
+        pos = v;
+      },
+      get length() { return len; },
+      set length(v) { setLen(v); },
+      get bytesAvailable() { return len - pos; },
+      get endian() { return little ? Endian.LITTLE_ENDIAN : Endian.BIG_ENDIAN; },
+      set endian(v) { little = v === Endian.LITTLE_ENDIAN || v === 'littleEndian'; },
+      get objectEncoding() { return 3; },
+      set objectEncoding(v) { /* AMF encoding; ignored */ },
+
+      clear: function () {
+        buf = new ArrayBuffer(0);
+        view = new DataView(buf);
+        u8 = new Uint8Array(buf);
+        pos = 0;
+        len = 0;
+      },
+
+      writeBoolean: function (v) { this.writeByte(v ? 1 : 0); },
+      writeByte: function (v) {
+        ensure(pos + 1);
+        u8[pos++] = v & 0xff;
+        if (pos > len) len = pos;
+      },
+      writeUnsignedByte: function (v) { this.writeByte(v); },
+      writeShort: function (v) {
+        ensure(pos + 2);
+        view.setInt16(pos, v | 0, little);
+        pos += 2;
+        if (pos > len) len = pos;
+      },
+      writeUnsignedShort: function (v) {
+        ensure(pos + 2);
+        view.setUint16(pos, v >>> 0, little);
+        pos += 2;
+        if (pos > len) len = pos;
+      },
+      writeInt: function (v) {
+        ensure(pos + 4);
+        view.setInt32(pos, v | 0, little);
+        pos += 4;
+        if (pos > len) len = pos;
+      },
+      writeUnsignedInt: function (v) {
+        ensure(pos + 4);
+        view.setUint32(pos, v >>> 0, little);
+        pos += 4;
+        if (pos > len) len = pos;
+      },
+      writeFloat: function (v) {
+        ensure(pos + 4);
+        view.setFloat32(pos, +v, little);
+        pos += 4;
+        if (pos > len) len = pos;
+      },
+      writeDouble: function (v) {
+        ensure(pos + 8);
+        view.setFloat64(pos, +v, little);
+        pos += 8;
+        if (pos > len) len = pos;
+      },
+      writeBytes: function (bytes, offset, length) {
+        if (!bytes) return;
+        offset = offset | 0;
+        if (bytes instanceof Uint8Array) {
+          length = length == null ? bytes.length - offset : length | 0;
+          writeBytesRaw(bytes, offset, length);
+          return;
+        }
+        if (typeof bytes._getU8 === 'function') {
+          var raw = bytes._getU8();
+          length = length == null ? raw.length - offset : length | 0;
+          writeBytesRaw(raw, offset, length);
+          return;
+        }
+        // Indexable (another ByteArray proxy or array-like)
+        length = length == null ? (bytes.length | 0) - offset : length | 0;
+        ensure(pos + length);
+        for (var i = 0; i < length; i++) u8[pos + i] = (bytes[offset + i] | 0) & 0xff;
+        pos += length;
+        if (pos > len) len = pos;
+      },
+      writeUTFBytes: function (str) {
+        str = str == null ? '' : String(str);
+        var encoded = typeof TextEncoder !== 'undefined'
+          ? new TextEncoder().encode(str)
+          : (function () {
+              var out = [];
+              for (var i = 0; i < str.length; i++) {
+                var c = str.charCodeAt(i);
+                if (c < 0x80) out.push(c);
+                else if (c < 0x800) out.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f));
+                else out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
+              }
+              return new Uint8Array(out);
+            })();
+        writeBytesRaw(encoded, 0, encoded.length);
+      },
+      writeMultiByte: function (str, charSet) {
+        str = str == null ? '' : String(str);
+        // iso-8859-1 / latin1: one byte per char code & 0xff
+        charSet = (charSet || '').toLowerCase();
+        if (!charSet || charSet === 'iso-8859-1' || charSet === 'latin1' || charSet === 'ascii') {
+          ensure(pos + str.length);
+          for (var i = 0; i < str.length; i++) u8[pos + i] = str.charCodeAt(i) & 0xff;
+          pos += str.length;
+          if (pos > len) len = pos;
+          return;
+        }
+        this.writeUTFBytes(str);
+      },
+      writeUTF: function (str) {
+        str = str == null ? '' : String(str);
+        var start = pos;
+        this.writeUnsignedShort(0); // placeholder
+        var before = pos;
+        this.writeUTFBytes(str);
+        var nbytes = pos - before;
+        var save = pos;
+        pos = start;
+        this.writeUnsignedShort(nbytes);
+        pos = save;
+      },
+
+      readBoolean: function () { return this.readUnsignedByte() !== 0; },
+      readByte: function () {
+        if (pos >= len) return 0;
+        var v = view.getInt8(pos);
+        pos += 1;
+        return v;
+      },
+      readUnsignedByte: function () {
+        if (pos >= len) return 0;
+        return u8[pos++];
+      },
+      readShort: function () {
+        if (pos + 2 > len) return 0;
+        var v = view.getInt16(pos, little);
+        pos += 2;
+        return v;
+      },
+      readUnsignedShort: function () {
+        if (pos + 2 > len) return 0;
+        var v = view.getUint16(pos, little);
+        pos += 2;
+        return v;
+      },
+      readInt: function () {
+        if (pos + 4 > len) return 0;
+        var v = view.getInt32(pos, little);
+        pos += 4;
+        return v;
+      },
+      readUnsignedInt: function () {
+        if (pos + 4 > len) return 0;
+        var v = view.getUint32(pos, little);
+        pos += 4;
+        return v;
+      },
+      readFloat: function () {
+        if (pos + 4 > len) return 0;
+        var v = view.getFloat32(pos, little);
+        pos += 4;
+        return v;
+      },
+      readDouble: function () {
+        if (pos + 8 > len) return 0;
+        var v = view.getFloat64(pos, little);
+        pos += 8;
+        return v;
+      },
+      readBytes: function (bytes, offset, length) {
+        offset = offset | 0;
+        length = length == null ? (len - pos) : length | 0;
+        if (!bytes) return;
+        for (var i = 0; i < length; i++) {
+          bytes[offset + i] = pos < len ? u8[pos++] : 0;
+        }
+        if (typeof bytes.length === 'number' && offset + length > bytes.length) {
+          try { bytes.length = offset + length; } catch (_) {}
+        }
+      },
+      readUTFBytes: function (length) {
+        length = length | 0;
+        if (length < 0) length = 0;
+        var end = Math.min(pos + length, len);
+        var slice = u8.subarray(pos, end);
+        pos = end;
+        if (typeof TextDecoder !== 'undefined') {
+          return new TextDecoder('utf-8').decode(slice);
+        }
+        var s = '';
+        for (var i = 0; i < slice.length; i++) s += String.fromCharCode(slice[i]);
+        return s;
+      },
+      readMultiByte: function (length, charSet) {
+        length = length | 0;
+        var end = Math.min(pos + length, len);
+        charSet = (charSet || '').toLowerCase();
+        if (!charSet || charSet === 'iso-8859-1' || charSet === 'latin1' || charSet === 'ascii') {
+          var s = '';
+          for (var i = pos; i < end; i++) s += String.fromCharCode(u8[i]);
+          pos = end;
+          return s;
+        }
+        return this.readUTFBytes(length);
+      },
+      readUTF: function () {
+        var n = this.readUnsignedShort();
+        return this.readUTFBytes(n);
+      },
+
+      toString: function () {
+        var save = pos;
+        pos = 0;
+        var s = this.readUTFBytes(len);
+        pos = save;
+        return s;
+      },
+
+      /** Internal: expose bytes for writeBytes from another BA. */
+      _getU8: function () { return u8.subarray(0, len); },
+    };
+
+    // Keep a live _u8 view synced for callers that poke it
+    Object.defineProperty(api, '_u8', {
+      get: function () { return u8.subarray(0, len); },
+      enumerable: false,
+    });
+
+    return new Proxy(api, {
+      get: function (t, p) {
+        if (typeof p === 'symbol') return t[p];
+        if (p in t) return t[p];
+        var i = +p;
+        if (p !== '' && Number.isFinite(i) && i === (i | 0) && i >= 0) {
+          return i < len ? u8[i] : 0;
+        }
+        return undefined;
+      },
+      set: function (t, p, v) {
+        if (p in t) {
+          t[p] = v;
+          return true;
+        }
+        var i = +p;
+        if (p !== '' && Number.isFinite(i) && i === (i | 0) && i >= 0) {
+          ensure(i + 1);
+          u8[i] = (v | 0) & 0xff;
+          if (i + 1 > len) len = i + 1;
+          return true;
+        }
+        t[p] = v;
+        return true;
+      },
+      has: function (t, p) {
+        if (p in t) return true;
+        var i = +p;
+        return p !== '' && Number.isFinite(i) && i >= 0 && i < len;
+      },
+    });
+  }
+  ByteArray.defaultObjectEncoding = 3;
+
+  /** flash.utils.Dictionary — AS3 uses obj[key]; back with a Map + Proxy. */
+  function Dictionary() {
+    var map = new Map();
+    var api = {
+      get: function (k) { return map.get(k); },
+      set: function (k, v) { map.set(k, v); return v; },
+      clear: function () { map.clear(); },
+      hasOwnProperty: function (k) { return map.has(k); },
+    };
+    return new Proxy(api, {
+      get: function (t, p) {
+        if (p in t) return t[p];
+        if (typeof p === 'symbol') return undefined;
+        return map.has(p) ? map.get(p) : undefined;
+      },
+      set: function (t, p, v) {
+        if (p in t && typeof t[p] === 'function') return true;
+        map.set(p, v);
+        return true;
+      },
+      has: function (t, p) { return p in t || map.has(p); },
+      deleteProperty: function (t, p) { return map.delete(p); },
+    });
+  }
 
   function ContextMenu() {
     this.customItems = [];
@@ -536,29 +2048,68 @@
   var builtins = {
     ColorTransform: ColorTransform,
     Matrix: Matrix,
+    Matrix3D: Matrix3D,
+    Vector: Vector,
+    Vector3D: Vector3D,
     Point: Point,
     Rectangle: Rectangle,
     Transform: Transform,
     Event: Event,
     EventDispatcher: EventDispatcher,
     MouseEvent: MouseEvent,
+    KeyboardEvent: KeyboardEvent,
+    IOErrorEvent: IOErrorEvent,
+    ProgressEvent: ProgressEvent,
+    TimerEvent: TimerEvent,
+    SecurityErrorEvent: SecurityErrorEvent,
+    Timer: Timer,
+    StageScaleMode: StageScaleMode,
+    StageAlign: StageAlign,
+    StageQuality: StageQuality,
+    TextFieldType: TextFieldType,
+    BlendMode: BlendMode,
     DisplayObject: DisplayObject,
     InteractiveObject: InteractiveObject,
     DisplayObjectContainer: DisplayObjectContainer,
+    Graphics: Graphics,
     Sprite: Sprite,
+    Shape: Shape,
     MovieClip: MovieClip,
     SimpleButton: SimpleButton,
     BitmapData: BitmapData,
+    Bitmap: Bitmap,
+    TextField: TextField,
+    TextFormat: TextFormat,
+    Loader: Loader,
+    LoaderInfo: LoaderInfo,
     Sound: Sound,
+    SoundChannel: SoundChannel,
+    SoundTransform: SoundTransform,
     BitmapFilter: BitmapFilter,
+    ColorMatrixFilter: ColorMatrixFilter,
     Mouse: Mouse,
     Key: Key,
-    Stage: Stage,
+    Keyboard: Keyboard,
+    Stage: StageClass,
     SharedObject: SharedObject,
     System: System,
+    Security: Security,
+    Capabilities: Capabilities,
+    URLLoader: URLLoader,
+    URLRequest: URLRequest,
+    URLVariables: URLVariables,
+    URLRequestMethod: URLRequestMethod,
+    navigateToURL: navigateToURL,
+    ExternalInterface: ExternalInterface,
+    getTimer: getTimer,
+    ByteArray: ByteArray,
+    Endian: Endian,
+    Dictionary: Dictionary,
     ContextMenu: ContextMenu,
     ContextMenuItem: ContextMenuItem,
     As2Color: As2Color,
+    int: asInt,
+    uint: asUint,
   };
 
   // ActionScript package root (games API paths like flash.geom.*) — not product branding
@@ -573,35 +2124,124 @@
 
   asPackages.geom.ColorTransform = ColorTransform;
   asPackages.geom.Matrix = Matrix;
+  asPackages.geom.Matrix3D = Matrix3D;
   asPackages.geom.Point = Point;
   asPackages.geom.Rectangle = Rectangle;
   asPackages.geom.Transform = Transform;
+  asPackages.geom.Vector3D = Vector3D;
+  asPackages.Vector = Vector;
+  try { global.Vector = Vector; } catch (_) {}
   asPackages.events.Event = Event;
   asPackages.events.EventDispatcher = EventDispatcher;
   asPackages.events.MouseEvent = MouseEvent;
+  asPackages.events.KeyboardEvent = KeyboardEvent;
+  asPackages.events.IOErrorEvent = IOErrorEvent;
+  asPackages.events.ProgressEvent = ProgressEvent;
+  asPackages.events.TimerEvent = TimerEvent;
+  asPackages.events.SecurityErrorEvent = SecurityErrorEvent;
+  asPackages.utils = asPackages.utils || {};
+  asPackages.utils.Timer = Timer;
+  asPackages.display.StageScaleMode = StageScaleMode;
+  asPackages.display.StageAlign = StageAlign;
+  asPackages.display.StageQuality = StageQuality;
+  asPackages.display.BlendMode = BlendMode;
   asPackages.display.DisplayObject = DisplayObject;
   asPackages.display.InteractiveObject = InteractiveObject;
   asPackages.display.DisplayObjectContainer = DisplayObjectContainer;
+  asPackages.display.Graphics = Graphics;
   asPackages.display.Sprite = Sprite;
+  asPackages.display.Shape = Shape;
   asPackages.display.MovieClip = MovieClip;
   asPackages.display.SimpleButton = SimpleButton;
   asPackages.display.BitmapData = BitmapData;
+  asPackages.display.Bitmap = Bitmap;
+  asPackages.display.Stage = StageClass;
+  asPackages.display.Loader = Loader;
+  asPackages.display.LoaderInfo = LoaderInfo;
+  asPackages.text = asPackages.text || {};
+  asPackages.text.TextField = TextField;
+  asPackages.text.TextFormat = TextFormat;
+  asPackages.text.TextFieldType = TextFieldType;
   asPackages.media.Sound = Sound;
+  asPackages.media.SoundChannel = SoundChannel;
+  asPackages.media.SoundTransform = SoundTransform;
   asPackages.filters.BitmapFilter = BitmapFilter;
+  asPackages.filters.ColorMatrixFilter = ColorMatrixFilter;
   asPackages.ui.Mouse = Mouse;
-  asPackages.ui.Keyboard = Key;
+  asPackages.ui.Keyboard = Keyboard;
   asPackages.system.System = System;
+  asPackages.system.Security = Security;
+  asPackages.system.Capabilities = Capabilities;
   asPackages.system.SharedObject = SharedObject;
+  asPackages.net = asPackages.net || {};
+  asPackages.net.URLLoader = URLLoader;
+  asPackages.net.URLRequest = URLRequest;
+  asPackages.net.URLVariables = URLVariables;
+  asPackages.net.URLRequestMethod = URLRequestMethod;
+  asPackages.net.navigateToURL = navigateToURL;
+  asPackages.external = asPackages.external || {};
+  asPackages.external.ExternalInterface = ExternalInterface;
+  asPackages.utils.getTimer = getTimer;
+  asPackages.utils.ByteArray = ByteArray;
+  asPackages.utils.Endian = Endian;
+  asPackages.utils.Dictionary = Dictionary;
 
   for (var name in builtins) {
     if (Object.prototype.hasOwnProperty.call(builtins, name)) {
       try { global[name] = builtins[name]; } catch (_) {}
     }
   }
+  try { global.navigateToURL = navigateToURL; } catch (_) {}
+  try { global.ExternalInterface = ExternalInterface; } catch (_) {}
+  try { global.int = asInt; } catch (_) {}
+  try { global.uint = asUint; } catch (_) {}
+
+  // Flash timeline motion uses a global enterFrameBeacon EventDispatcher
+  var enterFrameBeacon = new EventDispatcher();
+  try { global.enterFrameBeacon = enterFrameBeacon; } catch (_) {}
 
   global.__swoof_swflib = {
-    version: 1,
+    version: 2,
     builtins: builtins,
     packages: asPackages,
+    stage: stageSingleton,
+    enterFrameBeacon: enterFrameBeacon,
+    renderDisplayTree: renderDisplayTree,
+    /** Dispatch frame pulse for Animator* / enterFrameBeacon / stage listeners. */
+    pulseFrameEvents: function () {
+      function pulse(node) {
+        if (!node || typeof node.dispatchEvent !== 'function') return;
+        try {
+          node.dispatchEvent(new Event(Event.ENTER_FRAME));
+          node.dispatchEvent(new Event(Event.FRAME_CONSTRUCTED));
+          node.dispatchEvent(new Event(Event.EXIT_FRAME));
+        } catch (_) {}
+        var kids = node._children;
+        if (kids) {
+          for (var i = 0; i < kids.length; i++) pulse(kids[i]);
+        }
+      }
+      try {
+        enterFrameBeacon.dispatchEvent(new Event(Event.ENTER_FRAME));
+        enterFrameBeacon.dispatchEvent(new Event(Event.FRAME_CONSTRUCTED));
+        enterFrameBeacon.dispatchEvent(new Event(Event.EXIT_FRAME));
+      } catch (_) {}
+      try { pulse(stageSingleton); } catch (_) {}
+    },
+    /** Play a loaded audio asset by character id (timeline StartSound / AS2). */
+    playSound: function (id, loops) {
+      var loaded = global.__swoof && global.__swoof.loaded;
+      if (!loaded || loaded[id] == null) return null;
+      var src = loaded[id];
+      try {
+        var a = src.cloneNode ? src.cloneNode(true) : new Audio(src.src);
+        if ((loops | 0) > 1) a.loop = true;
+        var p = a.play();
+        if (p && p.catch) p.catch(function () {});
+        return a;
+      } catch (_) {
+        return null;
+      }
+    },
   };
 })(typeof globalThis !== 'undefined' ? globalThis : (typeof window !== 'undefined' ? window : this));
