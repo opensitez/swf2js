@@ -180,7 +180,9 @@ export const TAG = {
  * @property {"lossless1"|"lossless2"|"jpeg1"|"jpeg2"|"jpeg3"|"jpeg4"} format
  * @property {number} [width]
  * @property {number} [height]
- * @property {Uint8Array} rawData
+ * @property {Uint8Array} rawData - JPEG bytes (jpeg*) or RGBA pixels (lossless*)
+ * @property {Uint8Array} [alphaData] - zlib-compressed alpha for jpeg3/jpeg4
+ * @property {number} [deblockParam] - jpeg4 deblocking parameter
  */
 
 /**

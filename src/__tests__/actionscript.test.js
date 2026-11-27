@@ -3,8 +3,10 @@ import * as acorn from 'acorn';
 import { readFileSync } from 'fs';
 import { parse } from '../parser/swf-parser.js';
 import { decode } from '../decoder/tag-decoder.js';
+import { SWFLIB_SOURCE } from '../runtime/index.js';
 import { transpileAvm1, AVM1_RUNTIME_STUB } from '../transpiler/avm1/avm1-transpiler.js';
 import { transpileAvm2, AVM2_RUNTIME_STUB } from '../transpiler/avm2/avm2-transpiler.js';
+import { buildPreloadAliases, materializePreloadAliases, DF2 } from '../transpiler/avm1/avm1-ir.js';
 import { transpileActionScript } from '../transpiler/actionscript.js';
 import { DiagnosticsCollector } from '../util/diagnostics.js';
 
@@ -112,7 +114,7 @@ describe('AVM2 transpiler', () => {
     expect(diag.warnings()).toHaveLength(0);
     expect(js).toContain('class TestClass extends Sprite');
     expect(js).toContain('this.foo = undefined;');
-    expect(() => acorn.parse(AVM2_RUNTIME_STUB + '\n' + js, { ecmaVersion: 2020 })).not.toThrow();
+    expect(() => acorn.parse(SWFLIB_SOURCE + '\n' + AVM2_RUNTIME_STUB + '\n' + js, { ecmaVersion: 2020 })).not.toThrow();
   });
 
   it('decodes pushshort as u30 and produces valid ES2020', () => {
@@ -124,7 +126,7 @@ describe('AVM2 transpiler', () => {
 
     expect(diag.warnings()).toHaveLength(0);
     expect(js).toContain('return 300;');
-    expect(() => acorn.parse(AVM2_RUNTIME_STUB + '\n' + js, { ecmaVersion: 2020 })).not.toThrow();
+    expect(() => acorn.parse(SWFLIB_SOURCE + '\n' + AVM2_RUNTIME_STUB + '\n' + js, { ecmaVersion: 2020 })).not.toThrow();
   });
 
   it('transpiles raze-2.swf AVM2 without timeout and produces valid ES2020', async () => {
@@ -156,12 +158,83 @@ describe('AVM1 transpiler', () => {
 
     expect(diag.warnings()).toHaveLength(0);
     expect(js).toContain('_registers[1] = 41;');
-    expect(js).toContain('(Number(41) + 1);');
-    const wrapped = `${AVM1_RUNTIME_STUB}\n(function(_this) {\nvar _registers = new Array(4);\n${js}\n})({});`;
+    expect(js).toContain('(41 + 1);');
+    const wrapped = `${SWFLIB_SOURCE}\n${AVM1_RUNTIME_STUB}\nrunClipScript(root, function () {\n${js}\n});`;
     expect(() => acorn.parse(wrapped, { ecmaVersion: 2020 })).not.toThrow();
   });
 
-  it('transpiles age-of-war.swf AVM1 scripts cleanly', async () => {
+  it('emits this.x for GetVariable/SetVariable string literals', () => {
+    // Push "timer" + int 0; SetVariable; Push "timer"; GetVariable; Pop; End
+    const bytecode = new Uint8Array([
+      0x96, 0x0c, 0x00, // Push length 12
+      0x00, 0x74, 0x69, 0x6d, 0x65, 0x72, 0x00, // string "timer"
+      0x07, 0x00, 0x00, 0x00, 0x00,             // int 0
+      0x1D,                                      // SetVariable
+      0x96, 0x07, 0x00, // Push length 7
+      0x00, 0x74, 0x69, 0x6d, 0x65, 0x72, 0x00, // string "timer"
+      0x1C,                                      // GetVariable
+      0x17,                                      // Pop
+      0x00,
+    ]);
+    const js = transpileAvm1(bytecode, new DiagnosticsCollector());
+    expect(js).toContain('this.timer = 0;');
+    expect(js).toMatch(/this\.timer/);
+    expect(js).not.toContain('_setScope');
+    expect(js).not.toContain('_scope(');
+  });
+
+  it('maps DefineFunction2 flags with Adobe MSB bitfields (0x6a → root only)', () => {
+    const aliases = buildPreloadAliases(0x6a);
+    expect(aliases.get(1)).toBe('root');
+    expect([...aliases.values()]).not.toContain('arguments');
+    expect(buildPreloadAliases(DF2.PRELOAD_THIS | DF2.PRELOAD_ROOT).get(1)).toBe('this');
+    expect(buildPreloadAliases(DF2.PRELOAD_THIS | DF2.PRELOAD_ROOT).get(2)).toBe('root');
+  });
+
+  it('materializes preload parent as assignable local (no invalid LHS)', () => {
+    const { aliases, preamble } = materializePreloadAliases(DF2.PRELOAD_PARENT);
+    expect(preamble[0]).toMatch(/^var _r1 = \(this\.parent \|\| root\);$/);
+    expect(aliases.get(1)).toBe('_r1');
+    // StoreRegister-style assign must be valid
+    expect(() => acorn.parse(`function f(){ ${preamble.join('\n')} ${aliases.get(1)} = 0; }`, { ecmaVersion: 2020 })).not.toThrow();
+  });
+
+  it('nests DefineFunction2 body inside the function (not in parent)', () => {
+    // Push "f";
+    // DefineFunction2 anon, 0 params, regCount=2, flags=PreloadThis (0x01),
+    //   body: Push int 99; Return
+    // SetVariable; End
+    const body = [
+      0x96, 0x05, 0x00, 0x07, 99, 0, 0, 0, // Push int 99
+      0x3E,                                 // Return
+    ];
+    const header = [
+      0x00,             // empty name
+      0x00, 0x00,       // 0 params
+      0x02,             // registerCount
+      0x01, 0x00,       // flags: PreloadThis
+      body.length & 0xff, (body.length >> 8) & 0xff,
+    ];
+    const bytecode = new Uint8Array([
+      0x96, 0x03, 0x00, 0x00, 0x66, 0x00, // Push "f"
+      0x8E, header.length & 0xff, (header.length >> 8) & 0xff,
+      ...header,
+      ...body,
+      0x1D, // SetVariable
+      0x00,
+    ]);
+    const js = transpileAvm1(bytecode, new DiagnosticsCollector());
+    expect(js).toContain('this.f = ');
+    expect(js).toContain('return 99;');
+    const fnIdx = js.indexOf('function');
+    const retIdx = js.indexOf('return 99;');
+    expect(fnIdx).toBeGreaterThanOrEqual(0);
+    expect(retIdx).toBeGreaterThan(fnIdx);
+    expect(js).not.toMatch(/_registers\[1\]\s*=\s*arguments/);
+    expect(js).not.toContain('_this.');
+  });
+
+  it('transpiles age-of-war.swf AVM1 scripts cleanly with idiomatic this', async () => {
     const bytes = new Uint8Array(readFileSync('Swf/age-of-war.swf'));
     const diag = new DiagnosticsCollector();
     const { doc } = await parse(bytes, diag);
@@ -171,5 +244,23 @@ describe('AVM1 transpiler', () => {
     expect(diag.errors()).toHaveLength(0);
     expect(result.avm1Scripts.length).toBeGreaterThan(0);
     expect(() => acorn.parse(result.fullJs, { ecmaVersion: 2020 })).not.toThrow();
+
+    const sample = result.avm1Scripts.find(s => s.jsSource.includes('onEnterFrame'));
+    expect(sample).toBeTruthy();
+    expect(sample.jsSource).toContain('this.onEnterFrame');
+    // Preload root is materialized as _r1 = root; browser JS names (x not _x)
+    expect(sample.jsSource).toMatch(/PAUSED/);
+    expect(sample.jsSource).toMatch(/var _r\d+ = root/);
+    expect(sample.jsSource).not.toContain('arguments.PAUSED');
+    expect(sample.jsSource).not.toContain('(this.parent || root) =');
+    expect(sample.jsSource).not.toContain('(this._parent || _root) =');
+    expect(sample.jsSource).not.toContain('_setScope(');
+    expect(sample.jsSource).not.toContain('_this.');
+    expect(sample.jsSource).not.toContain('._x');
+    expect(sample.jsSource).not.toContain('_root');
+    expect(sample.jsSource).not.toMatch(/this\.KillMe\s*\(/);
+    expect(sample.jsSource).toMatch(/\/\* sprite_\d+:/);
+    expect(sample.jsSource).toContain('this.hb.scaleY');
+    expect(sample.jsSource).toMatch(/\.visible\s*=/);
   });
 });

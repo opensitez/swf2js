@@ -7,11 +7,14 @@
  *   3. Emitting JS statements when instructions consume the stack
  *
  * The output is a JS function body string suitable for wrapping in:
- *   (function(_root, _this, _globals) { <output> })
+ *   runClipScript(root, function () { <output> })
  */
 
 import { OP, HAS_LENGTH } from './avm1-opcodes.js';
 import { DiagnosticsCollector } from '../../util/diagnostics.js';
+import { structureCfg } from '../cfg-structurer.js';
+import { materializePreloadAliases, createUsageProfile, noteUsage, flashPropToJs } from './avm1-ir.js';
+import { rewriteAvm1Js } from './avm1-rewrite.js';
 
 // Push value types in the AVM1 Push opcode
 const PUSH_TYPE = {
@@ -34,11 +37,31 @@ const PUSH_TYPE = {
  * @param {DiagnosticsCollector} diagnostics
  * @param {object} [opts]
  * @param {string[]} [opts.constantPool]  - pre-loaded constant pool from ConstantPool tag
+ * @param {string} [opts.label] - clip/script label for shape comments
  * @returns {string}
  */
 export function transpileAvm1(bytecode, diagnostics, opts = {}) {
+  return transpileAvm1WithMeta(bytecode, diagnostics, opts).js;
+}
+
+/**
+ * Pass 1 (decode+CFG) + Pass 2 (rewrite/shapes).
+ *
+ * @param {Uint8Array} bytecode
+ * @param {DiagnosticsCollector} diagnostics
+ * @param {object} [opts]
+ * @returns {{ js: string, profile: object, shape: object|null, seedProps: string[] }}
+ */
+export function transpileAvm1WithMeta(bytecode, diagnostics, opts = {}) {
   const ctx = new Avm1Context(bytecode, diagnostics, opts.constantPool ?? []);
-  return ctx.transpile();
+  const rawJs = ctx.transpile();
+  const rewritten = rewriteAvm1Js(rawJs, { label: opts.label || 'script', profile: ctx.profile });
+  return {
+    js: rewritten.js,
+    profile: ctx.profile,
+    shape: rewritten.shape,
+    seedProps: rewritten.seedProps,
+  };
 }
 
 class Avm1Context {
@@ -55,74 +78,248 @@ class Avm1Context {
     this.stack = [];
     /** @type {string[]} - emitted JS lines */
     this.lines = [];
-    /** @type {Map<number, string>} - register index → JS var name */
-    this.registers = new Map();
+    /** @type {Map<number, string>} - register index → JS expression */
+    this.registerAliases = new Map();
     this.registerCount = 4; // default; DefineFunction2 overrides
+    /** @type {Set<string>} - DefineLocal bindings in this scope */
+    this.locals = new Set();
     this._tmpCount = 0;
     this._labelMap = new Map(); // byte offset → label name
     this._pendingLabels = new Set();
-  }
-
-  transpile() {
-    // First pass: find all jump targets so we can emit labels
-    this._scanJumpTargets();
-
-    let i = 0;
-    while (i < this.bytes.length) {
-      if (this._pendingLabels.has(i)) {
-        this.lines.push(`_L${i}: ;`);
-        this._pendingLabels.delete(i);
-      }
-
-      const op = this.bytes[i++];
-      if (op === 0x00) break; // End
-
-      let data = null;
-      if (op >= 0x80) {
-        if (i + 2 > this.bytes.length) break;
-        const len = this.bytes[i] | (this.bytes[i + 1] << 8);
-        i += 2;
-        if (i + len > this.bytes.length) break;
-        data = this.bytes.slice(i, i + len);
-        i += len;
-      }
-
-      i = this._execOp(op, data, i);
-    }
-
-    // Flush any remaining stack items as expression statements
-    while (this.stack.length > 0) {
-      this.lines.push(this.stack.pop() + ';');
-    }
-
-    return this.lines.join('\n');
+    this._needsRegisters = false;
+    /** Pass-1 usage profile for Pass-2 shape inference */
+    this.profile = createUsageProfile();
   }
 
   /**
-   * Scan bytecode for jump offsets and register them as label targets.
+   * @param {string[]} [prependLines]
+   * @returns {string}
    */
-  _scanJumpTargets() {
-    let i = 0;
-    while (i < this.bytes.length) {
-      const op = this.bytes[i++];
-      if (op === 0x00) break;
-      if (op >= 0x80) {
-        if (i + 2 > this.bytes.length) break;
-        const len = this.bytes[i] | (this.bytes[i + 1] << 8);
-        i += 2;
-        if (i + len > this.bytes.length) break;
-        // Jump (0x99) and If (0x9D): offset is SI16 relative to end of instruction
-        if ((op === 0x99 || op === 0x9D) && len >= 2) {
-          let offset = this.bytes[i] | (this.bytes[i + 1] << 8);
-          if (offset >= 0x8000) offset -= 0x10000; // sign-extend
-          const target = i + len + offset;
-          if (target >= 0 && target <= this.bytes.length) {
-            this._pendingLabels.add(target);
+  transpile(prependLines = []) {
+    const headerLines = [...prependLines];
+    const { instructions, blockStarts } = this._collectReachable();
+
+    if (instructions.length === 0) {
+      return cleanupAvm1Js(headerLines.join('\n'));
+    }
+
+    const rawBlocks = this._splitBasicBlocks(instructions, blockStarts);
+    const { blocks, maxSpill } = this._simulateBlocks(rawBlocks);
+
+    if (maxSpill > 0) {
+      const stackVars = Array.from({ length: maxSpill }, (_, k) => `_s${k}`);
+      headerLines.push(`var ${stackVars.join(', ')};`);
+    }
+    if (this._needsRegisters) {
+      headerLines.unshift(`var _registers = new Array(${this.registerCount});`);
+    }
+
+    const structuredLines = structureCfg(blocks, blocks[0]?.id);
+    return cleanupAvm1Js([...headerLines, ...structuredLines].join('\n'));
+  }
+
+  /**
+   * Decode reachable AVM1 instructions via BFS from PC 0.
+   * Stops fallthrough at unconditional Jump, Return, Throw, and End.
+   */
+  _collectReachable() {
+    const visited = new Set();
+    const blockStarts = new Set([0]);
+    /** @type {Map<number, object>} */
+    const insnMap = new Map();
+    const queue = [0];
+
+    while (queue.length > 0) {
+      let pc = queue.pop();
+      while (pc >= 0 && pc < this.bytes.length && !visited.has(pc)) {
+        visited.add(pc);
+        const op = this.bytes[pc];
+        if (op === 0x00) break; // End
+
+        let i = pc + 1;
+        let data = null;
+        /** @type {Uint8Array|null} */
+        let bodyBytes = null;
+        if (op >= 0x80) {
+          if (i + 2 > this.bytes.length) break;
+          const len = this.bytes[i] | (this.bytes[i + 1] << 8);
+          i += 2;
+          if (i + len > this.bytes.length) break;
+          data = this.bytes.slice(i, i + len);
+          i += len;
+        }
+
+        // DefineFunction(2): body follows the header in the stream (not inside Length)
+        if ((op === OP.DefineFunction || op === OP.DefineFunction2) && data) {
+          const codeSize = readDefineFunctionCodeSize(op, data);
+          if (codeSize > 0 && i + codeSize <= this.bytes.length) {
+            bodyBytes = this.bytes.slice(i, i + codeSize);
+            i += codeSize;
+          } else {
+            bodyBytes = new Uint8Array(0);
           }
         }
-        i += len;
+
+        const insn = { pc, op, data, nextPc: i, target: null, bodyBytes };
+        if ((op === OP.Jump || op === OP.If) && data && data.length >= 2) {
+          let offset = data[0] | (data[1] << 8);
+          if (offset >= 0x8000) offset -= 0x10000;
+          const target = i + offset;
+          if (target >= 0 && target < this.bytes.length) {
+            insn.target = target;
+            blockStarts.add(target);
+          }
+          if (op === OP.If) blockStarts.add(i);
+        }
+
+        insnMap.set(pc, insn);
+
+        if (op === OP.Return || op === OP.Throw) {
+          break;
+        }
+        if (op === OP.Jump) {
+          if (insn.target !== null && !visited.has(insn.target)) {
+            queue.push(insn.target);
+          }
+          break;
+        }
+        if (op === OP.If) {
+          if (insn.target !== null && !visited.has(insn.target)) {
+            queue.push(insn.target);
+          }
+        }
+
+        pc = i;
       }
     }
+
+    const instructions = Array.from(insnMap.values()).sort((a, b) => a.pc - b.pc);
+    return { instructions, blockStarts };
+  }
+
+  _splitBasicBlocks(instructions, blockStarts) {
+    const rawBlocks = [];
+    let current = null;
+
+    for (let idx = 0; idx < instructions.length; idx++) {
+      const insn = instructions[idx];
+      if (!current || blockStarts.has(insn.pc)) {
+        current = { id: insn.pc, insns: [], fallthroughId: null };
+        rawBlocks.push(current);
+      }
+      current.insns.push(insn);
+      const endsBlock =
+        insn.op === OP.Jump ||
+        insn.op === OP.If ||
+        insn.op === OP.Return ||
+        insn.op === OP.Throw;
+      if (endsBlock) {
+        const nextInsn = instructions[idx + 1];
+        current.fallthroughId = nextInsn ? nextInsn.pc : null;
+        current = null;
+      } else {
+        const nextInsn = instructions[idx + 1];
+        if (nextInsn && blockStarts.has(nextInsn.pc)) {
+          current.fallthroughId = nextInsn.pc;
+        }
+      }
+    }
+    return rawBlocks;
+  }
+
+  _simulateBlocks(rawBlocks) {
+    const rawMap = new Map();
+    for (let i = 0; i < rawBlocks.length; i++) {
+      const b = rawBlocks[i];
+      if (b.fallthroughId === null && i + 1 < rawBlocks.length) {
+        const last = b.insns[b.insns.length - 1];
+        if (last.op !== OP.Jump && last.op !== OP.Return && last.op !== OP.Throw) {
+          b.fallthroughId = rawBlocks[i + 1].id;
+        }
+      }
+      rawMap.set(b.id, b);
+    }
+
+    const entryDepth = new Map([[rawBlocks[0].id, 0]]);
+    const simulated = new Map();
+    const queue = [rawBlocks[0].id];
+    let maxSpill = 0;
+
+    while (queue.length > 0) {
+      const bid = queue.shift();
+      if (simulated.has(bid)) continue;
+      const raw = rawMap.get(bid);
+      if (!raw) continue;
+
+      const d = entryDepth.get(bid) ?? 0;
+      this.stack = Array.from({ length: d }, (_, k) => `_s${k}`);
+      this.lines = [];
+
+      const lastIdx = raw.insns.length - 1;
+      for (let k = 0; k < lastIdx; k++) {
+        const insn = raw.insns[k];
+        this._execOp(insn.op, insn.data, insn.nextPc, insn.bodyBytes);
+      }
+
+      const last = raw.insns[lastIdx];
+      let bb;
+
+      if (last.op === OP.Return || last.op === OP.Throw) {
+        this._execOp(last.op, last.data, last.nextPc, last.bodyBytes);
+        bb = {
+          id: bid,
+          stmts: this.lines,
+          term: last.op === OP.Throw ? 'throw' : 'return',
+        };
+      } else if (last.op === OP.Jump) {
+        const outDepth = this._spillStack();
+        if (outDepth > maxSpill) maxSpill = outDepth;
+        const target = last.target !== null && rawMap.has(last.target) ? last.target : null;
+        bb = { id: bid, stmts: this.lines, term: 'jump', next: target };
+        if (target !== null && !entryDepth.has(target)) {
+          entryDepth.set(target, outDepth);
+          queue.push(target);
+        }
+      } else if (last.op === OP.If) {
+        const cond = _simplifyAvm1Cond(this._pop());
+        const outDepth = this._spillStack();
+        if (outDepth > maxSpill) maxSpill = outDepth;
+        const tTarget = last.target !== null && rawMap.has(last.target) ? last.target : null;
+        const fTarget = raw.fallthroughId !== null && rawMap.has(raw.fallthroughId) ? raw.fallthroughId : null;
+        bb = { id: bid, stmts: this.lines, term: 'branch', cond, trueTarget: tTarget, falseTarget: fTarget };
+        for (const t of [fTarget, tTarget]) {
+          if (t !== null && !entryDepth.has(t)) {
+            entryDepth.set(t, outDepth);
+            queue.push(t);
+          }
+        }
+      } else {
+        this._execOp(last.op, last.data, last.nextPc, last.bodyBytes);
+        const outDepth = this._spillStack();
+        if (outDepth > maxSpill) maxSpill = outDepth;
+        const nxt = raw.fallthroughId !== null && rawMap.has(raw.fallthroughId) ? raw.fallthroughId : null;
+        bb = { id: bid, stmts: this.lines, term: 'fallthrough', next: nxt };
+        if (nxt !== null && !entryDepth.has(nxt)) {
+          entryDepth.set(nxt, outDepth);
+          queue.push(nxt);
+        }
+      }
+
+      simulated.set(bid, bb);
+    }
+
+    const blocks = rawBlocks.map(r => simulated.get(r.id)).filter(Boolean);
+    return { blocks, maxSpill };
+  }
+
+  _spillStack() {
+    const d = this.stack.length;
+    for (let k = 0; k < d; k++) {
+      if (this.stack[k] !== `_s${k}`) {
+        this.lines.push(`_s${k} = ${this.stack[k]};`);
+      }
+    }
+    return d;
   }
 
   /**
@@ -130,9 +327,10 @@ class Avm1Context {
    * @param {number} op
    * @param {Uint8Array|null} data
    * @param {number} pos
+   * @param {Uint8Array|null} [bodyBytes] - DefineFunction(2) body that follows the header
    * @returns {number}
    */
-  _execOp(op, data, pos) {
+  _execOp(op, data, pos, bodyBytes = null) {
     switch (op) {
 
       // ---- Push ----
@@ -290,35 +488,52 @@ class Avm1Context {
       // ---- Variables ----
       case OP.GetVariable: {
         const name = this._pop();
-        this.stack.push(`_scope(${name})`);
+        this.stack.push(this._emitGetVar(name));
         break;
       }
       case OP.SetVariable: {
         const val = this._pop();
         const name = this._pop();
-        this.lines.push(`_setScope(${name}, ${val});`);
+        this.lines.push(this._emitSetVar(name, val));
         break;
       }
       case OP.DefineLocal: {
         const val = this._pop();
         const name = this._pop();
-        this.lines.push(`var ${_safeIdent(name)} = ${val};`);
+        const lit = parseStringLiteral(name);
+        if (lit) {
+          this.locals.add(lit);
+          this.lines.push(`var ${_safeIdent(lit)} = ${val};`);
+        } else {
+          this.lines.push(`var ${_safeIdent(name)} = ${val};`);
+        }
         break;
       }
       case OP.DefineLocal2: {
         const name = this._pop();
-        this.lines.push(`var ${_safeIdent(name)};`);
+        const lit = parseStringLiteral(name);
+        if (lit) {
+          this.locals.add(lit);
+          this.lines.push(`var ${_safeIdent(lit)};`);
+        } else {
+          this.lines.push(`var ${_safeIdent(name)};`);
+        }
         break;
       }
       case OP.Delete: {
         const name = this._pop();
         const obj = this._pop();
-        this.stack.push(`delete ${obj}[${name}]`);
+        this.stack.push(`delete ${memberAccess(obj, name)}`);
         break;
       }
       case OP.Delete2: {
         const name = this._pop();
-        this.lines.push(`delete _scope_vars[${name}];`);
+        const lit = parseStringLiteral(name);
+        if (lit && isSafeIdent(lit)) {
+          this.lines.push(`delete this.${lit};`);
+        } else {
+          this.lines.push(`delete this[${name}];`);
+        }
         break;
       }
 
@@ -326,29 +541,54 @@ class Avm1Context {
       case OP.GetMember: {
         const prop = this._pop();
         const obj  = this._pop();
-        this.stack.push(`${obj}[${prop}]`);
+        const propLit = parseStringLiteral(prop);
+        const jsProp = propLit != null ? flashPropToJs(propLit) : null;
+        const objExpr = obj === '_root' ? 'root' : obj === '_global' ? 'globals' : obj;
+        // Direct read on known clip chains; else _member (vivifies children, never throws)
+        if (jsProp && isSafeIdent(jsProp) && isKnownClipExpr(objExpr)) {
+          this.stack.push(`${objExpr}.${jsProp}`);
+        } else {
+          const propExpr = jsProp != null ? JSON.stringify(jsProp) : prop;
+          this.stack.push(`_member(${objExpr}, ${propExpr})`);
+        }
         break;
       }
       case OP.SetMember: {
         const val  = this._pop();
         const prop = this._pop();
         const obj  = this._pop();
-        this.lines.push(`${obj}[${prop}] = ${val};`);
+        const propLit = parseStringLiteral(prop);
+        const jsProp = propLit != null ? flashPropToJs(propLit) : null;
+        const objExpr = obj === '_root' ? 'root' : obj === '_global' ? 'globals' : obj;
+        if ((objExpr === 'this' || objExpr === 'root' || isKnownClipExpr(objExpr)) && jsProp) {
+          noteUsage(this.profile, 'assign', jsProp);
+          if (jsProp.startsWith('on') || typeof val === 'string' && val.includes('function')) {
+            noteUsage(this.profile, 'method', jsProp);
+          }
+        }
+        const propExpr = jsProp != null ? JSON.stringify(jsProp) : prop;
+        // Direct assign on known clips; otherwise safe helper (never undefined.prop LHS)
+        if (jsProp && isSafeIdent(jsProp) && isKnownClipExpr(objExpr)) {
+          this.lines.push(`${objExpr}.${jsProp} = ${val};`);
+        } else {
+          this.lines.push(`_setMember(${objExpr}, ${propExpr}, ${val});`);
+        }
         break;
       }
 
       // ---- Properties (numeric index) ----
+      // AS1: empty target path "" means the current clip (this)
       case OP.GetProperty: {
         const idx = this._pop();
         const target = this._pop();
-        this.stack.push(`_getProperty(${target}, ${idx})`);
+        this.stack.push(this._emitGetProperty(target, idx));
         break;
       }
       case OP.SetProperty: {
-        const val    = this._pop();
-        const idx    = this._pop();
+        const val = this._pop();
+        const idx = this._pop();
         const target = this._pop();
-        this.lines.push(`_setProperty(${target}, ${idx}, ${val});`);
+        this.lines.push(this._emitSetProperty(target, idx, val));
         break;
       }
 
@@ -357,7 +597,10 @@ class Avm1Context {
         const className = this._pop();
         const argCount  = Number(this._pop());
         const args = this._popN(argCount);
-        this.stack.push(`new (_globals[${className}] || ${className})(${args.join(', ')})`);
+        // Prefer globals / globalThis constructors; never `new "StringLiteral"`
+        this.stack.push(
+          `new (globals[${className}] || (typeof ${className} === 'function' ? ${className} : (typeof globalThis !== 'undefined' && globalThis[${className}])) || function(){})(${args.join(', ')})`
+        );
         break;
       }
       case OP.NewMethod: {
@@ -365,9 +608,9 @@ class Avm1Context {
         const obj        = this._pop();
         const argCount   = Number(this._pop());
         const args = this._popN(argCount);
-        const target = methodName === '""' || methodName === "''" 
+        const target = methodName === '""' || methodName === "''" || methodName === 'undefined'
           ? `new ${obj}(${args.join(', ')})`
-          : `new ${obj}[${methodName}](${args.join(', ')})`;
+          : `new ${memberAccess(obj, methodName)}(${args.join(', ')})`;
         this.stack.push(target);
         break;
       }
@@ -418,7 +661,16 @@ class Avm1Context {
         const argCount = Number(this._pop());
         const args = this._popN(argCount);
         const tmp = this._tmp();
-        this.lines.push(`var ${tmp} = _callFunction(${fnName}, [${args.join(', ')}]);`);
+        const lit = parseStringLiteral(fnName);
+        // Never emit this.Foo() directly — missing methods must no-op, not throw
+        // (and must not hit clip auto-vivify).
+        let call;
+        if (lit && AVM1_GLOBALS.has(lit)) {
+          call = `${lit}(${args.join(', ')})`;
+        } else {
+          call = `_callFunction.call(this, ${fnName}, [${args.join(', ')}])`;
+        }
+        this.lines.push(`var ${tmp} = ${call};`);
         this.stack.push(tmp);
         break;
       }
@@ -428,9 +680,9 @@ class Avm1Context {
         const argCount   = Number(this._pop());
         const args = this._popN(argCount);
         const tmp = this._tmp();
-        const call = methodName === '""' || methodName === "''"
-          ? `${obj}(${args.join(', ')})`
-          : `${obj}[${methodName}](${args.join(', ')})`;
+        const call = methodName === '""' || methodName === "''" || methodName === 'undefined'
+          ? `_callMethod(${obj}, null, [${args.join(', ')}])`
+          : `_callMethod(${obj}, ${methodName}, [${args.join(', ')}])`;
         this.lines.push(`var ${tmp} = ${call};`);
         this.stack.push(tmp);
         break;
@@ -443,11 +695,11 @@ class Avm1Context {
 
       // ---- DefineFunction ----
       case OP.DefineFunction: {
-        this._emitDefineFunction(data, false);
+        this._emitDefineFunction(data, bodyBytes);
         break;
       }
       case OP.DefineFunction2: {
-        this._emitDefineFunction2(data);
+        this._emitDefineFunction2(data, bodyBytes);
         break;
       }
 
@@ -470,36 +722,36 @@ class Avm1Context {
 
       // ---- Timeline control ----
       case OP.Play:
-        this.lines.push(`_this.play();`);
+        this.lines.push(`this.play();`);
         break;
       case OP.Stop:
-        this.lines.push(`_this.stop();`);
+        this.lines.push(`this.stop();`);
         break;
       case OP.NextFrame:
-        this.lines.push(`_this.nextFrame();`);
+        this.lines.push(`this.nextFrame();`);
         break;
       case OP.PrevFrame:
-        this.lines.push(`_this.prevFrame();`);
+        this.lines.push(`this.prevFrame();`);
         break;
       case OP.StopSounds:
-        this.lines.push(`_globals.__soundPlayer.stopAll();`);
+        this.lines.push(`(globals.__soundPlayer || { stopAll() {} }).stopAll();`);
         break;
       case OP.GotoFrame: {
         const frame = data[0] | (data[1] << 8);
-        this.lines.push(`_this.gotoFrame(${frame});`);
+        this.lines.push(`this.gotoAndStop(${frame});`);
         break;
       }
       case OP.GotoFrame2: {
         const flags = data[0];
         const frame = this._pop();
-        const play = flags & 1 ? 'true' : 'false';
-        this.lines.push(`_this.gotoFrame(${frame}, ${play});`);
+        const play = flags & 1;
+        this.lines.push(play ? `this.gotoAndPlay(${frame});` : `this.gotoAndStop(${frame});`);
         break;
       }
       case OP.GotoLabel: {
         let label = '';
         for (let j = 0; j < data.length && data[j] !== 0; j++) label += String.fromCharCode(data[j]);
-        this.lines.push(`_this.gotoLabel(${JSON.stringify(label)});`);
+        this.lines.push(`this.gotoAndStop(${JSON.stringify(label)});`);
         break;
       }
 
@@ -508,14 +760,13 @@ class Avm1Context {
         let di = 0, url = '', target = '';
         while (di < data.length && data[di] !== 0) url += String.fromCharCode(data[di++]); di++;
         while (di < data.length && data[di] !== 0) target += String.fromCharCode(data[di++]);
-        this.lines.push(`_globals.__getURL(${JSON.stringify(url)}, ${JSON.stringify(target)});`);
+        this.lines.push(`/* getURL ${url} → ${target} */`);
         break;
       }
       case OP.GetURL2: {
-        const method = data[0];
         const targetStr = this._pop();
-        const urlStr    = this._pop();
-        this.lines.push(`_globals.__getURL(${urlStr}, ${targetStr}, ${method});`);
+        const urlStr = this._pop();
+        this.lines.push(`/* getURL2 ${urlStr} → ${targetStr} */`);
         break;
       }
 
@@ -600,23 +851,21 @@ class Avm1Context {
         const depth  = this._pop();
         const target = this._pop();
         const src    = this._pop();
-        this.lines.push(`_globals.__cloneSprite(${src}, ${target}, ${depth});`);
+        this.lines.push(`/* cloneSprite ${src} → ${target} @ ${depth} */`);
         break;
       }
       case OP.RemoveSprite: {
         const target = this._pop();
-        this.lines.push(`_globals.__removeSprite(${target});`);
+        this.lines.push(`if (${target} && ${target}.removeMovieClip) ${target}.removeMovieClip();`);
         break;
       }
       case OP.StartDrag: {
-        const lockCenter = this._pop();
-        const target     = this._pop();
-        const constrain  = this._pop();
-        this.lines.push(`_globals.__startDrag(${target}, ${lockCenter}, ${constrain});`);
+        this._pop(); this._pop(); this._pop();
+        this.lines.push(`/* startDrag */`);
         break;
       }
       case OP.StopDrag:
-        this.lines.push(`_globals.__stopDrag();`);
+        this.lines.push(`/* stopDrag */`);
         break;
       case OP.WaitForFrame:
       case OP.WaitForFrame2:
@@ -650,79 +899,111 @@ class Avm1Context {
 
   // ---- DefineFunction helpers ----
 
-  _emitDefineFunction(data, isFunc2) {
+  /**
+   * @param {Uint8Array} data - header payload (includes codeSize field, not body)
+   * @param {Uint8Array|null} bodyBytes - body that follows in the parent stream
+   */
+  _emitDefineFunction(data, bodyBytes) {
     let di = 0;
     let name = '';
     while (di < data.length && data[di] !== 0) name += String.fromCharCode(data[di++]);
     di++;
 
-    const paramCount = data[di] | (data[di+1] << 8);
+    const paramCount = data[di] | (data[di + 1] << 8);
     di += 2;
 
     const params = [];
+    const seenParams = new Set();
     for (let p = 0; p < paramCount; p++) {
       let pname = '';
       while (di < data.length && data[di] !== 0) pname += String.fromCharCode(data[di++]);
       di++;
-      params.push(_safeIdent(pname) || `_p${p}`);
+      let safe = _safeIdent(pname) || `_p${p}`;
+      if (seenParams.has(safe)) safe = `${safe}_${p}`;
+      seenParams.add(safe);
+      params.push(safe);
     }
 
-    const bodyLen = data[di] | (data[di+1] << 8);
-    di += 2;
-
-    const bodyBytecode = data.slice(di, di + bodyLen);
+    // codeSize is last field; body lives in bodyBytes (after header in stream)
+    const bodyBytecode = bodyBytes || new Uint8Array(0);
     const bodyCtx = new Avm1Context(bodyBytecode, this.diag, this.constantPool.slice());
     const body = bodyCtx.transpile();
 
-    const fnExpr = `function ${_safeIdent(name)}(${params.join(', ')}) {\n${indent(body)}\n}`;
+    const safeName = _safeIdent(name);
+    const fnExpr = name
+      ? `function ${safeName}(${params.join(', ')}) {\n${indent(body)}\n}`
+      : `function (${params.join(', ')}) {\n${indent(body)}\n}`;
 
     if (name) {
+      // AVM1 named functions are timeline/scope vars — expose on the clip
       this.lines.push(fnExpr);
+      this.lines.push(`this.${safeName} = ${safeName};`);
+      noteUsage(this.profile, 'method', safeName);
     } else {
       this.stack.push(`(${fnExpr})`);
     }
   }
 
-  _emitDefineFunction2(data) {
+  /**
+   * @param {Uint8Array} data
+   * @param {Uint8Array|null} bodyBytes
+   */
+  _emitDefineFunction2(data, bodyBytes) {
     let di = 0;
     let name = '';
     while (di < data.length && data[di] !== 0) name += String.fromCharCode(data[di++]);
     di++;
 
-    const paramCount     = data[di] | (data[di+1] << 8); di += 2;
-    const registerCount  = data[di++];
-    const flags          = data[di] | (data[di+1] << 8); di += 2;
+    const paramCount = data[di] | (data[di + 1] << 8); di += 2;
+    const registerCount = data[di++];
+    const flags = data[di] | (data[di + 1] << 8); di += 2;
 
+    const { aliases, preamble } = materializePreloadAliases(flags);
     const params = [];
+    const seenParams = new Set();
+
     for (let p = 0; p < paramCount; p++) {
       const reg = data[di++];
       let pname = '';
       while (di < data.length && data[di] !== 0) pname += String.fromCharCode(data[di++]);
       di++;
-      params.push(_safeIdent(pname) || `_p${p}`);
+      let safe = _safeIdent(pname) || `_p${p}`;
+      if (seenParams.has(safe)) safe = `${safe}_${p}`;
+      seenParams.add(safe);
+      params.push(safe);
+      if (reg > 0) {
+        // Param already in a register — bind local name to that slot
+        if (aliases.has(reg)) {
+          preamble.push(`var ${safe} = ${aliases.get(reg)};`);
+        } else {
+          const local = `_r${reg}`;
+          preamble.push(`var ${local} = ${safe};`);
+          aliases.set(reg, local);
+        }
+      }
     }
 
-    const bodyLen = data[di] | (data[di+1] << 8); di += 2;
-    const bodyBytecode = data.slice(di, di + bodyLen);
-
+    const bodyBytecode = bodyBytes || new Uint8Array(0);
     const bodyCtx = new Avm1Context(bodyBytecode, this.diag, this.constantPool.slice());
     bodyCtx.registerCount = registerCount;
-    // Pre-load register array
-    bodyCtx.lines.push(`var _registers = new Array(${registerCount});`);
+    bodyCtx.registerAliases = aliases;
 
-    // Load preloaded registers per flags
-    let regIdx = 1;
-    if (flags & 0x0001) { bodyCtx.lines.push(`_registers[${regIdx++}] = _this;`); }
-    if (flags & 0x0002) { bodyCtx.lines.push(`_registers[${regIdx++}] = arguments;`); }
-    if (flags & 0x0004) { bodyCtx.lines.push(`_registers[${regIdx++}] = _root;`); }
-    if (flags & 0x0008) { bodyCtx.lines.push(`_registers[${regIdx++}] = _parent;`); }
-    if (flags & 0x0010) { bodyCtx.lines.push(`_registers[${regIdx++}] = _global;`); }
+    let body = bodyCtx.transpile();
+    // Merge nested profile into parent (handlers defined on this clip)
+    for (const p of bodyCtx.profile.props) this.profile.props.add(p);
+    for (const p of bodyCtx.profile.assigns) this.profile.assigns.add(p);
+    for (const p of bodyCtx.profile.methods) this.profile.methods.add(p);
 
-    const body = bodyCtx.transpile();
-    const fnExpr = `function ${_safeIdent(name)}(${params.join(', ')}) {\n${indent(body)}\n}`;
+    const head = preamble.length ? preamble.map(l => '  ' + l).join('\n') + '\n' : '';
+    const safeName = _safeIdent(name);
+    const fnExpr = name
+      ? `function ${safeName}(${params.join(', ')}) {\n${head}${indent(body)}\n}`
+      : `function (${params.join(', ')}) {\n${head}${indent(body)}\n}`;
 
     if (name) {
       this.lines.push(fnExpr);
+      this.lines.push(`this.${safeName} = ${safeName};`);
+      noteUsage(this.profile, 'method', safeName);
     } else {
       this.stack.push(`(${fnExpr})`);
     }
@@ -753,7 +1034,7 @@ class Avm1Context {
   /** @param {string} op */
   _binop(op) {
     const right = this._pop();
-    const left  = this._pop();
+    const left = this._pop();
     this.stack.push(`(${left} ${op} ${right})`);
   }
 
@@ -767,7 +1048,79 @@ class Avm1Context {
    * @returns {string}
    */
   _reg(reg) {
+    if (this.registerAliases.has(reg)) {
+      return /** @type {string} */ (this.registerAliases.get(reg));
+    }
+    this._needsRegisters = true;
     return `_registers[${reg}]`;
+  }
+
+  /**
+   * @param {string} nameExpr - JS expression for the variable name
+   * @returns {string}
+   */
+  _emitGetVar(nameExpr) {
+    const lit = parseStringLiteral(nameExpr);
+    if (lit === 'this') return 'this';
+    if (lit === '_root' || lit === 'root') return 'root';
+    if (lit === '_global' || lit === 'globals') return 'globals';
+    if (lit === '_parent' || lit === 'parent') return '(this.parent || root)';
+    if (lit && AVM1_GLOBALS.has(lit)) return lit;
+    if (lit && this.locals.has(lit)) return _safeIdent(lit);
+    if (lit && isSafeIdent(lit)) {
+      const jsName = flashPropToJs(lit);
+      noteUsage(this.profile, 'prop', jsName);
+      return `this.${jsName}`;
+    }
+    return `_scope.call(this, ${nameExpr})`;
+  }
+
+  /**
+   * @param {string} nameExpr
+   * @param {string} val
+   * @returns {string}
+   */
+  _emitSetVar(nameExpr, val) {
+    const lit = parseStringLiteral(nameExpr);
+    if (lit && this.locals.has(lit)) return `${_safeIdent(lit)} = ${val};`;
+    if (lit && isSafeIdent(lit)) {
+      const jsName = flashPropToJs(lit);
+      noteUsage(this.profile, 'assign', jsName);
+      if (jsName.startsWith('on')) noteUsage(this.profile, 'method', jsName);
+      return `this.${jsName} = ${val};`;
+    }
+    return `_setScope.call(this, ${nameExpr}, ${val});`;
+  }
+
+  /**
+   * @param {string} target
+   * @param {string} idx
+   * @returns {string}
+   */
+  _emitGetProperty(target, idx) {
+    const t = (target === '""' || target === "''") ? 'this' : target === '_root' ? 'root' : target;
+    const prop = /^\d+$/.test(String(idx).trim()) ? PROP_INDEX[Number(idx)] : null;
+    if (prop && (t === 'this' || t === 'root' || /^_r\d+$/.test(t))) {
+      return `${t}.${prop}`;
+    }
+    if (prop) return `_member(${t}, ${JSON.stringify(prop)})`;
+    return `_getProperty.call(this, ${target}, ${idx})`;
+  }
+
+  /**
+   * @param {string} target
+   * @param {string} idx
+   * @param {string} val
+   * @returns {string}
+   */
+  _emitSetProperty(target, idx, val) {
+    const t = (target === '""' || target === "''") ? 'this' : target === '_root' ? 'root' : target;
+    const prop = /^\d+$/.test(String(idx).trim()) ? PROP_INDEX[Number(idx)] : null;
+    if (prop && (t === 'this' || t === 'root' || /^_r\d+$/.test(t))) {
+      return `${t}.${prop} = ${val};`;
+    }
+    if (prop) return `_setMember(${t}, ${JSON.stringify(prop)}, ${val});`;
+    return `_setProperty.call(this, ${target}, ${idx}, ${val});`;
   }
 
   /**
@@ -786,46 +1139,324 @@ class Avm1Context {
 // These are emitted at the top of every bundle that contains AVM1 code.
 
 export const AVM1_RUNTIME_STUB = `
-// swoof AVM1 runtime stubs
-var _root = typeof __swoof_root !== 'undefined' ? __swoof_root : {};
-var _global = { Math, String, Array, Object, Number, Boolean, Date };
-var _parent = _root;
+// swoof AVM1 clip runtime — player APIs come from swflib.js
+var Color = (typeof As2Color !== 'undefined') ? As2Color : (typeof Color !== 'undefined' ? Color : function () {});
+function ContextMenu() { this.customItems = []; this.hideBuiltInItems = function () {}; }
+function ContextMenuItem(callback, caption) {
+  this.onSelect = callback;
+  this.caption = caption || '';
+  this.enabled = true;
+  this.visible = true;
+  this.separatorBefore = false;
+}
+var globals = {
+  Math: Math, String: String, Array: Array, Object: Object, Number: Number, Boolean: Boolean, Date: Date,
+  Mouse: typeof Mouse !== 'undefined' ? Mouse : { hide: function () {}, show: function () {} },
+  Key: typeof Key !== 'undefined' ? Key : { isDown: function () { return false; } },
+  Stage: typeof Stage !== 'undefined' ? Stage : {},
+  SharedObject: typeof SharedObject !== 'undefined' ? SharedObject : { getLocal: function () { return { data: {}, flush: function () {} }; } },
+  System: typeof System !== 'undefined' ? System : { security: { allowDomain: function () {}, allowInsecureDomain: function () {}, sandboxType: 'remote' }, capabilities: { version: 'MAC 9,0,0,0' } },
+  Color: Color,
+  ColorTransform: typeof ColorTransform !== 'undefined' ? ColorTransform : undefined,
+  MovieClip: typeof MovieClip !== 'undefined' ? MovieClip : undefined,
+  ContextMenu: ContextMenu,
+  ContextMenuItem: ContextMenuItem,
+  Sound: typeof Sound !== 'undefined' ? Sound : function () { this.attachSound = function () {}; this.start = function () {}; this.stop = function () {}; },
+};
+var _clips = Object.create(null);
+var _enterFrameErrorCount = 0;
+var CLIP_DEFAULTS = {
+  x: 0, y: 0, scaleX: 100, scaleY: 100, width: 0, height: 0,
+  alpha: 100, visible: true, rotation: 0,
+  currentFrame: 1, totalFrames: 1, framesLoaded: 1,
+  name: '', target: '', url: '', dropTarget: '',
+  mouseX: 0, mouseY: 0, highQuality: 1, focusRect: true,
+  soundBufTime: 0, quality: 'high', parent: null
+};
+var FLASH_PROP_ALIAS = {
+  _x: 'x', _y: 'y', _xscale: 'scaleX', _yscale: 'scaleY', _alpha: 'alpha',
+  _visible: 'visible', _width: 'width', _height: 'height', _rotation: 'rotation',
+  _name: 'name', _currentframe: 'currentFrame', _totalframes: 'totalFrames',
+  _framesloaded: 'framesLoaded', _target: 'target', _url: 'url',
+  _xmouse: 'mouseX', _ymouse: 'mouseY', _parent: 'parent', _root: 'root',
+  _highquality: 'highQuality', _focusrect: 'focusRect',
+  _soundbuftime: 'soundBufTime', _quality: 'quality', _droptarget: 'dropTarget'
+};
+
+function _normProp(prop) {
+  if (typeof prop === 'string' && FLASH_PROP_ALIAS[prop]) return FLASH_PROP_ALIAS[prop];
+  return prop;
+}
+
+// Never auto-create children for these — breaks ToPrimitive / while(x.length) / Promises
+var NO_VIVIFY = {
+  toString: 1, valueOf: 1, constructor: 1, prototype: 1, __proto__: 1,
+  then: 1, inspect: 1, toJSON: 1, toLocaleString: 1, hasOwnProperty: 1,
+  isPrototypeOf: 1, propertyIsEnumerable: 1, length: 1, name: 1,
+  nodeType: 1, splice: 1, push: 1, pop: 1, shift: 1, unshift: 1,
+  slice: 1, indexOf: 1, concat: 1, join: 1, call: 1, apply: 1, bind: 1
+};
+
+function _canVivify(key) {
+  return typeof key === 'string' && /^[a-z]/.test(key) && !NO_VIVIFY[key] &&
+    key.indexOf('on') !== 0;
+}
+
+function createMovieClip(name) {
+  var raw = {
+    name: name || '',
+    x: 0, y: 0, scaleX: 100, scaleY: 100,
+    width: 0, height: 0,
+    alpha: 100, visible: true, rotation: 0,
+    currentFrame: 1, totalFrames: 1, framesLoaded: 1,
+    parent: null,
+    gotoAndPlay: function () {},
+    gotoAndStop: function () {},
+    play: function () {},
+    stop: function () {},
+    nextFrame: function () {},
+    prevFrame: function () {},
+    removeMovieClip: function () {},
+    swapDepths: function () {},
+    getDepth: function () { return 0; },
+    hitTest: function () { return false; },
+    getBytesLoaded: function () { return 1; },
+    getBytesTotal: function () { return 1; },
+    getNextHighestDepth: function () { return 0; },
+    loadMovie: function () {},
+    toString: function () { return '[movieclip ' + (this.name || '') + ']'; },
+    valueOf: function () { return this; },
+    attachMovie: function (id, newName) {
+      var child = createMovieClip(newName || String(id));
+      child.parent = this;
+      this[newName || id] = child;
+      return child;
+    },
+    // Flash: createEmptyMovieClip(instanceName, depth). Some games pass (depth, name).
+    createEmptyMovieClip: function (a, b) {
+      var n = a, d = b;
+      if (typeof a === 'number' && typeof b === 'string') { n = b; d = a; }
+      var child = createMovieClip(String(n));
+      child.parent = this;
+      this[n] = child;
+      return child;
+    },
+  };
+  // Vivify missing lowercase children so root.game.ennemies works without display-list
+  return new Proxy(raw, {
+    get: function (t, p, recv) {
+      if (typeof p === 'symbol') return Reflect.get(t, p, recv);
+      var key = _normProp(p);
+      if (Object.prototype.hasOwnProperty.call(t, key) || key in t) {
+        var cur = t[key];
+        if (cur !== undefined && cur !== null) return cur;
+        if (typeof key === 'string' && key.indexOf('on') === 0) return cur;
+      }
+      if (Object.prototype.hasOwnProperty.call(CLIP_DEFAULTS, key)) return CLIP_DEFAULTS[key];
+      if (_canVivify(key)) {
+        var child = createMovieClip(key);
+        child.parent = recv;
+        t[key] = child;
+        return child;
+      }
+      return undefined;
+    },
+    set: function (t, p, v) {
+      t[_normProp(p)] = v;
+      return true;
+    },
+    has: function (t, p) { return _normProp(p) in t; },
+    ownKeys: function (t) { return Reflect.ownKeys(t); },
+    getOwnPropertyDescriptor: function (t, p) {
+      if (typeof p === 'symbol') return Object.getOwnPropertyDescriptor(t, p);
+      var key = _normProp(p);
+      if (key in t) return { configurable: true, enumerable: true, writable: true, value: t[key] };
+      return undefined;
+    },
+  });
+}
+
+/** Property read — never throws; vivify lowercase clip children; geom defaults */
+function _member(obj, prop) {
+  prop = _normProp(prop);
+  if (obj == null) {
+    if (typeof prop === 'string' && Object.prototype.hasOwnProperty.call(CLIP_DEFAULTS, prop)) {
+      return CLIP_DEFAULTS[prop];
+    }
+    if (!_canVivify(String(prop))) return undefined;
+    return createMovieClip(String(prop || 'clip'));
+  }
+  if (Object.prototype.hasOwnProperty.call(obj, prop) || prop in obj) {
+    var cur = obj[prop];
+    if (cur !== undefined && cur !== null) return cur;
+  }
+  if (typeof prop === 'string' && Object.prototype.hasOwnProperty.call(CLIP_DEFAULTS, prop)) {
+    return CLIP_DEFAULTS[prop];
+  }
+  if (_canVivify(prop)) {
+    var child = createMovieClip(prop);
+    child.parent = obj;
+    obj[prop] = child;
+    return child;
+  }
+  return undefined;
+}
+
+function _setMember(obj, prop, val) {
+  prop = _normProp(prop);
+  if (obj == null) return val;
+  obj[prop] = val;
+  return val;
+}
+
+function seedClipProps(mc, props) {
+  if (!mc || !props) return mc;
+  for (var i = 0; i < props.length; i++) {
+    var p = _normProp(props[i]);
+    if (p in mc) continue;
+    if (Object.prototype.hasOwnProperty.call(CLIP_DEFAULTS, p)) {
+      mc[p] = CLIP_DEFAULTS[p];
+    } else if (typeof p === 'string' && p.indexOf('on') === 0) {
+      mc[p] = undefined;
+    } else if (typeof p === 'string' && /^[a-z]/.test(p)) {
+      var child = createMovieClip(p);
+      child.parent = mc;
+      mc[p] = child;
+    } else {
+      mc[p] = undefined;
+    }
+  }
+  return mc;
+}
+
+var root = createMovieClip('root');
+if (typeof __swoof_root !== 'undefined' && __swoof_root) {
+  // Preserve host timeline hooks on the proxied clip
+  var _host = __swoof_root;
+  ['play', 'stop', 'gotoAndPlay', 'gotoAndStop'].forEach(function (k) {
+    if (typeof _host[k] === 'function') root[k] = _host[k].bind(_host);
+  });
+  for (var _hk in _host) {
+    if (!(_hk in root)) root[_hk] = _host[_hk];
+  }
+  __swoof_root = root;
+  if (typeof window !== 'undefined' && window.__swoof) window.__swoof.root = root;
+}
+
+function _clip(id, seedProps) {
+  var key = String(id);
+  if (!_clips[key]) {
+    var mc = createMovieClip('sprite_' + key);
+    mc.parent = root;
+    _clips[key] = mc;
+    root['sprite_' + key] = mc;
+  }
+  if (seedProps && seedProps.length) seedClipProps(_clips[key], seedProps);
+  return _clips[key];
+}
+
+function runClipScript(mc, fn) {
+  try {
+    fn.call(mc || root);
+  } catch (err) {
+    if (_enterFrameErrorCount < 8) console.warn('swoof: script error', err && err.message ? err.message : err);
+    _enterFrameErrorCount++;
+  }
+}
+
+function _enterFrameAll() {
+  var budget = 64; // hard cap per tick — avoids page freezes from runaway handlers
+  function visit(clip) {
+    if (budget <= 0 || !clip || typeof clip !== 'object') return;
+    if (typeof clip.onEnterFrame === 'function') {
+      budget--;
+      try { clip.onEnterFrame(); }
+      catch (err) {
+        if (_enterFrameErrorCount < 8) {
+          console.warn('swoof: onEnterFrame', err && err.message ? err.message : err);
+        }
+        _enterFrameErrorCount++;
+      }
+    }
+  }
+  visit(root);
+  for (var id in _clips) {
+    if (budget <= 0) break;
+    if (Object.prototype.hasOwnProperty.call(_clips, id)) visit(_clips[id]);
+  }
+}
+
+function _own(obj, name) {
+  if (obj == null) return undefined;
+  name = _normProp(name);
+  if (Object.prototype.hasOwnProperty.call(obj, name)) return obj[name];
+  if (Object.prototype.hasOwnProperty.call(Object.getPrototypeOf(obj) || {}, name)) return obj[name];
+  var v = obj[name];
+  return typeof v === 'function' ? v : (name in obj ? v : undefined);
+}
 
 function _scope(name) {
   if (typeof name !== 'string') return name;
-  if (name in _this) return _this[name];
-  if (name in _root) return _root[name];
-  if (name in _global) return _global[name];
+  name = _normProp(name);
+  var v;
+  if (this) {
+    v = this[name];
+    if (typeof v === 'function') return v;
+    if (Object.prototype.hasOwnProperty.call(this, name)) return v;
+  }
+  if (root) {
+    v = root[name];
+    if (typeof v === 'function') return v;
+    if (Object.prototype.hasOwnProperty.call(root, name)) return v;
+  }
+  if (name in globals) return globals[name];
   return undefined;
 }
 
 function _setScope(name, value) {
-  if (name in _this) { _this[name] = value; return; }
-  if (name in _root) { _root[name] = value; return; }
-  _this[name] = value;
+  name = _normProp(name);
+  if (this) { this[name] = value; return; }
+  root[name] = value;
 }
 
 function _callFunction(name, args) {
-  var fn = _scope(name);
-  if (typeof fn === 'function') return fn.apply(_this, args);
-  console.warn('swoof: AVM1 undefined function: ' + name);
+  var fn = _scope.call(this, name);
+  if (typeof fn === 'function') return fn.apply(this || root, args || []);
+  return undefined;
+}
+
+function _callMethod(obj, name, args) {
+  if (obj == null) return undefined;
+  name = _normProp(name);
+  if (name == null || name === '') {
+    if (typeof obj === 'function') return obj.apply(obj, args || []);
+    return undefined;
+  }
+  var fn = obj[name];
+  if (typeof fn === 'function') return fn.apply(obj, args || []);
   return undefined;
 }
 
 function _getProperty(target, index) {
-  var PROPS = ['_x','_y','_xscale','_yscale','_currentframe','_totalframes',
-               '_alpha','_visible','_width','_height','_rotation','_target',
-               '_framesloaded','_name','_droptarget','_url','_highquality',
-               '_focusrect','_soundbuftime','_quality','_xmouse','_ymouse'];
-  return target[PROPS[index] || index];
+  var PROPS = ['x','y','scaleX','scaleY','currentFrame','totalFrames',
+               'alpha','visible','width','height','rotation','target',
+               'framesLoaded','name','dropTarget','url','highQuality',
+               'focusRect','soundBufTime','quality','mouseX','mouseY'];
+  if (target === '' || target == null) target = this;
+  if (target == null) return 0;
+  var key = PROPS[index] != null ? PROPS[index] : index;
+  var v = target[key];
+  return v == null ? 0 : v;
 }
 
 function _setProperty(target, index, value) {
-  var PROPS = ['_x','_y','_xscale','_yscale','_currentframe','_totalframes',
-               '_alpha','_visible','_width','_height','_rotation','_target',
-               '_framesloaded','_name','_droptarget','_url','_highquality',
-               '_focusrect','_soundbuftime','_quality','_xmouse','_ymouse'];
-  target[PROPS[index] || index] = value;
+  var PROPS = ['x','y','scaleX','scaleY','currentFrame','totalFrames',
+               'alpha','visible','width','height','rotation','target',
+               'framesLoaded','name','dropTarget','url','highQuality',
+               'focusRect','soundBufTime','quality','mouseX','mouseY'];
+  if (target === '' || target == null) target = this;
+  if (target == null) return;
+  target[PROPS[index] != null ? PROPS[index] : index] = value;
 }
 `.trim();
 
@@ -840,10 +1471,136 @@ const JS_RESERVED = new Set([
   'protected', 'public', 'await', 'eval', 'arguments',
 ]);
 
+/** Well-known AS2 / JS globals that should stay bare, not this.Math */
+const AVM1_GLOBALS = new Set([
+  'Math', 'String', 'Array', 'Object', 'Number', 'Boolean', 'Date', 'int', 'uint',
+  'flash', 'Key', 'Mouse', 'Stage', 'System', 'SharedObject', 'TextField', 'MovieClip',
+  'Sound', 'XML', 'LoadVars', 'Color', 'AsBroadcaster',
+]);
+
+/** AS1 GetProperty / SetProperty numeric indices → browser JS clip fields */
+const PROP_INDEX = {
+  0: 'x', 1: 'y', 2: 'scaleX', 3: 'scaleY', 4: 'currentFrame', 5: 'totalFrames',
+  6: 'alpha', 7: 'visible', 8: 'width', 9: 'height', 10: 'rotation', 11: 'target',
+  12: 'framesLoaded', 13: 'name', 14: 'dropTarget', 15: 'url', 16: 'highQuality',
+  17: 'focusRect', 18: 'soundBufTime', 19: 'quality', 20: 'mouseX', 21: 'mouseY',
+};
+
+/**
+ * @param {string} name
+ * @returns {string}
+ */
 function _safeIdent(name) {
   if (!name) return '';
-  let s = name.replace(/[^a-zA-Z0-9_$]/g, '_').replace(/^(\d)/, '_$1');
+  let s = String(name).replace(/[^a-zA-Z0-9_$]/g, '_').replace(/^(\d)/, '_$1');
   if (JS_RESERVED.has(s)) s = '_' + s;
+  return s;
+}
+
+/** this / root / _rN / dotted chains of those — safe for direct .prop access */
+function isKnownClipExpr(expr) {
+  return /^(?:this|root|_r\d+)(?:\.[a-zA-Z_$][\w$]*)*$/.test(String(expr || ''));
+}
+
+/**
+ * @param {string} expr
+ * @returns {string|null}
+ */
+function parseStringLiteral(expr) {
+  if (!expr || typeof expr !== 'string') return null;
+  const s = expr.trim();
+  if (s.length >= 2 && s[0] === '"' && s[s.length - 1] === '"') {
+    try { return JSON.parse(s); } catch { return null; }
+  }
+  if (s.length >= 2 && s[0] === "'" && s[s.length - 1] === "'") {
+    try { return JSON.parse('"' + s.slice(1, -1).replace(/\\'/g, "'").replace(/"/g, '\\"') + '"'); } catch { return null; }
+  }
+  return null;
+}
+
+/**
+ * @param {string} name
+ * @returns {boolean}
+ */
+function isSafeIdent(name) {
+  return typeof name === 'string' && /^[a-zA-Z_$][\w$]*$/.test(name) && !JS_RESERVED.has(name);
+}
+
+/**
+ * @param {string} obj
+ * @param {string} propExpr
+ * @returns {string}
+ */
+function memberAccess(obj, propExpr) {
+  const lit = parseStringLiteral(propExpr);
+  if (lit && isSafeIdent(lit)) return `${obj}.${lit}`;
+  return `${obj}[${propExpr}]`;
+}
+
+/**
+ * Read codeSize from a DefineFunction / DefineFunction2 header payload.
+ * @param {number} op
+ * @param {Uint8Array} data
+ * @returns {number}
+ */
+function readDefineFunctionCodeSize(op, data) {
+  let di = 0;
+  while (di < data.length && data[di] !== 0) di++;
+  di++; // name NUL
+  if (di >= data.length) return 0;
+
+  if (op === OP.DefineFunction) {
+    if (di + 2 > data.length) return 0;
+    const paramCount = data[di] | (data[di + 1] << 8);
+    di += 2;
+    for (let p = 0; p < paramCount; p++) {
+      while (di < data.length && data[di] !== 0) di++;
+      di++;
+    }
+  } else {
+    if (di + 5 > data.length) return 0;
+    const paramCount = data[di] | (data[di + 1] << 8);
+    di += 2;
+    di += 1; // registerCount
+    di += 2; // flags
+    for (let p = 0; p < paramCount; p++) {
+      if (di >= data.length) return 0;
+      di++; // register
+      while (di < data.length && data[di] !== 0) di++;
+      di++;
+    }
+  }
+  if (di + 2 > data.length) return 0;
+  return data[di] | (data[di + 1] << 8);
+}
+
+/**
+ * Light post-pass: member dots already preferred at emit; collapse dead temps.
+ * @param {string} src
+ * @returns {string}
+ */
+export function cleanupAvm1Js(src) {
+  if (!src) return src;
+  let out = src;
+  // var _tN = expr;\n  _tN;  →  expr;
+  out = out.replace(/var (_t\d+) = ([^;]+);\n(\s*)\1;/g, '$3$2;');
+  // Drop empty lines left behind excessively (keep single blanks)
+  out = out.replace(/\n{3,}/g, '\n\n');
+  return out;
+}
+
+function _simplifyAvm1Cond(expr) {
+  let s = expr.trim();
+  while (s.startsWith('(') && s.endsWith(')')) {
+    let depth = 0, wraps = true;
+    for (let k = 0; k < s.length - 1; k++) {
+      if (s[k] === '(') depth++;
+      else if (s[k] === ')') depth--;
+      if (depth === 0) { wraps = false; break; }
+    }
+    if (wraps) s = s.slice(1, -1).trim();
+    else break;
+  }
   return s;
 }
 

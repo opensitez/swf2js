@@ -14,6 +14,7 @@
 
 import { AbcReader } from './abc-reader.js';
 import { DiagnosticsCollector } from '../../util/diagnostics.js';
+import { structureCfg } from '../cfg-structurer.js';
 
 // Multiname kinds that pop runtime components from the operand stack
 const MN_RTQNAME = 0x0F;
@@ -325,13 +326,15 @@ export function transpileAvm2(abcData, diagnostics, opts = {}) {
     out.push(classLines.join('\n'));
   }
 
-  // Script init functions (top-level code)
+  // Script init functions — local0/`this` is the script/global scope in AVM2
   for (let i = 0; i < abc.scripts.length; i++) {
     const script = abc.scripts[i];
     const initMethod = abc.methods[script.init];
     if (initMethod?.body) {
       const body = emitBody(initMethod, false, false);
-      out.push(`/* script ${i} init */\n(function() {\n${indent(body, 1)}\n})();`);
+      out.push(
+        `/* script ${i} init */\n(function() {\n${indent(body, 1)}\n}).call(typeof globalThis !== 'undefined' ? globalThis : this);`
+      );
     }
   }
 
@@ -418,6 +421,8 @@ class Avm2Context {
   }
 
   transpile() {
+    const headerLines = [];
+
     // Declare non-parameter locals (_l{paramCount+1} .. _l{localCount-1})
     if (this._locals - 1 > this._paramCount) {
       const localDecls = [];
@@ -425,43 +430,40 @@ class Avm2Context {
         localDecls.push(`_l${r}`);
       }
       if (localDecls.length > 0) {
-        this.lines.push(`var ${localDecls.join(', ')};`);
+        headerLines.push(`var ${localDecls.join(', ')};`);
       }
     }
 
     const bytes = this.code;
     const exceptions = this.method.body?.exceptions ?? [];
-    const { instructions, branchTargets } = this._collectReachable(bytes, exceptions);
+    const { instructions, branchTargets, blockStarts } = this._collectReachable(bytes, exceptions);
 
     if (this.isCtor && this.hasSuper) {
       const hasConstructSuper = instructions.some(insn => insn.op === ABC.constructsuper);
       if (!hasConstructSuper) {
-        this.lines.push(`super();`);
+        headerLines.push(`super();`);
         this._emittedSuper = true;
-        for (const s of this.instanceSlots) this.lines.push(s);
+        for (const s of this.instanceSlots) headerLines.push(s);
       }
     } else if (this.isCtor && !this.hasSuper) {
-      for (const s of this.instanceSlots) this.lines.push(s);
+      for (const s of this.instanceSlots) headerLines.push(s);
     }
 
-    let prevTerminated = false;
-    for (let idx = 0; idx < instructions.length; idx++) {
-      const insn = instructions[idx];
-      if (branchTargets.has(insn.pc) && prevTerminated) {
-        // Joining at a branch target after unconditional jump/return: clear dead stack residue
-        this.stack.length = 0;
-      }
-      prevTerminated = this._emitInstruction(insn, instructions[idx + 1]);
+    if (instructions.length === 0) {
+      return headerLines.join('\n');
     }
 
-    while (this.stack.length > 0) {
-      const expr = this.stack.pop();
-      if (expr && expr !== 'undefined') {
-        this.lines.push(expr + ';');
-      }
+    // Split instructions into basic blocks
+    const rawBlocks = this._splitBasicBlocks(instructions, blockStarts);
+    const { blocks, maxSpill } = this._simulateBlocks(rawBlocks);
+
+    if (maxSpill > 0) {
+      const stackVars = Array.from({ length: maxSpill }, (_, k) => `_s${k}`);
+      headerLines.push(`var ${stackVars.join(', ')};`);
     }
 
-    return this.lines.join('\n');
+    const structuredLines = structureCfg(blocks, blocks[0]?.id);
+    return [...headerLines, ...structuredLines].join('\n');
   }
 
   /**
@@ -471,6 +473,7 @@ class Avm2Context {
   _collectReachable(bytes, exceptions) {
     const visited = new Set();
     const branchTargets = new Set();
+    const blockStarts = new Set([0]);
     /** @type {Map<number, object>} */
     const insnMap = new Map();
     const queue = [0];
@@ -479,20 +482,19 @@ class Avm2Context {
       if (exc.target >= 0 && exc.target < bytes.length) {
         queue.push(exc.target);
         branchTargets.add(exc.target);
+        blockStarts.add(exc.target);
       }
     }
 
     while (queue.length > 0) {
       let pc = queue.pop();
-      let prevConstBool = null; // tracks immediate pushtrue (true) / pushfalse (false)
+      let prevConstBool = null;
 
       while (pc >= 0 && pc < bytes.length && !visited.has(pc)) {
         visited.add(pc);
         const insn = this._decodeInstruction(bytes, pc);
         insnMap.set(pc, insn);
 
-        // Detect opaque predicates (pushtrue + iftrue/iffalse, pushfalse + iftrue/iffalse)
-        // Only valid if current pc wasn't a separate branch target
         const effectiveBool = branchTargets.has(pc) ? null : prevConstBool;
 
         if (insn.op === ABC.pushtrue) {
@@ -511,6 +513,7 @@ class Avm2Context {
           const target = insn.nextPc + insn.offset;
           if (target >= 0 && target < bytes.length) {
             branchTargets.add(target);
+            blockStarts.add(target);
             if (!visited.has(target)) queue.push(target);
           }
           break;
@@ -520,6 +523,7 @@ class Avm2Context {
           for (const target of insn.targets) {
             if (target >= 0 && target < bytes.length) {
               branchTargets.add(target);
+              blockStarts.add(target);
               if (!visited.has(target)) queue.push(target);
             }
           }
@@ -539,13 +543,16 @@ class Avm2Context {
             insn.opaque = 'taken';
             if (target >= 0 && target < bytes.length) {
               branchTargets.add(target);
+              blockStarts.add(target);
               if (!visited.has(target)) queue.push(target);
             }
             break;
           }
 
+          blockStarts.add(insn.nextPc);
           if (!alwaysFalse && target >= 0 && target < bytes.length) {
             branchTargets.add(target);
+            blockStarts.add(target);
             if (!visited.has(target)) queue.push(target);
           } else if (alwaysFalse) {
             insn.opaque = 'not-taken';
@@ -557,7 +564,200 @@ class Avm2Context {
     }
 
     const instructions = Array.from(insnMap.values()).sort((a, b) => a.pc - b.pc);
-    return { instructions, branchTargets };
+    return { instructions, branchTargets, blockStarts };
+  }
+
+  _splitBasicBlocks(instructions, blockStarts) {
+    const rawBlocks = [];
+    let current = null;
+
+    for (let idx = 0; idx < instructions.length; idx++) {
+      const insn = instructions[idx];
+      if (!current || blockStarts.has(insn.pc)) {
+        current = { id: insn.pc, insns: [], fallthroughId: null };
+        rawBlocks.push(current);
+      }
+      current.insns.push(insn);
+      const endsBlock =
+        insn.op === ABC.jump ||
+        insn.op === ABC.lookupswitch ||
+        insn.op === ABC.returnvoid ||
+        insn.op === ABC.returnvalue ||
+        insn.op === ABC.throw ||
+        insn.isBranch;
+      if (endsBlock) {
+        const nextInsn = instructions[idx + 1];
+        if (!insn.isBranch || insn.opaque === 'not-taken') {
+          current.fallthroughId = nextInsn ? nextInsn.pc : null;
+        } else {
+          current.fallthroughId = nextInsn && nextInsn.pc === insn.nextPc ? nextInsn.pc : (nextInsn ? nextInsn.pc : null);
+        }
+        current = null;
+      } else {
+        const nextInsn = instructions[idx + 1];
+        if (nextInsn && blockStarts.has(nextInsn.pc)) {
+          current.fallthroughId = nextInsn.pc;
+        }
+      }
+    }
+    return rawBlocks;
+  }
+
+  _simulateBlocks(rawBlocks) {
+    const rawMap = new Map();
+    for (let i = 0; i < rawBlocks.length; i++) {
+      const b = rawBlocks[i];
+      if (b.fallthroughId === null && i + 1 < rawBlocks.length) {
+        const last = b.insns[b.insns.length - 1];
+        if (last.op !== ABC.jump && last.op !== ABC.lookupswitch && last.op !== ABC.returnvoid && last.op !== ABC.returnvalue && last.op !== ABC.throw) {
+          b.fallthroughId = rawBlocks[i + 1].id;
+        }
+      }
+      rawMap.set(b.id, b);
+    }
+
+    const entryDepth = new Map([[rawBlocks[0].id, 0]]);
+    const simulated = new Map();
+    const queue = [rawBlocks[0].id];
+    let maxSpill = 0;
+
+    while (queue.length > 0) {
+      const bid = queue.shift();
+      if (simulated.has(bid)) continue;
+      const raw = rawMap.get(bid);
+      if (!raw) continue;
+
+      const d = entryDepth.get(bid) ?? 0;
+      this.stack = Array.from({ length: d }, (_, k) => `_s${k}`);
+      this.lines = [];
+
+      const lastIdx = raw.insns.length - 1;
+      for (let k = 0; k < lastIdx; k++) {
+        this._emitInstruction(raw.insns[k]);
+      }
+
+      const last = raw.insns[lastIdx];
+      /** @type {import('../cfg-structurer.js').BasicBlock} */
+      let bb;
+
+      if (last.op === ABC.returnvoid || last.op === ABC.returnvalue || last.op === ABC.throw) {
+        this._emitInstruction(last);
+        bb = {
+          id: bid,
+          stmts: this.lines,
+          term: last.op === ABC.throw ? 'throw' : 'return',
+        };
+      } else if (last.op === ABC.jump) {
+        const outDepth = this._spillStack();
+        if (outDepth > maxSpill) maxSpill = outDepth;
+        const target = last.nextPc + last.offset;
+        bb = { id: bid, stmts: this.lines, term: 'jump', next: rawMap.has(target) ? target : null };
+        if (bb.next !== null && !entryDepth.has(bb.next)) {
+          entryDepth.set(bb.next, outDepth);
+          queue.push(bb.next);
+        }
+      } else if (last.op === ABC.lookupswitch) {
+        const switchExpr = this._pop();
+        const outDepth = this._spillStack();
+        if (outDepth > maxSpill) maxSpill = outDepth;
+        const defTarget = rawMap.has(last.targets[0]) ? last.targets[0] : null;
+        const byTarget = new Map();
+        for (let c = 1; c < last.targets.length; c++) {
+          const t = last.targets[c];
+          if (!rawMap.has(t) || t === defTarget) continue;
+          if (!byTarget.has(t)) byTarget.set(t, []);
+          byTarget.get(t).push(c - 1);
+        }
+        const switchCases = Array.from(byTarget.entries()).map(([target, values]) => ({ values, target }));
+        bb = { id: bid, stmts: this.lines, term: 'switch', switchExpr, switchDefault: defTarget, switchCases };
+        for (const t of [defTarget, ...switchCases.map(c => c.target)]) {
+          if (t !== null && !entryDepth.has(t)) {
+            entryDepth.set(t, outDepth);
+            queue.push(t);
+          }
+        }
+      } else if (last.isBranch) {
+        const target = last.nextPc + last.offset;
+        const fall = raw.fallthroughId;
+        if (last.opaque === 'taken') {
+          this._pop();
+          const outDepth = this._spillStack();
+          if (outDepth > maxSpill) maxSpill = outDepth;
+          bb = { id: bid, stmts: this.lines, term: 'jump', next: rawMap.has(target) ? target : null };
+          if (bb.next !== null && !entryDepth.has(bb.next)) {
+            entryDepth.set(bb.next, outDepth);
+            queue.push(bb.next);
+          }
+        } else if (last.opaque === 'not-taken') {
+          this._pop();
+          const outDepth = this._spillStack();
+          if (outDepth > maxSpill) maxSpill = outDepth;
+          bb = { id: bid, stmts: this.lines, term: 'fallthrough', next: fall };
+          if (fall !== null && !entryDepth.has(fall)) {
+            entryDepth.set(fall, outDepth);
+            queue.push(fall);
+          }
+        } else {
+          const cond = this._branchCond(last);
+          const outDepth = this._spillStack();
+          if (outDepth > maxSpill) maxSpill = outDepth;
+          const tTarget = rawMap.has(target) ? target : null;
+          const fTarget = fall !== null && rawMap.has(fall) ? fall : null;
+          bb = { id: bid, stmts: this.lines, term: 'branch', cond, trueTarget: tTarget, falseTarget: fTarget };
+          for (const t of [fTarget, tTarget]) {
+            if (t !== null && !entryDepth.has(t)) {
+              entryDepth.set(t, outDepth);
+              queue.push(t);
+            }
+          }
+        }
+      } else {
+        this._emitInstruction(last);
+        const outDepth = this._spillStack();
+        if (outDepth > maxSpill) maxSpill = outDepth;
+        const nxt = raw.fallthroughId !== null && rawMap.has(raw.fallthroughId) ? raw.fallthroughId : null;
+        bb = { id: bid, stmts: this.lines, term: 'fallthrough', next: nxt };
+        if (nxt !== null && !entryDepth.has(nxt)) {
+          entryDepth.set(nxt, outDepth);
+          queue.push(nxt);
+        }
+      }
+
+      simulated.set(bid, bb);
+    }
+
+    const blocks = rawBlocks.map(r => simulated.get(r.id)).filter(Boolean);
+    return { blocks, maxSpill };
+  }
+
+  _spillStack() {
+    const d = this.stack.length;
+    for (let k = 0; k < d; k++) {
+      if (this.stack[k] !== `_s${k}`) {
+        this.lines.push(`_s${k} = ${this.stack[k]};`);
+      }
+    }
+    return d;
+  }
+
+  _branchCond(insn) {
+    switch (insn.op) {
+      case ABC.iftrue:     return _simplifyCond(this._pop());
+      case ABC.iffalse:    return _negateCond(this._pop());
+      case ABC.ifeq:       { const b = this._pop(); const a = this._pop(); return `(${a} == ${b})`; }
+      case ABC.ifne:       { const b = this._pop(); const a = this._pop(); return `(${a} != ${b})`; }
+      case ABC.iflt:       { const b = this._pop(); const a = this._pop(); return `(${a} < ${b})`; }
+      case ABC.ifle:       { const b = this._pop(); const a = this._pop(); return `(${a} <= ${b})`; }
+      case ABC.ifgt:       { const b = this._pop(); const a = this._pop(); return `(${a} > ${b})`; }
+      case ABC.ifge:       { const b = this._pop(); const a = this._pop(); return `(${a} >= ${b})`; }
+      case ABC.ifnlt:      { const b = this._pop(); const a = this._pop(); return `!(${a} < ${b})`; }
+      case ABC.ifnle:      { const b = this._pop(); const a = this._pop(); return `!(${a} <= ${b})`; }
+      case ABC.ifngt:      { const b = this._pop(); const a = this._pop(); return `!(${a} > ${b})`; }
+      case ABC.ifnge:      { const b = this._pop(); const a = this._pop(); return `!(${a} >= ${b})`; }
+      case ABC.ifstricteq: { const b = this._pop(); const a = this._pop(); return `(${a} === ${b})`; }
+      case ABC.ifstrictne: { const b = this._pop(); const a = this._pop(); return `(${a} !== ${b})`; }
+      default: return 'true';
+    }
   }
 
   /** Decode a single instruction's operands without executing stack effects. */
@@ -850,7 +1050,12 @@ class Avm2Context {
         const val = this._pop();
         const prop = this._popMultinameAccess(insn.a);
         const obj = this._pop();
-        this.lines.push(`(${obj})${prop} = ${val};`);
+        // Script inits may use getlocal0→this; guard so missing receivers don't throw
+        if (obj === 'this') {
+          this.lines.push(`(this || globalThis)${prop} = ${val};`);
+        } else {
+          this.lines.push(`(${obj})${prop} = ${val};`);
+        }
         return false;
       }
       case ABC.setpropertylate: {
@@ -1305,18 +1510,24 @@ class Avm2Context {
 
 // ---- AVM2 runtime stubs (emitted into every AVM2 bundle) ----
 export const AVM2_RUNTIME_STUB = `
-// swoof AVM2 runtime stubs
-var _classes = {};
+// swoof AVM2 glue — player builtins come from swflib.js
+var _classes = (typeof __swoof_swflib !== 'undefined' && __swoof_swflib.builtins)
+  ? Object.assign(Object.create(null), __swoof_swflib.builtins)
+  : {};
 var _findPropCache = {};
 
 function _findProp(name, obj) {
-  if (obj && name in obj) return obj;
-  if (name in globalThis) return globalThis;
-  return null;
+  if (obj != null && typeof obj === 'object' && name in obj) return obj;
+  if (typeof name === 'string' && name in globalThis) return globalThis;
+  if (typeof name === 'string' && name in _classes) return _classes;
+  return globalThis;
 }
 
 function _getlex(name) {
-  if (name in globalThis) return globalThis[name];
+  if (typeof name === 'string') {
+    if (name in globalThis) return globalThis[name];
+    if (name in _classes) return _classes[name];
+  }
   return undefined;
 }
 
@@ -1357,6 +1568,31 @@ function _propAccess(name) {
   if (!name) return '._';
   if (/^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(name)) return `.${name}`;
   return `[${JSON.stringify(name)}]`;
+}
+
+function _simplifyCond(expr) {
+  let s = expr.trim();
+  while (s.startsWith('(') && s.endsWith(')')) {
+    // Only strip outer parens if they match each other
+    let depth = 0;
+    let matches = true;
+    for (let k = 0; k < s.length - 1; k++) {
+      if (s[k] === '(') depth++;
+      else if (s[k] === ')') depth--;
+      if (depth === 0) { matches = false; break; }
+    }
+    if (matches) s = s.slice(1, -1).trim();
+    else break;
+  }
+  return s;
+}
+
+function _negateCond(expr) {
+  const s = _simplifyCond(expr);
+  if (s.startsWith('!')) {
+    return _simplifyCond(s.slice(1));
+  }
+  return `!(${s})`;
 }
 
 function indent(src, levels = 1) {

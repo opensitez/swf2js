@@ -9,6 +9,7 @@ import { parse } from './parser/swf-parser.js';
 import { decode } from './decoder/tag-decoder.js';
 import { prettyPrint } from './pretty-printer/pretty-printer.js';
 import { transpileActionScript } from './transpiler/actionscript.js';
+import { emit, backgroundFromTags } from './emitter/bundle-emitter.js';
 import { DiagnosticsCollector } from './util/diagnostics.js';
 import { Logger } from './util/logger.js';
 
@@ -61,6 +62,8 @@ const logger = new Logger({ verbose: opts.verbose, warnUnknown: opts.warnUnknown
 
 // --- Process each file ---
 let anyFailed = false;
+/** @type {Set<string>} */
+const usedBundleNames = new Set();
 
 for (const filePath of opts.inputFiles) {
   try {
@@ -88,7 +91,6 @@ for (const filePath of opts.inputFiles) {
     }
 
     if (opts.inspect) {
-      // Decode and pretty-print
       const { symbolTable } = decode(doc, diag);
       flushDiags();
       process.stdout.write(prettyPrint(doc, symbolTable) + '\n');
@@ -96,26 +98,44 @@ for (const filePath of opts.inputFiles) {
       continue;
     }
 
-    // Decode + transpile ActionScript
     const { tags, symbolTable } = decode(doc, diag);
     const asResult = transpileActionScript(tags, diag);
+    flushDiags();
+
+    if (opts.actionscript) {
+      process.stdout.write(asResult.fullJs + '\n');
+      if (diag.hasErrors()) anyFailed = true;
+      continue;
+    }
+
+    // Full pipeline: emit runnable folder <outputDir>/<basename>/
+    const result = emit(
+      {
+        header: doc.header,
+        tags,
+        symbolTable,
+        actionScript: asResult,
+        backgroundColor: backgroundFromTags(tags),
+      },
+      filePath,
+      opts.outputDir,
+      diag,
+      { usedNames: usedBundleNames }
+    );
     flushDiags();
 
     if (diag.hasErrors()) {
       anyFailed = true;
     }
 
-    if (opts.actionscript) {
-      process.stdout.write(asResult.fullJs + '\n');
-      continue;
-    }
-
     const lineCount = asResult.fullJs ? asResult.fullJs.split('\n').length : 0;
-    logger.info(`${filePath}: parsed ${doc.tags.length} tags, ${symbolTable.ids().length} characters defined`);
+    logger.info(`${filePath}: → ${result.bundleDir}/`);
     logger.info(
-      `  ActionScript: ${asResult.avm1Scripts.length} AVM1 script(s), ${asResult.avm2Blocks.length} AVM2 ABC block(s) (${lineCount} lines JS)`
+      `  ${doc.tags.length} tags, ${symbolTable.ids().length} characters, ${result.assetCount} assets`
     );
-    logger.info(`  → bundle emission not yet implemented (run --inspect or --actionscript to view output)`);
+    logger.info(
+      `  ActionScript: ${asResult.avm1Scripts.length} AVM1, ${asResult.avm2Blocks.length} AVM2 (${lineCount} lines JS)`
+    );
 
   } catch (err) {
     logger.error(`${filePath}: unrecoverable error — ${err.message}`);
@@ -132,17 +152,22 @@ swoof ${VERSION} — SWF-to-browser transpiler
 Usage:
   swoof [options] <file.swf> [file.swf ...]
 
+By default each SWF writes a folder named after the file (without .swf):
+  swoof game.swf          → ./game/index.html + bundle.js + assets/
+
 Options:
-  --output-dir, -o <path>   Output directory (default: current directory)
-  --inspect                 Pretty-print parse output instead of transpiling
-  --actionscript            Print transpiled ActionScript JS output
+  --output-dir, -o <path>   Parent directory for output folders (default: cwd)
+  --inspect                 Pretty-print parse output instead of emitting
+  --actionscript            Print transpiled ActionScript JS to stdout
   --verbose                 Print per-tag diagnostics
   --warn-unknown            Print warnings for unrecognized tags/opcodes
   --version, -v             Print version
   --help, -h                Print this help
 
 Examples:
+  swoof game.swf
+  swoof game.swf -o out/
   swoof game.swf --inspect
-  swoof *.swf --output-dir out/
+  swoof game.swf --actionscript
 `.trimStart());
 }

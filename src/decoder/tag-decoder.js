@@ -140,14 +140,20 @@ function decodeTag(raw, doc, diagnostics) {
     case TAG.DefineBitsJPEG3: {
       const characterId = r.readUI16();
       const alphaDataOffset = r.readUI32();
-      return { type: 'Bitmap', characterId, format: 'jpeg3', rawData: raw.data.slice(r.bytePos) };
+      const imageStart = r.bytePos;
+      const jpegData = raw.data.slice(imageStart, imageStart + alphaDataOffset);
+      const alphaData = raw.data.slice(imageStart + alphaDataOffset);
+      return { type: 'Bitmap', characterId, format: 'jpeg3', rawData: jpegData, alphaData };
     }
 
     case TAG.DefineBitsJPEG4: {
       const characterId = r.readUI16();
       const alphaDataOffset = r.readUI32();
       const deblockParam = r.readUI16();
-      return { type: 'Bitmap', characterId, format: 'jpeg4', rawData: raw.data.slice(r.bytePos) };
+      const imageStart = r.bytePos;
+      const jpegData = raw.data.slice(imageStart, imageStart + alphaDataOffset);
+      const alphaData = raw.data.slice(imageStart + alphaDataOffset);
+      return { type: 'Bitmap', characterId, format: 'jpeg4', rawData: jpegData, alphaData, deblockParam };
     }
 
     case TAG.DefineBitsLossless:
