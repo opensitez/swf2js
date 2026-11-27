@@ -5,6 +5,9 @@
 
 /** @enum {number} */
 export const OP = {
+  // Reserved in the SWF action table. Boxhead 2 has branches that land on this
+  // byte inside an ActionPush length field, where it is then decoded as an action.
+  Reserved03:     0x03,
   // Stack / arithmetic
   Add:            0x0A,
   Add2:           0x47,

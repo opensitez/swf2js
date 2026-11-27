@@ -31,10 +31,10 @@
     this.greenMultiplier *= second.greenMultiplier;
     this.blueMultiplier *= second.blueMultiplier;
     this.alphaMultiplier *= second.alphaMultiplier;
-    this.redOffset += second.redOffset;
-    this.greenOffset += second.greenOffset;
-    this.blueOffset += second.blueOffset;
-    this.alphaOffset += second.alphaOffset;
+    this.redOffset = this.redOffset * second.redMultiplier + second.redOffset;
+    this.greenOffset = this.greenOffset * second.greenMultiplier + second.greenOffset;
+    this.blueOffset = this.blueOffset * second.blueMultiplier + second.blueOffset;
+    this.alphaOffset = this.alphaOffset * second.alphaMultiplier + second.alphaOffset;
     return this;
   };
 
@@ -257,11 +257,17 @@
   };
 
   function Transform() {
-    this.matrix = new Matrix();
+    this._matrix = new Matrix();
+    this._matrixExplicit = false;
     this.colorTransform = new ColorTransform();
     this.matrix3D = null;
     this.perspectiveProjection = null;
   }
+  Object.defineProperty(Transform.prototype, 'matrix', {
+    get: function () { return this._matrix; },
+    set: function (value) { this._matrix = value || new Matrix(); this._matrixExplicit = true; },
+    configurable: true,
+  });
 
   /** AS3 Vector.<T> — Array with fixed flag. */
   function Vector(length, fixed) {
@@ -381,10 +387,24 @@
     this.cancelable = !!cancelable;
     this.target = null;
     this.currentTarget = null;
+    this.eventPhase = 0;
+    this.defaultPrevented = false;
+    this._propagationStopped = false;
+    this._immediatePropagationStopped = false;
   }
   Event.prototype.clone = function () { return new Event(this.type, this.bubbles, this.cancelable); };
-  Event.prototype.stopPropagation = function () {};
-  Event.prototype.preventDefault = function () {};
+  Event.prototype.stopPropagation = function () { this._propagationStopped = true; };
+  Event.prototype.stopImmediatePropagation = function () {
+    this._immediatePropagationStopped = true;
+    this._propagationStopped = true;
+  };
+  Event.prototype.preventDefault = function () {
+    if (this.cancelable) this.defaultPrevented = true;
+  };
+  Event.prototype.isDefaultPrevented = function () { return !!this.defaultPrevented; };
+  Event.CAPTURING_PHASE = 1;
+  Event.AT_TARGET = 2;
+  Event.BUBBLING_PHASE = 3;
   Event.ENTER_FRAME = 'enterFrame';
   Event.ADDED = 'added';
   Event.ADDED_TO_STAGE = 'addedToStage';
@@ -481,23 +501,66 @@
   };
 
   function EventDispatcher() { this._listeners = Object.create(null); }
-  EventDispatcher.prototype.addEventListener = function (type, fn) {
+  EventDispatcher.prototype.addEventListener = function (type, fn, useCapture, priority) {
+    if (typeof fn !== 'function') return;
     if (!this._listeners[type]) this._listeners[type] = [];
-    this._listeners[type].push(fn);
+    var list = this._listeners[type];
+    useCapture = !!useCapture;
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].fn === fn && list[i].useCapture === useCapture) return;
+    }
+    var item = { fn: fn, useCapture: useCapture, priority: +priority || 0, order: EventDispatcher._listenerOrder++ };
+    list.push(item);
+    list.sort(function (a, b) { return b.priority - a.priority || a.order - b.order; });
   };
-  EventDispatcher.prototype.removeEventListener = function (type, fn) {
+  EventDispatcher._listenerOrder = 0;
+  EventDispatcher.prototype.removeEventListener = function (type, fn, useCapture) {
     var list = this._listeners[type];
     if (!list) return;
-    var i = list.indexOf(fn);
-    if (i >= 0) list.splice(i, 1);
+    useCapture = !!useCapture;
+    for (var i = list.length - 1; i >= 0; i--) {
+      if (list[i].fn === fn && list[i].useCapture === useCapture) list.splice(i, 1);
+    }
   };
   EventDispatcher.prototype.dispatchEvent = function (e) {
-    var list = this._listeners[e && e.type];
-    if (!list) return true;
-    for (var i = 0; i < list.length; i++) {
-      try { list[i].call(this, e); } catch (_) {}
+    if (!e || !e.type) return true;
+    e.target = this;
+    e._propagationStopped = false;
+    e._immediatePropagationStopped = false;
+    var path = [];
+    var node = e.target.parent;
+    while (node) { path.push(node); node = node.parent; }
+
+    function invoke(target, capture, phase) {
+      e.currentTarget = target;
+      e.eventPhase = phase;
+      e._immediatePropagationStopped = false;
+      var list = target && target._listeners && target._listeners[e.type];
+      if (!list) return;
+      // Copy in case a listener adds/removes listeners during dispatch.
+      list = list.slice();
+      for (var i = 0; i < list.length; i++) {
+        if (list[i].useCapture !== capture) continue;
+        try { list[i].fn.call(target, e); } catch (_) {}
+        if (e._immediatePropagationStopped) break;
+      }
     }
-    return true;
+
+    for (var p = path.length - 1; p >= 0 && !e._propagationStopped; p--) {
+      invoke(path[p], true, Event.CAPTURING_PHASE);
+    }
+    if (!e._propagationStopped) {
+      invoke(e.target, true, Event.AT_TARGET);
+      if (!e._immediatePropagationStopped) invoke(e.target, false, Event.AT_TARGET);
+    }
+    if (e.bubbles && !e._propagationStopped) {
+      for (var b = 0; b < path.length && !e._propagationStopped; b++) {
+        invoke(path[b], false, Event.BUBBLING_PHASE);
+      }
+    }
+    e.currentTarget = null;
+    e.eventPhase = 0;
+    return !e.defaultPrevented;
   };
   EventDispatcher.prototype.hasEventListener = function (type) {
     return !!(this._listeners[type] && this._listeners[type].length);
@@ -594,15 +657,21 @@
   DisplayObject.prototype.getRect = function () { return this.getBounds(); };
   DisplayObject.prototype.hitTestObject = function (obj) {
     if (!obj) return false;
-    var a = this.getBounds();
-    var b = obj.getBounds ? obj.getBounds() : null;
-    return !!(b && a.intersects(b));
+    var a = globalBounds(this), b = globalBounds(obj);
+    return !!(a && b && a.intersects(b));
   };
   DisplayObject.prototype.hitTestPoint = function (x, y, shapeFlag) {
-    var g = this.localToGlobal(new Point(0, 0));
-    var w = this.width || 0;
-    var h = this.height || 0;
-    return x >= g.x && y >= g.y && x < g.x + w && y < g.y + h;
+    var p = this.globalToLocal(new Point(x, y));
+    var bounds = this.graphics && this.graphics.getBounds ? this.graphics.getBounds() : null;
+    var w = this.width || (bounds && bounds.width) || 0;
+    var h = this.height || (bounds && bounds.height) || 0;
+    var bx = bounds ? bounds.x : 0, by = bounds ? bounds.y : 0;
+    if (!(p.x >= bx && p.y >= by && p.x < bx + w && p.y < by + h)) return false;
+    if (shapeFlag && this.graphics && this.graphics.containsPoint) return this.graphics.containsPoint(p.x, p.y);
+    if (shapeFlag && this.bitmapData && this.bitmapData.getPixel32) {
+      return (this.bitmapData.getPixel32(Math.floor(p.x), Math.floor(p.y)) >>> 24) !== 0;
+    }
+    return true;
   };
   DisplayObject.prototype.localToGlobal = function (p) {
     p = p ? new Point(p.x, p.y) : new Point();
@@ -668,16 +737,42 @@
     get: function () { return this._children.length; },
   });
   DisplayObjectContainer.prototype.addChild = function (c) {
-    if (c) { c.parent = this; this._children.push(c); }
+    if (c) {
+      if (c.parent && typeof c.parent.removeChild === 'function') c.parent.removeChild(c);
+      c.parent = this;
+      this._children.push(c);
+      try {
+        if (typeof globalThis.__swoof_bindAs3SymbolInstance === 'function') {
+          globalThis.__swoof_bindAs3SymbolInstance(c);
+        }
+      } catch (_) {}
+    }
     return c;
   };
   DisplayObjectContainer.prototype.addChildAt = function (c, i) {
-    if (c) { c.parent = this; this._children.splice(i | 0, 0, c); }
+    if (c) {
+      i = i | 0;
+      if (i < 0 || i > this._children.length) throw new RangeError('The supplied index is out of bounds.');
+      var oldParent = c.parent;
+      var oldIndex = oldParent === this ? this._children.indexOf(c) : -1;
+      if (oldParent && typeof oldParent.removeChild === 'function') oldParent.removeChild(c);
+      if (oldIndex >= 0 && oldIndex < i) i--;
+      c.parent = this;
+      this._children.splice(i, 0, c);
+      try {
+        if (typeof globalThis.__swoof_bindAs3SymbolInstance === 'function') {
+          globalThis.__swoof_bindAs3SymbolInstance(c);
+        }
+      } catch (_) {}
+    }
     return c;
   };
   DisplayObjectContainer.prototype.removeChild = function (c) {
     var i = this._children.indexOf(c);
-    if (i >= 0) { this._children.splice(i, 1); c.parent = null; }
+    if (i >= 0) {
+      this._children.splice(i, 1);
+      if (c.parent === this) c.parent = null;
+    }
     return c;
   };
   DisplayObjectContainer.prototype.removeChildAt = function (i) {
@@ -686,6 +781,7 @@
     return c;
   };
   DisplayObjectContainer.prototype.getChildAt = function (i) { return this._children[i | 0]; };
+  DisplayObjectContainer.prototype.getChildIndex = function (c) { return this._children.indexOf(c); };
   DisplayObjectContainer.prototype.getChildByName = function (n) {
     for (var i = 0; i < this._children.length; i++) {
       if (this._children[i].name === n) return this._children[i];
@@ -695,6 +791,62 @@
   DisplayObjectContainer.prototype.contains = function (c) {
     return this._children.indexOf(c) >= 0;
   };
+  DisplayObjectContainer.prototype.setChildIndex = function (c, i) {
+    var old = this._children.indexOf(c);
+    i = i | 0;
+    if (old < 0) throw new Error('The supplied DisplayObject must be a child of the caller.');
+    if (i < 0 || i >= this._children.length) throw new RangeError('The supplied index is out of bounds.');
+    if (old === i) return;
+    this._children.splice(old, 1);
+    this._children.splice(i, 0, c);
+  };
+  DisplayObjectContainer.prototype.swapChildren = function (a, b) {
+    var ai = this._children.indexOf(a), bi = this._children.indexOf(b);
+    if (ai < 0 || bi < 0) throw new Error('Both DisplayObjects must be children of the caller.');
+    this.swapChildrenAt(ai, bi);
+  };
+  DisplayObjectContainer.prototype.swapChildrenAt = function (a, b) {
+    a = a | 0; b = b | 0;
+    if (a < 0 || b < 0 || a >= this._children.length || b >= this._children.length) {
+      throw new RangeError('The supplied index is out of bounds.');
+    }
+    var tmp = this._children[a];
+    this._children[a] = this._children[b];
+    this._children[b] = tmp;
+  };
+  DisplayObjectContainer.prototype.getObjectsUnderPoint = function (point) {
+    var out = [];
+    if (!point) return out;
+    for (var i = this._children.length - 1; i >= 0; i--) {
+      var child = this._children[i];
+      if (child && child.visible !== false && typeof child.hitTestPoint === 'function' &&
+          child.hitTestPoint(+point.x || 0, +point.y || 0, true)) out.push(child);
+    }
+    return out;
+  };
+  DisplayObjectContainer.prototype.hitTestPoint = function (x, y, shapeFlag) {
+    for (var i = this._children.length - 1; i >= 0; i--) {
+      var child = this._children[i];
+      if (child && child.visible !== false && child.hitTestPoint(x, y, shapeFlag)) return true;
+    }
+    return DisplayObject.prototype.hitTestPoint.call(this, x, y, shapeFlag);
+  };
+
+  function globalBounds(object) {
+    if (!object) return null;
+    var bounds = object.graphics && object.graphics.getBounds ? object.graphics.getBounds() : null;
+    var x = bounds ? bounds.x : 0, y = bounds ? bounds.y : 0;
+    var w = object.width || (bounds && bounds.width) || 0;
+    var h = object.height || (bounds && bounds.height) || 0;
+    if (!w || !h) return null;
+    var pts = [
+      object.localToGlobal(new Point(x, y)), object.localToGlobal(new Point(x + w, y)),
+      object.localToGlobal(new Point(x, y + h)), object.localToGlobal(new Point(x + w, y + h)),
+    ];
+    var xs = pts.map(function (p) { return p.x; }), ys = pts.map(function (p) { return p.y; });
+    var left = Math.min.apply(Math, xs), top = Math.min.apply(Math, ys);
+    return new Rectangle(left, top, Math.max.apply(Math, xs) - left, Math.max.apply(Math, ys) - top);
+  }
 
   function cssColor(color, alpha) {
     var c = (color | 0) >>> 0;
@@ -729,6 +881,10 @@
     this._fill = { bitmap: bitmap, matrix: matrix, repeat: repeat !== false };
     this._cmds.push({ op: 'fill', fill: this._fill });
   };
+  Graphics.prototype.beginGradientFill = function (type, colors, alphas, ratios, matrix, spreadMethod, interpolationMethod, focalPointRatio) {
+    this._fill = { gradientType: type || 'linear', colors: colors || [], alphas: alphas || [], ratios: ratios || [], matrix: matrix || null, focalPointRatio: +focalPointRatio || 0 };
+    this._cmds.push({ op: 'fill', fill: this._fill });
+  };
   Graphics.prototype.endFill = function () {
     this._cmds.push({ op: 'endFill' });
     this._fill = null;
@@ -745,6 +901,9 @@
   Graphics.prototype.curveTo = function (cx, cy, x, y) {
     this._cmds.push({ op: 'Q', cx: +cx || 0, cy: +cy || 0, x: +x || 0, y: +y || 0 });
   };
+  Graphics.prototype.cubicCurveTo = function (c1x, c1y, c2x, c2y, x, y) {
+    this._cmds.push({ op: 'C', c1x: +c1x || 0, c1y: +c1y || 0, c2x: +c2x || 0, c2y: +c2y || 0, x: +x || 0, y: +y || 0 });
+  };
   Graphics.prototype.drawRect = function (x, y, w, h) {
     x = +x || 0; y = +y || 0; w = +w || 0; h = +h || 0;
     this.moveTo(x, y);
@@ -755,14 +914,63 @@
     this.endFill();
   };
   Graphics.prototype.drawCircle = function (x, y, r) {
-    // Approximate with rect for now if needed; prefer path
     x = +x || 0; y = +y || 0; r = +r || 0;
-    this.moveTo(x + r, y);
-    this.curveTo(x + r, y + r, x, y + r);
-    this.curveTo(x - r, y + r, x - r, y);
-    this.curveTo(x - r, y - r, x, y - r);
-    this.curveTo(x + r, y - r, x + r, y);
+    this._cmds.push({ op: 'circle', x: x, y: y, r: Math.abs(r) });
     this.endFill();
+  };
+  Graphics.prototype.drawRoundRect = function (x, y, w, h, ellipseW, ellipseH) {
+    x = +x || 0; y = +y || 0; w = +w || 0; h = +h || 0;
+    var rx = Math.min(Math.abs(+ellipseW || 0) / 2, Math.abs(w) / 2);
+    var ry = Math.min(Math.abs(ellipseH == null ? ellipseW : ellipseH) / 2, Math.abs(h) / 2);
+    var p = new Path2D(), k = 0.5522847498;
+    var sx = w < 0 ? -1 : 1, sy = h < 0 ? -1 : 1;
+    var l = x, t = y, r = x + w, b = y + h;
+    p.moveTo(l + sx * rx, t);
+    p.lineTo(r - sx * rx, t); p.bezierCurveTo(r - sx * rx + sx * rx * k, t, r, t + sy * ry - sy * ry * k, r, t + sy * ry);
+    p.lineTo(r, b - sy * ry); p.bezierCurveTo(r, b - sy * ry + sy * ry * k, r - sx * rx + sx * rx * k, b, r - sx * rx, b);
+    p.lineTo(l + sx * rx, b); p.bezierCurveTo(l + sx * rx - sx * rx * k, b, l, b - sy * ry + sy * ry * k, l, b - sy * ry);
+    p.lineTo(l, t + sy * ry); p.bezierCurveTo(l, t + sy * ry - sy * ry * k, l + sx * rx - sx * rx * k, t, l + sx * rx, t);
+    p.closePath();
+    this._cmds.push({ op: 'path', path: p });
+    this.endFill();
+  };
+  Graphics.prototype.getBounds = function () {
+    var xs = [], ys = [];
+    for (var i = 0; i < this._cmds.length; i++) {
+      var c = this._cmds[i];
+      if (c.x != null) xs.push(c.x);
+      if (c.y != null) ys.push(c.y);
+      if (c.cx != null) xs.push(c.cx);
+      if (c.cy != null) ys.push(c.cy);
+      if (c.c1x != null) { xs.push(c.c1x, c.c2x); ys.push(c.c1y, c.c2y); }
+      if (c.r != null) { xs.push(c.x - c.r, c.x + c.r); ys.push(c.y - c.r, c.y + c.r); }
+    }
+    if (!xs.length || !ys.length) return new Rectangle();
+    var x0 = Math.min.apply(Math, xs), y0 = Math.min.apply(Math, ys);
+    return new Rectangle(x0, y0, Math.max.apply(Math, xs) - x0, Math.max.apply(Math, ys) - y0);
+  };
+  Graphics.prototype.containsPoint = function (x, y) {
+    if (typeof Path2D === 'undefined' || typeof document === 'undefined') return false;
+    var ctx = Graphics._hitCtx;
+    if (!ctx) {
+      var canvas = document.createElement('canvas'); canvas.width = canvas.height = 1;
+      ctx = Graphics._hitCtx = canvas.getContext('2d');
+    }
+    if (!ctx) return false;
+    var path = new Path2D(), found = false;
+    for (var i = 0; i < this._cmds.length; i++) {
+      var c = this._cmds[i];
+      if (c.op === 'fill' || c.op === 'endFill') {
+        if (found && ctx.isPointInPath(path, x, y)) return true;
+        path = new Path2D(); found = false;
+      } else if (c.op === 'M') { path.moveTo(c.x, c.y); found = true; }
+      else if (c.op === 'L') path.lineTo(c.x, c.y);
+      else if (c.op === 'Q') path.quadraticCurveTo(c.cx, c.cy, c.x, c.y);
+      else if (c.op === 'C') path.bezierCurveTo(c.c1x, c.c1y, c.c2x, c.c2y, c.x, c.y);
+      else if (c.op === 'circle') path.arc(c.x, c.y, c.r, 0, Math.PI * 2);
+      else if (c.op === 'path') { if (ctx.isPointInPath(c.path, x, y)) return true; }
+    }
+    return found && ctx.isPointInPath(path, x, y);
   };
   Graphics.prototype._paint = function (ctx) {
     if (!ctx || !this._cmds.length) return;
@@ -784,12 +992,33 @@
       if (c.op === 'fill') {
         flush();
         filling = true;
-        if (c.fill && c.fill.bitmap) {
+        if (c.fill && c.fill.gradientType) {
+          var m = c.fill.matrix || new Matrix();
+          ctx.save();
+          try { ctx.transform(m.a, m.b, m.c, m.d, m.tx, m.ty); } catch (_) {}
+          var grad = c.fill.gradientType === 'radial'
+            ? ctx.createRadialGradient(0, 0, 0, 0, 0, 819.2)
+            : ctx.createLinearGradient(-819.2, 0, 819.2, 0);
+          var colors = c.fill.colors, ratios = c.fill.ratios, alphas = c.fill.alphas;
+          for (var gi = 0; gi < colors.length; gi++) {
+            var gc = colors[gi] >>> 0;
+            grad.addColorStop(Math.max(0, Math.min(1, (ratios[gi] == null ? gi * 255 / Math.max(1, colors.length - 1) : ratios[gi]) / 255)),
+              cssColor(gc, alphas[gi] == null ? 1 : alphas[gi]));
+          }
+          ctx.restore();
+          fillStyle = grad;
+        } else if (c.fill && c.fill.bitmap) {
           var bmp = c.fill.bitmap;
           var img = bmp && (bmp._img || bmp.bitmapData && bmp.bitmapData._img || bmp);
           if (img && typeof document !== 'undefined') {
             try {
               fillStyle = ctx.createPattern(img, c.fill.repeat ? 'repeat' : 'no-repeat') || '#888';
+              if (fillStyle && c.fill.matrix && typeof fillStyle.setTransform === 'function') {
+                var bm = c.fill.matrix;
+                fillStyle.setTransform(typeof DOMMatrix !== 'undefined'
+                  ? new DOMMatrix([bm.a, bm.b, bm.c, bm.d, bm.tx, bm.ty])
+                  : { a: bm.a, b: bm.b, c: bm.c, d: bm.d, e: bm.tx, f: bm.ty });
+              }
             } catch (_) { fillStyle = '#888'; }
           } else fillStyle = '#888';
         } else {
@@ -815,6 +1044,16 @@
       } else if (c.op === 'Q') {
         if (!path) path = new Path2D();
         path.quadraticCurveTo(c.cx, c.cy, c.x, c.y);
+      } else if (c.op === 'C') {
+        if (!path) path = new Path2D();
+        path.bezierCurveTo(c.c1x, c.c1y, c.c2x, c.c2y, c.x, c.y);
+      } else if (c.op === 'circle') {
+        if (!path) path = new Path2D();
+        path.arc(c.x, c.y, c.r, 0, Math.PI * 2);
+      } else if (c.op === 'path') {
+        flush();
+        if (filling && fillStyle) { ctx.fillStyle = fillStyle; ctx.fill(c.path); }
+        if (stroking) ctx.stroke(c.path);
       }
     }
     flush();
@@ -888,6 +1127,8 @@
     this.numLines = 1;
     this.length = 0;
     this.mouseWheelEnabled = true;
+    this.selectionBeginIndex = 0;
+    this.selectionEndIndex = 0;
   }
   TextField.prototype = Object.create(InteractiveObject.prototype);
   TextField.prototype.constructor = TextField;
@@ -908,7 +1149,13 @@
   TextField.prototype.getTextFormat = function () {
     return this.defaultTextFormat ? this.defaultTextFormat.clone() : new TextFormat();
   };
-  TextField.prototype.setSelection = function () {};
+  TextField.prototype.setSelection = function (beginIndex, endIndex) {
+    var len = String(this.text || '').length;
+    var begin = Math.max(0, Math.min(len, beginIndex | 0));
+    var end = Math.max(0, Math.min(len, endIndex | 0));
+    this.selectionBeginIndex = Math.min(begin, end);
+    this.selectionEndIndex = Math.max(begin, end);
+  };
   TextField.prototype.getLineText = function () { return this.text || ''; };
   TextField.prototype.getLineMetrics = function () {
     return { ascent: 10, descent: 3, height: 13, width: this.width || 0, leading: 0, x: 0 };
@@ -938,21 +1185,79 @@
     var self = this;
     var info = this.contentLoaderInfo;
     info.url = request && request.url || '';
-    setTimeout(function () {
-      try { info.dispatchEvent(new Event(Event.INIT)); } catch (_) {}
-      try { info.dispatchEvent(new Event(Event.COMPLETE)); } catch (_) {}
-      try { self.dispatchEvent(new Event(Event.COMPLETE)); } catch (_) {}
-    }, 0);
+    try { info.dispatchEvent(new Event(Event.OPEN)); } catch (_) {}
+    if (typeof Image === 'undefined' || !info.url) {
+      setTimeout(function () { info.dispatchEvent(new IOErrorEvent(IOErrorEvent.IO_ERROR, false, false, 'Loader supports image URLs only')); }, 0);
+      return;
+    }
+    var image = new Image();
+    this._pendingImage = image;
+    image.onload = function () { self._finishImageLoad(image); };
+    image.onerror = function () {
+      self._pendingImage = null;
+      try { info.dispatchEvent(new IOErrorEvent(IOErrorEvent.IO_ERROR, false, false, 'Unable to load image')); } catch (_) {}
+    };
+    image.src = String(info.url);
   };
   Loader.prototype.loadBytes = function (bytes, context) {
-    this.load({ url: '' }, context);
+    var raw = bytes && typeof bytes._getU8 === 'function' ? bytes._getU8()
+      : bytes instanceof Uint8Array ? bytes : null;
+    if (!raw || typeof Blob === 'undefined' || typeof URL === 'undefined' || !URL.createObjectURL) {
+      setTimeout(function () {
+        try { this.contentLoaderInfo.dispatchEvent(new IOErrorEvent(IOErrorEvent.IO_ERROR, false, false, 'Unsupported Loader bytes')); } catch (_) {}
+      }.bind(this), 0);
+      return;
+    }
+    var type = raw[0] === 0xff && raw[1] === 0xd8 ? 'image/jpeg'
+      : raw[0] === 0x89 && raw[1] === 0x50 ? 'image/png'
+        : raw[0] === 0x47 && raw[1] === 0x49 ? 'image/gif' : 'application/octet-stream';
+    var url = URL.createObjectURL(new Blob([raw], { type: type }));
+    this.contentLoaderInfo.url = '';
+    try { this.contentLoaderInfo.dispatchEvent(new Event(Event.OPEN)); } catch (_) {}
+    if (type === 'application/octet-stream' || typeof Image === 'undefined') {
+      URL.revokeObjectURL(url);
+      setTimeout(function () {
+        try { this.contentLoaderInfo.dispatchEvent(new IOErrorEvent(IOErrorEvent.IO_ERROR, false, false, 'Loader supports image bytes only')); } catch (_) {}
+      }.bind(this), 0);
+      return;
+    }
+    var image = new Image(), self = this;
+    this._pendingImage = image;
+    image.onload = function () { URL.revokeObjectURL(url); self._finishImageLoad(image); };
+    image.onerror = function () {
+      URL.revokeObjectURL(url); self._pendingImage = null;
+      try { self.contentLoaderInfo.dispatchEvent(new IOErrorEvent(IOErrorEvent.IO_ERROR, false, false, 'Unable to decode image bytes')); } catch (_) {}
+    };
+    image.src = url;
+  };
+  Loader.prototype._finishImageLoad = function (image) {
+    this._pendingImage = null;
+    var bitmapData = Object.create(BitmapData.prototype);
+    bitmapData.width = image.naturalWidth || image.width || 0;
+    bitmapData.height = image.naturalHeight || image.height || 0;
+    bitmapData.transparent = true;
+    bitmapData.rect = new Rectangle(0, 0, bitmapData.width, bitmapData.height);
+    bitmapData._canvas = null; bitmapData._ctx = null; bitmapData._img = image;
+    var bitmap = new Bitmap(bitmapData);
+    this.unload();
+    this.content = this.contentLoaderInfo.content = bitmap;
+    this.addChild(bitmap);
+    try { this.contentLoaderInfo.dispatchEvent(new Event(Event.INIT)); } catch (_) {}
+    try { this.contentLoaderInfo.dispatchEvent(new Event(Event.COMPLETE)); } catch (_) {}
+    try { this.dispatchEvent(new Event(Event.COMPLETE)); } catch (_) {}
   };
   Loader.prototype.unload = function () {
+    for (var i = this.numChildren - 1; i >= 0; i--) this.removeChildAt(i);
     this.content = null;
     this.contentLoaderInfo.content = null;
   };
-  Loader.prototype.unloadAndStop = function () { this.unload(); };
-  Loader.prototype.close = function () {};
+  Loader.prototype.unloadAndStop = function (gc) {
+    if (this.content && this.content.stop) { try { this.content.stop(); } catch (_) {} }
+    this.unload();
+  };
+  Loader.prototype.close = function () {
+    if (this._pendingImage) { this._pendingImage.onload = this._pendingImage.onerror = null; this._pendingImage = null; }
+  };
 
   function MovieClip() {
     // AS3 cast: MovieClip(obj) → obj (not a construct)
@@ -992,24 +1297,30 @@
       if (tl && tl.stop) tl.stop();
     }
   };
-  MovieClip.prototype.gotoAndPlay = function (f) {
+  MovieClip.prototype.gotoAndPlay = function (f, scene) {
     if (typeof f === 'number') this.currentFrame = f | 0;
     this._playing = true;
     if (this._swoofHostTimeline) {
       var tl = _hostTimeline();
-      if (tl && tl.gotoAndPlay) { tl.gotoAndPlay(f); return; }
+      if (tl && tl.gotoAndPlay) { tl.gotoAndPlay(f, scene); return; }
     }
   };
-  MovieClip.prototype.gotoAndStop = function (f) {
+  MovieClip.prototype.gotoAndStop = function (f, scene) {
     if (typeof f === 'number') this.currentFrame = f | 0;
     this._playing = false;
     if (this._swoofHostTimeline) {
       var tl = _hostTimeline();
-      if (tl && tl.gotoAndStop) { tl.gotoAndStop(f); return; }
+      if (tl && tl.gotoAndStop) { tl.gotoAndStop(f, scene); return; }
     }
   };
   MovieClip.prototype.nextFrame = function () { this.currentFrame++; };
   MovieClip.prototype.prevFrame = function () { if (this.currentFrame > 1) this.currentFrame--; };
+  MovieClip.prototype.nextScene = function () {
+    var tl = _hostTimeline(); if (this._swoofHostTimeline && tl && tl.nextScene) tl.nextScene();
+  };
+  MovieClip.prototype.prevScene = function () {
+    var tl = _hostTimeline(); if (this._swoofHostTimeline && tl && tl.prevScene) tl.prevScene();
+  };
   MovieClip.prototype.getBytesLoaded = function () { return 1; };
   MovieClip.prototype.getBytesTotal = function () { return 1; };
   /**
@@ -1148,13 +1459,40 @@
       source;
     if (!img || typeof img !== 'object') return;
     this._ctx.save();
+    if (clipRect) {
+      this._ctx.beginPath();
+      this._ctx.rect(clipRect.x || 0, clipRect.y || 0, clipRect.width || 0, clipRect.height || 0);
+      this._ctx.clip();
+    }
+    var composite = blendModeToCanvas(blendMode);
+    if (composite) this._ctx.globalCompositeOperation = composite;
+    this._ctx.imageSmoothingEnabled = smoothing !== false;
     if (matrix) {
       this._ctx.setTransform(matrix.a, matrix.b, matrix.c, matrix.d, matrix.tx, matrix.ty);
     }
     try { this._ctx.drawImage(img, 0, 0); } catch (_) {}
     this._ctx.restore();
+    if (colorTransform) this.colorTransform(clipRect || this.rect, colorTransform);
   };
-  BitmapData.prototype.noise = function () {};
+  BitmapData.prototype.noise = function (randomSeed, low, high, channelOptions, grayScale) {
+    if (!this._ensure()) return;
+    low = low == null ? 0 : Math.max(0, Math.min(255, low | 0));
+    high = high == null ? 255 : Math.max(low, Math.min(255, high | 0));
+    channelOptions = channelOptions == null ? 7 : channelOptions | 0;
+    var state = randomSeed | 0;
+    function byte() { state = (state * 1664525 + 1013904223) | 0; return low + ((state >>> 0) % (high - low + 1)); }
+    try {
+      var image = this._ctx.createImageData(this.width, this.height), d = image.data;
+      for (var i = 0; i < d.length; i += 4) {
+        var gray = grayScale ? byte() : 0;
+        d[i] = channelOptions & 1 ? (grayScale ? gray : byte()) : 0;
+        d[i + 1] = channelOptions & 2 ? (grayScale ? gray : byte()) : 0;
+        d[i + 2] = channelOptions & 4 ? (grayScale ? gray : byte()) : 0;
+        d[i + 3] = channelOptions & 8 ? byte() : (this.transparent ? 0 : 255);
+      }
+      this._ctx.putImageData(image, 0, 0);
+    } catch (_) {}
+  };
   BitmapData.prototype.scroll = function (x, y) {
     if (!this._ensure()) return;
     try {
@@ -1191,15 +1529,44 @@
     this.position = 0;
     this.soundTransform = new SoundTransform();
     this._audio = null;
+    this._panner = null;
+    this._sourceNode = null;
   }
   SoundChannel.prototype = Object.create(EventDispatcher.prototype);
   SoundChannel.prototype.constructor = SoundChannel;
   SoundChannel.prototype.stop = function () {
     if (this._audio) {
+      try { if (this._sourceNode) this._sourceNode.disconnect(); } catch (_) {}
+      try { if (this._panner) this._panner.disconnect(); } catch (_) {}
       try { this._audio.pause(); this._audio.currentTime = 0; } catch (_) {}
       this._audio = null;
+      this._sourceNode = this._panner = null;
     }
   };
+  SoundChannel.prototype._applyTransform = function () {
+    var audio = this._audio, transform = this.soundTransform;
+    if (!audio || !transform) return;
+    try { audio.volume = Math.max(0, Math.min(1, +transform.volume || 0)); } catch (_) {}
+    try {
+      var AudioContextClass = typeof AudioContext !== 'undefined' ? AudioContext
+        : typeof webkitAudioContext !== 'undefined' ? webkitAudioContext : null;
+      if (AudioContextClass && !this._panner) {
+        var context = SoundChannel._audioContext || (SoundChannel._audioContext = new AudioContextClass());
+        this._sourceNode = context.createMediaElementSource(audio);
+        this._panner = context.createStereoPanner ? context.createStereoPanner() : null;
+        if (this._panner) {
+          this._sourceNode.connect(this._panner);
+          this._panner.connect(context.destination);
+        } else this._sourceNode.connect(context.destination);
+      }
+      if (this._panner) this._panner.pan.value = Math.max(-1, Math.min(1, +transform.pan || 0));
+    } catch (_) {}
+  };
+  Object.defineProperty(SoundChannel.prototype, 'soundTransform', {
+    get: function () { return this._soundTransform || (this._soundTransform = new SoundTransform()); },
+    set: function (value) { this._soundTransform = value || new SoundTransform(); this._applyTransform(); },
+    configurable: true,
+  });
   Object.defineProperty(SoundChannel.prototype, 'leftPeak', { get: function () { return 0; } });
   Object.defineProperty(SoundChannel.prototype, 'rightPeak', { get: function () { return 0; } });
 
@@ -1216,6 +1583,13 @@
   }
   Sound.prototype = Object.create(EventDispatcher.prototype);
   Sound.prototype.constructor = Sound;
+  Sound.prototype.setVolume = function (value) {
+    this._volume = Math.max(0, Math.min(100, +value || 0));
+    if (this._channel && this._channel._audio) {
+      try { this._channel._audio.volume = this._volume / 100; } catch (_) {}
+    }
+  };
+  Sound.prototype.getVolume = function () { return this._volume == null ? 100 : this._volume; };
   Sound.prototype.load = function (req) {
     var self = this;
     var url = req && (req.url || req) || this.url;
@@ -1270,10 +1644,12 @@
       var a = src.cloneNode ? src.cloneNode(true) : new Audio(src.src || src);
       a.loop = (loops | 0) > 1;
       if (startTime) a.currentTime = +startTime || 0;
-      a.volume = Math.max(0, Math.min(1, ch.soundTransform.volume));
+      var vol = sndTransform ? ch.soundTransform.volume : this.getVolume() / 100;
+      a.volume = Math.max(0, Math.min(1, vol));
       var p = a.play();
       if (p && p.catch) p.catch(function () {});
       ch._audio = a;
+      ch._applyTransform();
       this._channel = ch;
       a.addEventListener('ended', function () {
         try { ch.dispatchEvent(new Event(Event.SOUND_COMPLETE)); } catch (_) {}
@@ -1308,6 +1684,7 @@
   var Mouse = {
     _cursor: 'auto',
     _hidden: false,
+    _isDown: false,
     get cursor() { return this._cursor; },
     set cursor(v) {
       this._cursor = v || 'auto';
@@ -1379,11 +1756,11 @@
   StageClass.prototype.constructor = StageClass;
   Object.defineProperty(StageClass.prototype, 'width', {
     get: function () { return this.stageWidth; },
-    set: function () {},
+    set: function (v) { this.stageWidth = Math.max(0, +v || 0); },
   });
   Object.defineProperty(StageClass.prototype, 'height', {
     get: function () { return this.stageHeight; },
-    set: function () {},
+    set: function (v) { this.stageHeight = Math.max(0, +v || 0); },
   });
 
   var stageSingleton = new StageClass();
@@ -1411,6 +1788,54 @@
       return g.y;
     },
   });
+  var _buttonCapture = null;
+  var _hoveredButton = null;
+  function buttonHitTest(button, x, y) {
+    if (!button || !button.enabled || button.visible === false) return false;
+    var target = button.hitTestState || button.upState;
+    var local = button.globalToLocal(new Point(x, y));
+    var bounds = target && target.graphics && target.graphics.getBounds ? target.graphics.getBounds() : null;
+    if (bounds) {
+      if (!(local.x >= bounds.x && local.y >= bounds.y && local.x <= bounds.x + bounds.width && local.y <= bounds.y + bounds.height)) return false;
+      if (target.graphics.containsPoint && typeof document !== 'undefined' && typeof Path2D !== 'undefined') {
+        return target.graphics.containsPoint(local.x, local.y);
+      }
+      return true;
+    }
+    var w = +button.width || (target && +target.width) || 0;
+    var h = +button.height || (target && +target.height) || 0;
+    return local.x >= 0 && local.y >= 0 && local.x < w && local.y < h;
+  }
+  function topmostButtonAt(node, x, y) {
+    if (!node || node.visible === false) return null;
+    var kids = node._children;
+    if (kids) {
+      for (var i = kids.length - 1; i >= 0; i--) {
+        var found = topmostButtonAt(kids[i], x, y);
+        if (found) return found;
+      }
+    }
+    return node instanceof SimpleButton && buttonHitTest(node, x, y) ? node : null;
+  }
+  function dispatchButtonEvent(button, type, x, y) {
+    if (!button) return;
+    var point = button.globalToLocal(new Point(x, y));
+    var event = new MouseEvent(type, true, type === MouseEvent.CLICK);
+    event.localX = point.x; event.localY = point.y;
+    event.stageX = x; event.stageY = y;
+    try { button.dispatchEvent(event); } catch (_) {}
+  }
+  function updateButtonHover(x, y) {
+    var next = topmostButtonAt(stageSingleton, x, y);
+    if (next === _hoveredButton) {
+      if (next) dispatchButtonEvent(next, MouseEvent.MOUSE_MOVE, x, y);
+      return next;
+    }
+    if (_hoveredButton) dispatchButtonEvent(_hoveredButton, MouseEvent.MOUSE_OUT, x, y);
+    _hoveredButton = next;
+    if (next) dispatchButtonEvent(next, MouseEvent.MOUSE_OVER, x, y);
+    return next;
+  }
   if (typeof document !== 'undefined') {
     var _bindMouse = function () {
       var canvas = document.getElementById('stage');
@@ -1421,10 +1846,33 @@
         var sy = canvas.height / Math.max(1, rect.height);
         stageSingleton._mouseX = (e.clientX - rect.left) * sx;
         stageSingleton._mouseY = (e.clientY - rect.top) * sy;
+        Mouse._isDown = !!(e.buttons & 1);
       };
-      canvas.addEventListener('mousemove', update, true);
-      canvas.addEventListener('mousedown', update, true);
-      canvas.addEventListener('mouseup', update, true);
+      canvas.addEventListener('mousemove', function (e) {
+        update(e);
+        updateButtonHover(stageSingleton.mouseX, stageSingleton.mouseY);
+      }, true);
+      canvas.addEventListener('mousedown', function (e) {
+        update(e);
+        var button = updateButtonHover(stageSingleton.mouseX, stageSingleton.mouseY);
+        if (e.button === 0 && button) {
+          _buttonCapture = button;
+          dispatchButtonEvent(button, MouseEvent.MOUSE_DOWN, stageSingleton.mouseX, stageSingleton.mouseY);
+        }
+      }, true);
+      var onMouseUp = function (e) {
+        update(e);
+        var x = stageSingleton.mouseX, y = stageSingleton.mouseY;
+        var hit = updateButtonHover(x, y);
+        var pressed = _buttonCapture;
+        if (pressed) {
+          dispatchButtonEvent(pressed, MouseEvent.MOUSE_UP, x, y);
+          if (pressed === hit) dispatchButtonEvent(pressed, MouseEvent.CLICK, x, y);
+        }
+        _buttonCapture = null;
+      };
+      if (typeof window !== 'undefined' && window.addEventListener) window.addEventListener('mouseup', onMouseUp, true);
+      else canvas.addEventListener('mouseup', onMouseUp, true);
     };
     if (document.readyState === 'loading') {
       document.addEventListener('DOMContentLoaded', _bindMouse);
@@ -1441,20 +1889,54 @@
    * @param {object} node
    * @param {number} [depth]
    */
-  function renderDisplayTree(ctx, node, depth) {
+  function renderDisplayTree(ctx, node, depth, skipEffects) {
     if (!ctx || !node || node.visible === false) return;
     if ((depth | 0) > 64) return;
+    var ct = node.transform && node.transform.colorTransform || node.colorTransform;
+    var filters = node.filters;
+    var hasCt = ct && (ct.redMultiplier !== 1 || ct.greenMultiplier !== 1 || ct.blueMultiplier !== 1 ||
+      ct.alphaMultiplier !== 1 || ct.redOffset || ct.greenOffset || ct.blueOffset || ct.alphaOffset);
+    if (!skipEffects && (node.mask || hasCt || (filters && filters.length) || (node.blendMode && node.blendMode !== BlendMode.NORMAL))) {
+      var sourceCanvas = makeEffectCanvas(ctx.canvas);
+      if (!sourceCanvas) return renderDisplayTree(ctx, node, depth, true);
+      var sourceCtx = sourceCanvas.getContext('2d');
+      renderDisplayTree(sourceCtx, node, depth, true);
+      applyDisplayEffects(sourceCtx, ct, filters);
+      if (node.mask) {
+        var maskCanvas = makeEffectCanvas(ctx.canvas);
+        if (maskCanvas) {
+          renderDisplayTree(maskCanvas.getContext('2d'), node.mask, (depth | 0) + 1, true);
+          try {
+            sourceCtx.save();
+            sourceCtx.globalCompositeOperation = 'destination-in';
+            sourceCtx.drawImage(maskCanvas, 0, 0);
+            sourceCtx.restore();
+          } catch (_) {}
+        }
+      }
+      ctx.save();
+      var composite = blendModeToCanvas(node.blendMode);
+      if (composite) ctx.globalCompositeOperation = composite;
+      try { ctx.drawImage(sourceCanvas, 0, 0); } catch (_) {}
+      ctx.restore();
+      return;
+    }
     var x = +node.x || 0;
     var y = +node.y || 0;
     var sx = node.scaleX == null ? 1 : +node.scaleX;
     var sy = node.scaleY == null ? 1 : +node.scaleY;
     var rot = ((+node.rotation || 0) * Math.PI) / 180;
+    var tm = node.transform && node.transform.matrix;
+    var useMatrix = !!(tm && (node.transform._matrixExplicit || tm.a !== 1 || tm.b || tm.c || tm.d !== 1 || tm.tx || tm.ty));
     var alpha = node.alpha == null ? 1 : +node.alpha;
     ctx.save();
     ctx.globalAlpha *= alpha > 0 ? alpha : 0;
-    ctx.translate(x, y);
-    if (rot) ctx.rotate(rot);
-    if (sx !== 1 || sy !== 1) ctx.scale(sx, sy);
+    if (useMatrix) ctx.transform(tm.a, tm.b, tm.c, tm.d, tm.tx, tm.ty);
+    else {
+      ctx.translate(x, y);
+      if (rot) ctx.rotate(rot);
+      if (sx !== 1 || sy !== 1) ctx.scale(sx, sy);
+    }
 
     if (node.graphics && typeof node.graphics._paint === 'function') {
       try { node.graphics._paint(ctx); } catch (_) {}
@@ -1465,11 +1947,177 @@
         try { ctx.drawImage(img, 0, 0); } catch (_) {}
       }
     }
+    if (node instanceof TextField) {
+      try { paintTextField(ctx, node); } catch (_) {}
+    }
+    if (node instanceof SimpleButton) {
+      var state = simpleButtonState(node);
+      if (state) renderDisplayTree(ctx, state, (depth | 0) + 1, skipEffects);
+    }
     var kids = node._children;
     if (kids && kids.length) {
       for (var i = 0; i < kids.length; i++) {
-        renderDisplayTree(ctx, kids[i], (depth | 0) + 1);
+        renderDisplayTree(ctx, kids[i], (depth | 0) + 1, skipEffects);
       }
+    }
+    ctx.restore();
+  }
+
+  function simpleButtonState(button) {
+    if (!button.enabled) return button.upState;
+    var over = buttonHitTest(button, stageSingleton.mouseX || 0, stageSingleton.mouseY || 0);
+    if (Mouse._isDown && (_buttonCapture === button || (_buttonCapture == null && over))) {
+      return button.downState || button.overState || button.upState;
+    }
+    if (!over) return button.upState;
+    return button.overState || button.upState;
+  }
+
+  function makeEffectCanvas(reference) {
+    var width = reference && reference.width | 0;
+    var height = reference && reference.height | 0;
+    if (width <= 0 || height <= 0) return null;
+    var canvas;
+    try {
+      if (typeof OffscreenCanvas !== 'undefined') canvas = new OffscreenCanvas(width, height);
+      else if (typeof document !== 'undefined') {
+        canvas = document.createElement('canvas');
+        canvas.width = width; canvas.height = height;
+      }
+    } catch (_) { return null; }
+    return canvas || null;
+  }
+
+  function applyDisplayEffects(ctx, ct, filters) {
+    var canvas = ctx && ctx.canvas;
+    if (!canvas) return;
+    var matrices = [];
+    if (Array.isArray(filters)) {
+      for (var i = 0; i < filters.length; i++) {
+        if (filters[i] && Array.isArray(filters[i].matrix) && filters[i].matrix.length >= 20) matrices.push(filters[i].matrix);
+      }
+    }
+    if (ct && (ct.redMultiplier !== 1 || ct.greenMultiplier !== 1 || ct.blueMultiplier !== 1 ||
+        ct.alphaMultiplier !== 1 || ct.redOffset || ct.greenOffset || ct.blueOffset || ct.alphaOffset)) {
+      matrices.push([
+        ct.redMultiplier, 0, 0, 0, ct.redOffset,
+        0, ct.greenMultiplier, 0, 0, ct.greenOffset,
+        0, 0, ct.blueMultiplier, 0, ct.blueOffset,
+        0, 0, 0, ct.alphaMultiplier, ct.alphaOffset,
+      ]);
+    }
+    if (!matrices.length) return;
+    try {
+      var image = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      var data = image.data;
+      for (var p = 0; p < data.length; p += 4) {
+        var r = data[p], g = data[p + 1], b = data[p + 2], a = data[p + 3];
+        for (var m = 0; m < matrices.length; m++) {
+          var q = matrices[m];
+          var nr = q[0] * r + q[1] * g + q[2] * b + q[3] * a + q[4];
+          var ng = q[5] * r + q[6] * g + q[7] * b + q[8] * a + q[9];
+          var nb = q[10] * r + q[11] * g + q[12] * b + q[13] * a + q[14];
+          var na = q[15] * r + q[16] * g + q[17] * b + q[18] * a + q[19];
+          r = Math.max(0, Math.min(255, nr));
+          g = Math.max(0, Math.min(255, ng));
+          b = Math.max(0, Math.min(255, nb));
+          a = Math.max(0, Math.min(255, na));
+        }
+        data[p] = r; data[p + 1] = g; data[p + 2] = b; data[p + 3] = a;
+      }
+      ctx.putImageData(image, 0, 0);
+    } catch (_) {}
+  }
+
+  function blendModeToCanvas(mode) {
+    switch (mode) {
+      case BlendMode.MULTIPLY: case BlendMode.SCREEN: case BlendMode.LIGHTEN:
+      case BlendMode.DARKEN: case BlendMode.DIFFERENCE: case BlendMode.OVERLAY:
+        return mode;
+      case BlendMode.ADD: return 'lighter';
+      case BlendMode.SUBTRACT: return 'difference';
+      case BlendMode.HARDLIGHT: return 'hard-light';
+      case BlendMode.INVERT: return 'difference';
+      default: return null;
+    }
+  }
+
+  /** Paint a basic TextField into the same Canvas display tree as Graphics. */
+  function paintTextField(ctx, field) {
+    var width = Math.max(0, +field.width || 0);
+    var height = Math.max(0, +field.height || 0);
+    var format = field.defaultTextFormat || {};
+    var size = +format.size > 0 ? +format.size : 12;
+    var family = String(format.font || 'Arial').replace(/["\\]/g, '\\$&');
+    var style = (format.italic ? 'italic ' : '') + (format.bold ? 'bold ' : '');
+    var color = format.color != null ? format.color : field.textColor;
+    var text = field.text != null && field.text !== '' ? String(field.text) : String(field.htmlText || '');
+
+    // Preserve basic HTML line breaks while drawing htmlText as plain canvas text.
+    text = text.replace(/<br\s*\/?\s*>/gi, '\n')
+      .replace(/<\/(?:p|div|li)\s*>/gi, '\n')
+      .replace(/<[^>]*>/g, '')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&amp;/gi, '&')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;/gi, "'");
+
+    ctx.save();
+    if (field.background && width && height) {
+      ctx.fillStyle = cssColor(field.backgroundColor, 1);
+      ctx.fillRect(0, 0, width, height);
+    }
+    if (field.border && width && height) {
+      ctx.strokeStyle = cssColor(field.borderColor, 1);
+      ctx.lineWidth = 1;
+      ctx.strokeRect(0.5, 0.5, Math.max(0, width - 1), Math.max(0, height - 1));
+    }
+
+    ctx.font = style + size + 'px "' + family + '"';
+    ctx.fillStyle = typeof color === 'string' ? color : cssColor(color, 1);
+    ctx.textBaseline = 'top';
+    var align = width > 0 ? String(format.align || 'left').toLowerCase() : 'left';
+    ctx.textAlign = align === 'center' || align === 'right' || align === 'end' ? align : 'left';
+
+    var left = Math.max(0, +format.leftMargin || 0) + Math.max(0, +format.indent || 0);
+    var right = Math.max(0, +format.rightMargin || 0);
+    var lineHeight = Math.max(1, size * 1.2 + (+format.leading || 0));
+    var maxWidth = width > 0 ? Math.max(0, width - left - right) : Infinity;
+    var lines = [];
+    String(text).split(/\r\n|\r|\n/).forEach(function (paragraph) {
+      if (!field.wordWrap || !Number.isFinite(maxWidth) || maxWidth <= 0) {
+        lines.push(paragraph);
+        return;
+      }
+      var words = paragraph.split(/\s+/);
+      var line = '';
+      words.forEach(function (word) {
+        var candidate = line ? line + ' ' + word : word;
+        if (line && ctx.measureText(candidate).width > maxWidth) {
+          lines.push(line);
+          line = word;
+        } else {
+          line = candidate;
+        }
+      });
+      lines.push(line);
+    });
+
+    if (width > 0 && height > 0) {
+      ctx.beginPath();
+      ctx.rect(0, 0, width, height);
+      ctx.clip();
+    }
+    var y = 0;
+    for (var i = 0; i < lines.length; i++) {
+      if (height > 0 && y >= height) break;
+      var x = ctx.textAlign === 'center' ? left + maxWidth / 2
+        : (ctx.textAlign === 'right' || ctx.textAlign === 'end') ? width - right
+          : left;
+      ctx.fillText(lines[i], x, y, Number.isFinite(maxWidth) ? maxWidth : undefined);
+      y += lineHeight;
     }
     ctx.restore();
   }
@@ -1513,28 +2161,126 @@
       };
     },
     getRemote: function () { return SharedObject.getLocal.apply(SharedObject, arguments); },
-    deleteAll: function () { return 0; },
-    getDiskUsage: function () { return 0; },
+    deleteAll: function (url) {
+      if (typeof localStorage === 'undefined') return 0;
+      var removed = 0, prefix = 'swoof.so.';
+      try {
+        var keys = [];
+        for (var i = 0; i < localStorage.length; i++) {
+          var key = localStorage.key(i);
+          if (key && key.indexOf(prefix) === 0 && (!url || key.indexOf(String(url)) >= 0)) keys.push(key);
+        }
+        for (var j = 0; j < keys.length; j++) { localStorage.removeItem(keys[j]); removed++; }
+      } catch (_) {}
+      return removed;
+    },
+    getDiskUsage: function (url) {
+      if (typeof localStorage === 'undefined') return 0;
+      var bytes = 0;
+      try {
+        for (var i = 0; i < localStorage.length; i++) {
+          var key = localStorage.key(i);
+          if (key && key.indexOf('swoof.so.') === 0 && (!url || key.indexOf(String(url)) >= 0)) {
+            bytes += (key.length + String(localStorage.getItem(key) || '').length) * 2;
+          }
+        }
+      } catch (_) {}
+      return bytes;
+    },
   };
 
+  var nav = typeof navigator !== 'undefined' ? navigator : {};
+  var screenInfo = typeof screen !== 'undefined' ? screen : {};
   var Capabilities = {
-    version: 'MAC 11,0,0,0',
-    os: 'Mac',
-    playerType: 'PlugIn',
-    language: 'en',
+    version: 'SHIM 0,0,0,0',
+    os: nav.platform || nav.userAgent || 'Unknown',
+    playerType: 'StandAlone',
+    language: nav.language || 'en',
     isDebugger: false,
-    screenResolutionX: 1920,
-    screenResolutionY: 1080,
+    screenResolutionX: screenInfo.width || 0,
+    screenResolutionY: screenInfo.height || 0,
   };
+
+  function securityHost(value) {
+    var raw = String(value == null ? '' : value).trim().toLowerCase();
+    if (!raw) return '';
+    raw = raw.replace(/^(?:\*\.|\.)/, '');
+    try { return new URL(raw.indexOf('://') >= 0 ? raw : 'http://' + raw).hostname.toLowerCase(); }
+    catch (_) { return raw.split('/')[0].split(':')[0]; }
+  }
+
+  function domainMatches(rule, host) {
+    rule = String(rule || '').toLowerCase();
+    if (rule === '*') return true;
+    var wildcard = rule.indexOf('*.') === 0 || rule.indexOf('.') === 0;
+    var wanted = securityHost(rule);
+    if (!wanted || !host) return false;
+    return host === wanted || (wildcard && host.slice(-(wanted.length + 1)) === '.' + wanted);
+  }
+
+  var currentHost = typeof location !== 'undefined' ? securityHost(location.hostname || location.host) : '';
+  var allowedDomains = [];
+  var insecureDomains = [];
+  var policyFiles = Object.create(null);
   var Security = {
-    allowDomain: function () {},
-    allowInsecureDomain: function () {},
+    domain: currentHost,
+    exactSettings: false,
     sandboxType: 'remote',
+    _allowedDomains: allowedDomains,
+    _insecureDomains: insecureDomains,
+    _policyFiles: policyFiles,
+    allowDomain: function () {
+      for (var i = 0; i < arguments.length; i++) {
+        var args = Array.isArray(arguments[i]) ? arguments[i] : [arguments[i]];
+        for (var j = 0; j < args.length; j++) {
+          var domain = String(args[j] == null ? '' : args[j]).trim().toLowerCase();
+          if (domain && allowedDomains.indexOf(domain) < 0) allowedDomains.push(domain);
+        }
+      }
+    },
+    allowInsecureDomain: function () {
+      for (var i = 0; i < arguments.length; i++) {
+        var args = Array.isArray(arguments[i]) ? arguments[i] : [arguments[i]];
+        for (var j = 0; j < args.length; j++) {
+          var domain = String(args[j] == null ? '' : args[j]).trim().toLowerCase();
+          if (domain && insecureDomains.indexOf(domain) < 0) insecureDomains.push(domain);
+        }
+      }
+    },
+    isDomainAllowed: function (value, insecure) {
+      var host = securityHost(value);
+      if (currentHost && host === currentHost) return true;
+      var rules = insecure ? insecureDomains.concat(allowedDomains) : allowedDomains;
+      for (var i = 0; i < rules.length; i++) if (domainMatches(rules[i], host)) return true;
+      return false;
+    },
+    loadPolicyFile: function (url) {
+      var target = String(url || '');
+      if (typeof fetch !== 'function' || !target) return Promise.resolve(false);
+      return fetch(target).then(function (response) {
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        return response.text();
+      }).then(function (xml) {
+        var domains = [];
+        var re = /<allow-access-from\b[^>]*\bdomain\s*=\s*["']([^"']+)["'][^>]*>/gi;
+        var match;
+        while ((match = re.exec(xml))) domains.push(match[1].trim().toLowerCase());
+        policyFiles[target] = domains;
+        return true;
+      }).catch(function () { policyFiles[target] = []; return false; });
+    },
   };
   var System = {
     security: Security,
     capabilities: Capabilities,
-    setClipboard: function () {},
+    setClipboard: function (text) {
+      try {
+        if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
+          return navigator.clipboard.writeText(String(text == null ? '' : text)).catch(function () {});
+        }
+      } catch (_) {}
+      return Promise.resolve(false);
+    },
     totalMemory: 0,
   };
 
@@ -1591,6 +2337,13 @@
         var method = (request.method || 'GET').toUpperCase();
         xhr.open(method, url, true);
         xhr.responseType = this.dataFormat === 'binary' ? 'arraybuffer' : 'text';
+        var headers = request.requestHeaders || [];
+        for (var hi = 0; hi < headers.length; hi++) {
+          var header = headers[hi];
+          if (header && header.name != null && typeof xhr.setRequestHeader === 'function') {
+            xhr.setRequestHeader(String(header.name), String(header.value == null ? '' : header.value));
+          }
+        }
         xhr.onprogress = function (ev) {
           self.bytesLoaded = ev.loaded | 0;
           self.bytesTotal = ev.total | 0;
@@ -1625,9 +2378,26 @@
         };
         var body = null;
         if (method !== 'GET' && request.data != null) {
-          body = typeof request.data === 'string' ? request.data :
-            (request.data.toString ? request.data.toString() : String(request.data));
-          if (request.contentType) xhr.setRequestHeader('Content-Type', request.contentType);
+          var data = request.data;
+          var isVariables = data instanceof URLVariables;
+          if (isVariables) body = data.toString();
+          else if (data instanceof ByteArray) body = data._getU8().slice();
+          else if (data instanceof ArrayBuffer || (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(data))) body = data;
+          else if (typeof data === 'string' || (typeof URLSearchParams !== 'undefined' && data instanceof URLSearchParams)) body = data;
+          else if (data && typeof data === 'object' && Object.getPrototypeOf(data) === Object.prototype) {
+            var variables = new URLVariables();
+            for (var dk in data) if (Object.prototype.hasOwnProperty.call(data, dk)) variables[dk] = data[dk];
+            body = variables.toString();
+            isVariables = true;
+          } else body = data;
+          var hasContentType = false;
+          for (var hj = 0; hj < headers.length; hj++) {
+            if (headers[hj] && String(headers[hj].name).toLowerCase() === 'content-type') hasContentType = true;
+          }
+          if (request.contentType && !hasContentType) xhr.setRequestHeader('Content-Type', request.contentType);
+          else if (isVariables && !hasContentType && !request.contentType) {
+            xhr.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded; charset=UTF-8');
+          }
         }
         try { self.dispatchEvent(new Event(Event.OPEN)); } catch (_) {}
         xhr.send(body);
@@ -2038,10 +2808,31 @@
   function As2Color(target) {
     this._target = target || null;
     this._transform = new ColorTransform();
+    this._rgb = this.getRGB();
   }
-  As2Color.prototype.setRGB = function () {};
-  As2Color.prototype.getRGB = function () { return 0; };
-  As2Color.prototype.setTransform = function (t) { if (t) this._transform = t; };
+  As2Color.prototype.setRGB = function (rgb) {
+    this._rgb = (Number(rgb) >>> 0) & 0xffffff;
+    this._transform = new ColorTransform(0, 0, 0, 1,
+      (this._rgb >> 16) & 255, (this._rgb >> 8) & 255, this._rgb & 255, 0);
+    this._applyTransform();
+  };
+  As2Color.prototype.getRGB = function () { return this._rgb >>> 0; };
+  As2Color.prototype._applyTransform = function () {
+    var target = this._target;
+    if (!target) return;
+    if (!target.transform) target.transform = new Transform();
+    target.transform.colorTransform = this._transform;
+    target.colorTransform = this._transform;
+  };
+  As2Color.prototype.setTransform = function (t) {
+    if (!t) return;
+    this._transform = t;
+    var r = Math.max(0, Math.min(255, Math.round(+t.redOffset || 0)));
+    var g = Math.max(0, Math.min(255, Math.round(+t.greenOffset || 0)));
+    var b = Math.max(0, Math.min(255, Math.round(+t.blueOffset || 0)));
+    this._rgb = (r << 16) | (g << 8) | b;
+    this._applyTransform();
+  };
   As2Color.prototype.getTransform = function () { return this._transform; };
 
   // Register on global for extends, `new ColorTransform`, and AVM2 `_findProp`

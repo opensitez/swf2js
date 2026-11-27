@@ -176,7 +176,7 @@ function rewriteCallMethods(src) {
     } else if (knownRecv && SAFE_CLIP_METHODS.has(method)) {
       // Optional chain: nested receivers like root.s_se / this.p1 are often
       // missing until their PlaceObject frame — bare `.gotoAndPlay` throws.
-      out += `${recv}?.${method}?.(${args})`;
+      out += `${recv.replace(/\./g, '?.')}?.${method}?.(${args})`;
     } else {
       out += `_callMethod(${recv}, ${JSON.stringify(method)}, [${args}])`;
     }
@@ -201,84 +201,96 @@ function rewriteSetMembers(src) {
       break;
     }
     out += src.slice(i, start);
-    let p = start + prefix.length;
-    const baseStart = p;
-    let depth = 0;
-    while (p < src.length) {
-      const c = src[p];
-      if (c === '(' || c === '[') depth++;
-      else if (c === ')' || c === ']') depth--;
-      else if (c === ',' && depth === 0) break;
-      p++;
-    }
-    const base = src.slice(baseStart, p).trim();
-    if (src[p] !== ',') {
+    const baseStart = start + prefix.length;
+    const baseEnd = findTopLevelDelimiter(src, baseStart, [',', ')']);
+    if (baseEnd < 0 || src[baseEnd] !== ',') {
       out += src.slice(start, start + prefix.length);
       i = start + prefix.length;
       continue;
     }
-    p++;
-    while (src[p] === ' ') p++;
-    if (src[p] !== '"') {
-      out += src.slice(start, p);
-      i = p;
+    const base = src.slice(baseStart, baseEnd).trim();
+    const propStart = skipWhitespace(src, baseEnd + 1);
+    const propEnd = findTopLevelDelimiter(src, propStart, [',', ')']);
+    if (propEnd < 0 || src[propEnd] !== ',') {
+      out += src.slice(start, start + prefix.length);
+      i = start + prefix.length;
       continue;
     }
-    p++;
-    const propStart = p;
-    while (p < src.length && src[p] !== '"') p++;
-    const prop = src.slice(propStart, p);
-    p++;
-    while (src[p] === ' ') p++;
-    if (src[p] !== ',') {
-      out += src.slice(start, p);
-      i = p;
+    const propExpr = src.slice(propStart, propEnd).trim();
+    let prop = null;
+    if (propExpr[0] === '"') {
+      try { prop = JSON.parse(propExpr); } catch (_) { /* retain helper call */ }
+    }
+    const valStart = skipWhitespace(src, propEnd + 1);
+    const close = findTopLevelDelimiter(src, valStart, [')']);
+    if (close < 0) {
+      out += src.slice(start, start + prefix.length);
+      i = start + prefix.length;
       continue;
     }
-    p++;
-    while (src[p] === ' ') p++;
-    const valStart = p;
-    depth = 0;
-    while (p < src.length) {
-      const c = src[p];
-      if (c === '(' || c === '[') depth++;
-      else if (c === ')' || c === ']') {
-        if (c === ')' && depth === 0) break;
-        if (c === ']') depth--;
-        else depth--;
-      } else if (c === '(') {
-        depth++;
-      }
-      p++;
-    }
-    // Re-parse value with proper paren depth only
-    p = valStart;
-    depth = 0;
-    while (p < src.length) {
-      const c = src[p];
-      if (c === '(') depth++;
-      else if (c === ')') {
-        if (depth === 0) break;
-        depth--;
-      }
-      p++;
-    }
-    const val = src.slice(valStart, p).trim();
-    if (src[p] !== ')') {
-      out += src.slice(start, valStart);
-      i = valStart;
+    const val = src.slice(valStart, close).trim();
+    if (typeof prop !== 'string') {
+      // Preserve the dynamic key while passing AVM1's current clip as the
+      // fallback target for the empty path.
+      out += `_setMember.call(this, ${base}, ${propExpr}, ${val});`;
+      i = close + 1;
       continue;
     }
-    p++;
-    if (src[p] === ';') p++;
+    let afterCall = close + 1;
+    if (src[afterCall] === ';') afterCall++;
 
     const jsProp = FLASH_PROP_TO_JS[prop] || prop;
     if (/^(?:this|root|_r\d+)(?:\.[a-zA-Z_$][\w$]*)*$/.test(base) && /^[a-zA-Z_$][\w$]*$/.test(jsProp)) {
       out += `${base}.${jsProp} = ${val};`;
     } else {
-      out += `_setMember(${base}, ${JSON.stringify(prop)}, ${val});`;
+      out += `_setMember(${base}, ${JSON.stringify(prop)}, ${val}, this);`;
     }
-    i = p;
+    i = afterCall;
   }
   return out;
+}
+
+/** Find a top-level delimiter while ignoring nested expressions and strings. */
+function findTopLevelDelimiter(src, start, delimiters) {
+  const wanted = new Set(delimiters);
+  let parens = 0;
+  let brackets = 0;
+  let braces = 0;
+  for (let i = start; i < src.length; i++) {
+    const c = src[i];
+    if (c === '"' || c === "'" || c === '`') {
+      const quote = c;
+      for (i++; i < src.length; i++) {
+        if (src[i] === '\\') { i++; continue; }
+        if (src[i] === quote) break;
+      }
+      continue;
+    }
+    if (c === '/' && src[i + 1] === '/') {
+      i += 2;
+      while (i < src.length && src[i] !== '\n') i++;
+      continue;
+    }
+    if (c === '/' && src[i + 1] === '*') {
+      const end = src.indexOf('*/', i + 2);
+      if (end < 0) return -1;
+      i = end + 1;
+      continue;
+    }
+    if (parens === 0 && brackets === 0 && braces === 0 && wanted.has(c)) return i;
+    if (c === '(') parens++;
+    else if (c === ')') {
+      if (parens === 0) return wanted.has(c) ? i : -1;
+      parens--;
+    } else if (c === '[') brackets++;
+    else if (c === ']') brackets--;
+    else if (c === '{') braces++;
+    else if (c === '}') braces--;
+  }
+  return -1;
+}
+
+function skipWhitespace(src, index) {
+  while (/\s/.test(src[index] || '')) index++;
+  return index;
 }

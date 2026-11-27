@@ -24,11 +24,13 @@ export function generateTimelineEngine(displayList, opts) {
 
   const framesLit = JSON.stringify(frames);
   const charsLit = JSON.stringify(characters);
+  const scenesLit = JSON.stringify(displayList.scenes || [{ name: 'Scene 1', offset: 0, numFrames: frameCount }]);
 
   return `
   var FRAMES = ${framesLit};
   var CHARACTERS = ${charsLit};
   var FRAME_COUNT = ${frameCount};
+  var SCENES = ${scenesLit};
   // Per-frame AVM1 scripts (root timeline). Filled by transpiled DoAction registrations.
   var FRAME_SCRIPTS = [];
   // spriteId → array of frame → script fns
@@ -69,14 +71,38 @@ export function generateTimelineEngine(displayList, opts) {
         if (p.matrix) cur.matrix = cloneMatrix(p.matrix);
         if (p.name != null) cur.name = p.name;
         if (p.characterId != null) cur.characterId = p.characterId;
+        applyPlaceProperties(cur, p);
       } else {
         displayList[depth] = {
           characterId: p.characterId != null ? p.characterId : (cur && cur.characterId),
           matrix: cloneMatrix(p.matrix || (cur && cur.matrix) || identityMatrix()),
-          name: p.name != null ? p.name : (cur && cur.name)
+          name: p.name != null ? p.name : (cur && cur.name),
+          colorTransform: p.colorTransform || (cur && cur.colorTransform),
+          ratio: p.ratio != null ? p.ratio : (cur && cur.ratio),
+          clipDepth: p.clipDepth != null ? p.clipDepth : (cur && cur.clipDepth),
+          blendMode: p.blendMode != null ? p.blendMode : (cur && cur.blendMode),
+          visible: p.visible != null ? p.visible : (cur && cur.visible)
         };
       }
     }
+  }
+
+  function applyPlaceProperties(entry, p) {
+    if (p.colorTransform != null) entry.colorTransform = p.colorTransform;
+    if (p.ratio != null) entry.ratio = p.ratio;
+    if (p.clipDepth != null) entry.clipDepth = p.clipDepth;
+    if (p.blendMode != null) entry.blendMode = p.blendMode;
+    if (p.visible != null) entry.visible = p.visible;
+  }
+
+  function clipDepthMask(targetDepth, entries) {
+    var bestDepth = -Infinity, best = null;
+    for (var depthKey in entries) {
+      var mask = entries[depthKey], depth = depthKey | 0;
+      if (!mask || mask.clipDepth == null || depth >= targetDepth || (mask.clipDepth | 0) < targetDepth) continue;
+      if (depth > bestDepth) { bestDepth = depth; best = mask; }
+    }
+    return best;
   }
 
   function sortedDepths(map) {
@@ -111,11 +137,36 @@ export function generateTimelineEngine(displayList, opts) {
     }
   }
 
-  function drawCharacter(ctx, characterId, matrix, nest, name) {
+  function drawCharacter(ctx, characterId, matrix, nest, name, placeEffects) {
     if ((nest | 0) > 24) return;
     var info = CHARACTERS[String(characterId)];
     if (!info) return;
     var m = matrix || identityMatrix();
+    if (placeEffects && (placeEffects.colorTransform || placeEffects.blendMode || placeEffects.maskCharacterId != null)) {
+      var effectCanvas = document.createElement('canvas');
+      effectCanvas.width = STAGE_WIDTH; effectCanvas.height = STAGE_HEIGHT;
+      var effectCtx = effectCanvas.getContext('2d');
+      if (effectCtx) {
+        drawCharacter(effectCtx, characterId, m, nest, name, { ratio: placeEffects.ratio });
+        applyPlaceColorTransform(effectCtx, placeEffects.colorTransform);
+        if (placeEffects.maskCharacterId != null) {
+          var maskCanvas = document.createElement('canvas');
+          maskCanvas.width = STAGE_WIDTH; maskCanvas.height = STAGE_HEIGHT;
+          var maskCtx = maskCanvas.getContext('2d');
+          if (maskCtx) {
+            drawCharacter(maskCtx, placeEffects.maskCharacterId, placeEffects.maskMatrix || identityMatrix(), (nest | 0) + 1, '');
+            effectCtx.save(); effectCtx.globalCompositeOperation = 'destination-in';
+            effectCtx.drawImage(maskCanvas, 0, 0); effectCtx.restore();
+          }
+        }
+        ctx.save();
+        var blend = swfBlendMode(placeEffects.blendMode);
+        if (blend) ctx.globalCompositeOperation = blend;
+        ctx.drawImage(effectCanvas, 0, 0);
+        ctx.restore();
+        return;
+      }
+    }
     var px = m.tx / 20;
     var py = m.ty / 20;
 
@@ -150,36 +201,63 @@ export function generateTimelineEngine(displayList, opts) {
             if (pl.matrix) prev.matrix = cloneMatrix(pl.matrix);
             if (pl.characterId != null) prev.characterId = pl.characterId;
             if (pl.name) prev.name = pl.name;
+            applyPlaceProperties(prev, pl);
           } else {
             local[pl.depth] = {
               characterId: pl.characterId != null ? pl.characterId : (prev && prev.characterId),
               matrix: cloneMatrix(pl.matrix || (prev && prev.matrix) || identityMatrix()),
-              name: pl.name || (prev && prev.name) || ''
+              name: pl.name || (prev && prev.name) || '',
+              colorTransform: pl.colorTransform || (prev && prev.colorTransform),
+              ratio: pl.ratio != null ? pl.ratio : (prev && prev.ratio),
+              clipDepth: pl.clipDepth != null ? pl.clipDepth : (prev && prev.clipDepth),
+              blendMode: pl.blendMode != null ? pl.blendMode : (prev && prev.blendMode),
+              visible: pl.visible != null ? pl.visible : (prev && prev.visible)
             };
           }
         }
       }
       var depths = sortedDepths(local);
       for (var d = 0; d < depths.length; d++) {
-        var entry = local[depths[d]];
+        var nestedDepth = depths[d];
+        var entry = local[nestedDepth];
         if (!entry || entry.characterId == null) continue;
+        if (entry.visible === false) continue;
+        if (entry.clipDepth != null) continue; // clip objects contribute alpha only
+        // AVM1 frame scripts run on the character clip (_clip(id)) and address
+        // named children there (for example this.Pacman.visible). Honor that
+        // state while painting the corresponding nested PlaceObject.
+        var scriptChild = entry.name && typeof _clip === 'function'
+          ? _clip(characterId)[entry.name] : null;
+        if (scriptChild && scriptChild.visible === false) continue;
         var childMat = mulMatrix(m, entry.matrix || identityMatrix());
-        drawCharacter(ctx, entry.characterId, childMat, (nest | 0) + 1, entry.name || '');
+        var nestedClipMask = clipDepthMask(nestedDepth, local);
+        var nestedEffects = entry;
+        if (nestedClipMask && entry.maskCharacterId == null) {
+          nestedEffects = Object.assign({}, entry, { maskCharacterId: nestedClipMask.characterId, maskMatrix: mulMatrix(m, nestedClipMask.matrix || identityMatrix()) });
+        }
+        drawCharacter(ctx, entry.characterId, childMat, (nest | 0) + 1, entry.name || '', nestedEffects);
       }
       return;
     }
 
     if (info.type === 'shape') {
       _stubCounts.shape = (_stubCounts.shape || 0) + 1;
-      drawShapePaths(ctx, info, m);
+      var shapeInfo = info;
+      if (info.morph) {
+        var ratio = Math.max(0, Math.min(1, ((placeEffects && placeEffects.ratio) || 0) / 65535));
+        shapeInfo = { draws: interpolateMorphDraws(info.morph.startDraws, info.morph.endDraws, ratio), evenOdd: info.evenOdd };
+      }
+      drawShapePaths(ctx, shapeInfo, m);
       return;
     }
 
     if (info.type === 'button') {
-      // Paint up-state art on canvas when we have it; always register HUD hit target.
-      if (info.buttonUp && info.buttonUp.characterId != null) {
-        var bm = mulMatrix(m, info.buttonUp.matrix || identityMatrix());
-        drawCharacter(ctx, info.buttonUp.characterId, bm, (nest | 0) + 1);
+      // Paint the active state; a transparent DOM hit target drives hover/press.
+      var stateName = _buttonPointerStates[buttonStateKey(characterId, name)] || 'up';
+      var stateInfo = info.buttonStates && info.buttonStates[stateName] || info.buttonUp;
+      if (stateInfo && stateInfo.characterId != null) {
+        var bm = mulMatrix(m, stateInfo.matrix || identityMatrix());
+        drawCharacter(ctx, stateInfo.characterId, bm, (nest | 0) + 1);
       }
       _overlayItems.push({
         kind: 'button',
@@ -195,7 +273,7 @@ export function generateTimelineEngine(displayList, opts) {
       _overlayItems.push({
         kind: 'text',
         characterId: characterId,
-        matrix: cloneMatrix(m),
+        matrix: info.matrix ? mulMatrix(m, info.matrix) : cloneMatrix(m),
         name: name || '',
         info: info
       });
@@ -211,10 +289,97 @@ export function generateTimelineEngine(displayList, opts) {
     }
   }
 
+  function interpolateMorphDraws(start, end, ratio) {
+    if (!start || !start.length) return end || [];
+    if (!end || start.length !== end.length) return ratio < 0.5 ? start : (end || start);
+    var out = [];
+    for (var i = 0; i < start.length; i++) {
+      var a = start[i], b = end[i];
+      if (!a || !b || !a.path || !b.path || a.path.length !== b.path.length) return ratio < 0.5 ? start : end;
+      var draw = { path: [] };
+      for (var j = 0; j < a.path.length; j++) {
+        var ca = a.path[j], cb = b.path[j];
+        if (ca[0] !== cb[0]) return ratio < 0.5 ? start : end;
+        var cmd = [ca[0]];
+        for (var k = 1; k < ca.length; k++) cmd.push((+ca[k] || 0) + (((+cb[k] || 0) - (+ca[k] || 0)) * ratio));
+        draw.path.push(cmd);
+      }
+      if (a.fill && b.fill) draw.fill = interpolateMorphFill(a.fill, b.fill, ratio);
+      if (a.stroke && b.stroke) draw.stroke = {
+        width: a.stroke.width + (b.stroke.width - a.stroke.width) * ratio,
+        color: interpolateMorphColor(a.stroke.color, b.stroke.color, ratio),
+        noClose: a.stroke.noClose || b.stroke.noClose,
+      };
+      out.push(draw);
+    }
+    return out;
+  }
+
+  function interpolateMorphFill(a, b, t) {
+    if (a.type === 'solid' && b.type === 'solid') return { type: 'solid', color: interpolateMorphColor(a.color, b.color, t) };
+    if (a.type === 'bitmap' && b.type === 'bitmap') return { type: 'bitmap', bitmapId: a.bitmapId, repeat: a.repeat, smoothed: a.smoothed, matrix: interpolateMorphMatrix(a.matrix, b.matrix, t) };
+    if ((a.type === 'linear' || a.type === 'radial') && a.type === b.type) {
+      return { type: a.type, matrix: interpolateMorphMatrix(a.matrix, b.matrix, t), stops: (a.stops || []).map(function (stop, i) {
+        var other = b.stops && b.stops[i] || stop;
+        return { ratio: stop.ratio + (other.ratio - stop.ratio) * t, color: interpolateMorphColor(stop.color, other.color, t) };
+      }) };
+    }
+    return t < 0.5 ? a : b;
+  }
+
+  function interpolateMorphMatrix(a, b, t) {
+    var out = {};
+    ['a', 'b', 'c', 'd', 'tx', 'ty'].forEach(function (key) {
+      out[key] = (a && a[key] || 0) + (((b && b[key] || 0) - (a && a[key] || 0)) * t);
+    });
+    return out;
+  }
+
+  function interpolateMorphColor(a, b, t) {
+    function channels(value) {
+      var match = /^rgba?\(([^)]+)\)$/.exec(String(value || ''));
+      if (match) return match[1].split(',').map(Number);
+      var hex = /^#([0-9a-f]{6})$/i.exec(String(value || ''));
+      return hex ? [parseInt(hex[1].slice(0, 2), 16), parseInt(hex[1].slice(2, 4), 16), parseInt(hex[1].slice(4, 6), 16), 1] : [0, 0, 0, 1];
+    }
+    var x = channels(a), y = channels(b);
+    return 'rgba(' + [0, 1, 2].map(function (i) { return Math.round(x[i] + ((y[i] - x[i]) * t)); }).join(',') + ',' + Math.max(0, Math.min(1, x[3] + ((y[3] - x[3]) * t))) + ')';
+  }
+
+  function applyPlaceColorTransform(ctx, value) {
+    if (!value || !ctx || !ctx.canvas) return;
+    try {
+      var image = ctx.getImageData(0, 0, ctx.canvas.width, ctx.canvas.height), d = image.data;
+      var rm = value.rMult == null ? 1 : value.rMult / 256;
+      var gm = value.gMult == null ? 1 : value.gMult / 256;
+      var bm = value.bMult == null ? 1 : value.bMult / 256;
+      var am = value.aMult == null ? 1 : value.aMult / 256;
+      for (var i = 0; i < d.length; i += 4) {
+        d[i] = Math.max(0, Math.min(255, d[i] * rm + (value.rAdd || 0)));
+        d[i + 1] = Math.max(0, Math.min(255, d[i + 1] * gm + (value.gAdd || 0)));
+        d[i + 2] = Math.max(0, Math.min(255, d[i + 2] * bm + (value.bAdd || 0)));
+        d[i + 3] = Math.max(0, Math.min(255, d[i + 3] * am + (value.aAdd || 0)));
+      }
+      ctx.putImageData(image, 0, 0);
+    } catch (_) {}
+  }
+
+  function swfBlendMode(mode) {
+    return ({ 3: 'multiply', 4: 'screen', 5: 'lighten', 6: 'darken', 7: 'difference',
+      8: 'lighter', 9: 'difference', 13: 'overlay', 14: 'hard-light' })[mode | 0] || null;
+  }
+
   var _stubCounts = Object.create(null);
   var _overlayItems = [];
   var _hudNodes = Object.create(null);
   var _hudRoot = null;
+  var _buttonPointerStates = Object.create(null);
+
+  function buttonStateKey(characterId, name) { return String(characterId) + ':' + (name || ''); }
+  function setButtonPointerState(key, state) {
+    _buttonPointerStates[key] = state;
+    if (timeline && typeof timeline.render === 'function') timeline.render();
+  }
 
   function ensureHudRoot() {
     if (_hudRoot && _hudRoot.isConnected) return _hudRoot;
@@ -299,13 +464,19 @@ export function generateTimelineEngine(displayList, opts) {
               fireHudClick(n, cid);
             };
           })(item.name || '', item.characterId));
+          (function (buttonEl, stateKey) {
+            buttonEl.addEventListener('mouseenter', function () { setButtonPointerState(stateKey, 'over'); });
+            buttonEl.addEventListener('mouseleave', function () { setButtonPointerState(stateKey, 'up'); });
+            buttonEl.addEventListener('mousedown', function () { setButtonPointerState(stateKey, 'down'); });
+            buttonEl.addEventListener('mouseup', function () { setButtonPointerState(stateKey, 'over'); });
+          })(el, buttonStateKey(item.characterId, item.name || ''));
         } else if (info.editable) {
           el = document.createElement(info.multiline ? 'textarea' : 'input');
           if (!info.multiline) el.type = 'text';
           el.value = info.text || '';
         } else {
           el = document.createElement('div');
-          var raw = String(info.text || '').replace(/\\r\\n/g, '\\n').replace(/\\r/g, '\\n');
+          var raw = String(info.htmlText || info.text || '').replace(/\\r\\n/g, '\\n').replace(/\\r/g, '\\n');
           if (info.html && raw) el.innerHTML = raw;
           else el.textContent = raw;
         }
@@ -451,6 +622,32 @@ export function generateTimelineEngine(displayList, opts) {
     ctx.restore();
   }
 
+  function drawDynamicMovieClip(ctx, entry, state) {
+    var draws = entry._dynamicDraws || [];
+    if (!draws.length) return;
+    var m = entry.matrix || identityMatrix();
+    ctx.save();
+    ctx.globalAlpha *= state.alpha;
+    ctx.setTransform(m.a, m.b, m.c, m.d, m.tx / 20, m.ty / 20);
+    for (var i = 0; i < draws.length; i++) {
+      var d = draws[i];
+      if (!d || !d.path || !d.path.length) continue;
+      var p = pathFromCmds(d.path);
+      if (d.fill) {
+        ctx.fillStyle = d.fill.color;
+        ctx.fill(p);
+      }
+      if (d.stroke) {
+        ctx.strokeStyle = d.stroke.color;
+        ctx.lineWidth = d.stroke.width;
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.stroke(p);
+      }
+    }
+    ctx.restore();
+  }
+
   /** characterId → SymbolClass FQ name (from SYMBOL_CLASSES in the bundle). */
   function symbolClassNameFor(characterId) {
     if (typeof SYMBOL_CLASSES === 'undefined' || !SYMBOL_CLASSES || !SYMBOL_CLASSES.length) return null;
@@ -570,10 +767,18 @@ export function generateTimelineEngine(displayList, opts) {
       }
     }
     if (!clip) clip = makePlainClip(info);
-    // Ensure timeline APIs exist even on AS3 Sprite / plain objects.
-    if (typeof clip.gotoAndStop !== 'function' || typeof clip.play !== 'function') {
-      attachTimelineMethods(clip, characterId);
+    // Keep the SWF character id and frame count on generic swflib MovieClips
+    // too; their placeholder gotoAndStop methods otherwise hide the local
+    // sprite playhead and named children on nonzero frames never get bound.
+    if (characterId != null) {
+      clip._swoofSpriteId = characterId | 0;
+      if (info && info.frames && info.frames.length) {
+        clip.totalFrames = info.frames.length;
+        clip.framesLoaded = info.frames.length;
+        if (typeof ensureSpritePlay === 'function') ensureSpritePlay(characterId | 0, info.frames.length);
+      }
     }
+    attachTimelineMethods(clip, characterId);
     clip._swoofNamed = true;
     if (name) clip.name = name;
     clip._swoofCharacterId = characterId;
@@ -592,7 +797,10 @@ export function generateTimelineEngine(displayList, opts) {
     if (!clip) return clip;
     var id = characterId != null ? (characterId | 0) : (clip._swoofSpriteId | 0);
     if (id && clip._swoofSpriteId == null) clip._swoofSpriteId = id;
-    if (typeof clip.gotoAndPlay !== 'function') {
+    // Root/document clips are host-driven; every library sprite needs the
+    // local playhead even if swflib supplied placeholder MovieClip methods.
+    if (clip._swoofHostTimeline) return clip;
+    {
       clip.gotoAndPlay = function (f) {
         var s = (typeof _spriteHead === 'function') ? _spriteHead(this) : null;
         if (!s && typeof ensureSpritePlay === 'function') {
@@ -605,12 +813,13 @@ export function generateTimelineEngine(displayList, opts) {
         else s.frame = Math.max(0, (f | 0) - 1);
         s.playing = true;
         this.currentFrame = (s.frame | 0) + 1;
+        syncSpriteChildren(this, this._swoofSpriteId | 0, 0);
         if (typeof runSpriteFrameScripts === 'function') {
           try { runSpriteFrameScripts(this._swoofSpriteId, s.frame | 0); } catch (_) {}
         }
       };
     }
-    if (typeof clip.gotoAndStop !== 'function') {
+    {
       clip.gotoAndStop = function (f) {
         var s = (typeof _spriteHead === 'function') ? _spriteHead(this) : null;
         if (!s && typeof ensureSpritePlay === 'function') {
@@ -623,12 +832,13 @@ export function generateTimelineEngine(displayList, opts) {
         else s.frame = Math.max(0, (f | 0) - 1);
         s.playing = false;
         this.currentFrame = (s.frame | 0) + 1;
+        syncSpriteChildren(this, this._swoofSpriteId | 0, 0);
         if (typeof runSpriteFrameScripts === 'function') {
           try { runSpriteFrameScripts(this._swoofSpriteId, s.frame | 0); } catch (_) {}
         }
       };
     }
-    if (typeof clip.play !== 'function') {
+    {
       clip.play = function () {
         var s = (typeof _spriteHead === 'function') ? _spriteHead(this) : null;
         if (!s && typeof ensureSpritePlay === 'function' && this._swoofSpriteId != null) {
@@ -637,7 +847,7 @@ export function generateTimelineEngine(displayList, opts) {
         if (s) s.playing = true;
       };
     }
-    if (typeof clip.stop !== 'function') {
+    {
       clip.stop = function () {
         var s = (typeof _spriteHead === 'function') ? _spriteHead(this) : null;
         if (!s && typeof ensureSpritePlay === 'function' && this._swoofSpriteId != null) {
@@ -658,7 +868,10 @@ export function generateTimelineEngine(displayList, opts) {
     if (!parentClip || nest > 12) return;
     var info = CHARACTERS[String(characterId)];
     if (!info || info.type !== 'sprite' || !info.frames || !info.frames.length) return;
-    var places = (info.frames[0] && info.frames[0].places) || [];
+    var head = spritePlay[String(characterId)];
+    var fi = head ? (head.frame | 0) : Math.max(0, (parentClip.currentFrame | 0) - 1);
+    var activeFrame = info.frames[fi] || info.frames[0];
+    var places = (activeFrame && activeFrame.places) || [];
     for (var i = 0; i < places.length; i++) {
       var p = places[i];
       if (!p || p.characterId == null) continue;
@@ -682,16 +895,17 @@ export function generateTimelineEngine(displayList, opts) {
         if (clip.root == null) {
           clip.root = parentClip.root || parentClip;
         }
-        // Only run SymbolClass frame scripts once MainTimeline is the document root
-        // (register_glow / register_specular live there).
-        if (typeof runAs3FrameScripts === 'function' && as3DocumentReady()) {
-          try { runAs3FrameScripts(clip, 0); } catch (_) {}
-        }
       }
       applyPlaceMatrix(clip, p.matrix);
       clip._swoofDepth = p.depth;
       if (childInfo && childInfo.type === 'sprite') {
         syncSpriteChildren(clip, p.characterId, (nest | 0) + 1);
+      }
+      // Children must exist before a SymbolClass frame script refers to them.
+      // (For example Menu.frame1 navigates menfr then applies gunCont.mask.)
+      if (typeof runAs3FrameScripts === 'function' && as3DocumentReady() && !clip._swoofFrame0ScriptRun) {
+        clip._swoofFrame0ScriptRun = true;
+        try { runAs3FrameScripts(clip, 0); } catch (_) {}
       }
     }
   }
@@ -707,8 +921,11 @@ export function generateTimelineEngine(displayList, opts) {
     if (host.root == null) host.root = host;
     var depths = sortedDepths(displayList);
     for (var i = 0; i < depths.length; i++) {
-      var e = displayList[depths[i]];
+      var rootDepth = depths[i];
+      var e = displayList[rootDepth];
       if (!e || e.characterId == null) continue;
+      if (e.visible === false) continue;
+      if (e.clipDepth != null) continue; // clip objects contribute alpha only
       var linked = symbolClassNameFor(e.characterId);
       if (!e.name && !(linked && (e.characterId | 0) !== 0)) continue;
       var info = CHARACTERS[String(e.characterId)];
@@ -718,9 +935,6 @@ export function generateTimelineEngine(displayList, opts) {
         if (e.name) host[e.name] = clip;
         clip.parent = host;
         clip.root = host;
-        if (typeof runAs3FrameScripts === 'function' && as3DocumentReady()) {
-          try { runAs3FrameScripts(clip, 0); } catch (_) {}
-        }
       } else if (typeof clip.gotoAndStop !== 'function' || typeof clip.play !== 'function') {
         attachTimelineMethods(clip, e.characterId);
       }
@@ -732,6 +946,8 @@ export function generateTimelineEngine(displayList, opts) {
       }
       clip._swoofDepth = depths[i];
       clip._swoofCharacterId = e.characterId;
+      clip._swoofDisplayDepth = depths[i];
+      e._clip = clip;
       if (info && info.type === 'text') {
         if (clip.text == null) clip.text = '';
         if (clip.htmlText == null) clip.htmlText = '';
@@ -739,8 +955,31 @@ export function generateTimelineEngine(displayList, opts) {
       if (info && info.type === 'sprite') {
         syncSpriteChildren(clip, e.characterId, 0);
       }
+      if (!clip._swoofFrame0ScriptRun && typeof runAs3FrameScripts === 'function' && as3DocumentReady()) {
+        clip._swoofFrame0ScriptRun = true;
+        try { runAs3FrameScripts(clip, 0); } catch (_) {}
+      }
     }
   }
+
+  /** Bind frame children when AS3 constructs a SymbolClass directly with new. */
+  function bindAs3SymbolInstance(instance) {
+    if (!instance || instance._swoofCharacterId != null || typeof SYMBOL_CLASSES === 'undefined') return;
+    var ctorName = instance.constructor && instance.constructor.name;
+    if (!ctorName) return;
+    for (var i = 0; i < SYMBOL_CLASSES.length; i++) {
+      var symbol = SYMBOL_CLASSES[i];
+      if (!symbol || (symbol.name || '').split('.').pop() !== ctorName) continue;
+      var info = CHARACTERS[String(symbol.id)];
+      if (!info || info.type !== 'sprite') return;
+      instance._swoofCharacterId = symbol.id | 0;
+      instance._swoofSpriteId = symbol.id | 0;
+      if (typeof ensureSpritePlay === 'function') ensureSpritePlay(symbol.id | 0, info.frames.length);
+      syncSpriteChildren(instance, symbol.id | 0, 0);
+      return;
+    }
+  }
+  if (typeof globalThis !== 'undefined') globalThis.__swoof_bindAs3SymbolInstance = bindAs3SymbolInstance;
 
   /** Run MovieClip.addFrameScript handlers (0-based frame index). */
   function runAs3FrameScripts(mc, fi) {
@@ -751,7 +990,7 @@ export function generateTimelineEngine(displayList, opts) {
       try {
         list[i].call(mc);
       } catch (err) {
-        if (typeof console !== 'undefined') console.warn('swoof: frameScript', fi, err && err.message ? err.message : err);
+        if (typeof console !== 'undefined') console.warn('swoof: frameScript', fi, err);
       }
     }
   }
@@ -804,11 +1043,22 @@ export function generateTimelineEngine(displayList, opts) {
     var depths = sortedDepths(displayList);
     for (var i = 0; i < depths.length; i++) {
       var e = displayList[depths[i]];
-      if (!e || e.characterId == null) continue;
+      if (!e) continue;
+      if (e._dynamicDraws) {
+        var dynamicState = instanceDrawState(e);
+        if (dynamicState.visible && dynamicState.alpha > 0) drawDynamicMovieClip(draw, e, dynamicState);
+        continue;
+      }
+      if (e.characterId == null) continue;
       var st = instanceDrawState(e);
       if (!st.visible || st.alpha <= 0) continue;
       draw.globalAlpha = st.alpha > 0 ? st.alpha : 0;
-      drawCharacter(draw, e.characterId, e.matrix, 0, e.name || '');
+      var rootClipMask = clipDepthMask(rootDepth, displayList);
+      var rootEffects = e;
+      if (rootClipMask && e.maskCharacterId == null) {
+        rootEffects = Object.assign({}, e, { maskCharacterId: rootClipMask.characterId, maskMatrix: rootClipMask.matrix || identityMatrix() });
+      }
+      drawCharacter(draw, e.characterId, e.matrix, 0, e.name || '', rootEffects);
       draw.globalAlpha = 1;
       // Named sprites used as buttons (playButton_mc, navi, …) need HUD hit targets
       // even though their art is painted via nested shapes.
@@ -936,30 +1186,63 @@ export function generateTimelineEngine(displayList, opts) {
   }
 
   /** Flash frame numbers are 1-based; internal index is 0-based. */
-  function resolveFrame(f) {
+  function resolveFrame(f, sceneName) {
+    if (typeof f === 'string' && f.indexOf(':') >= 0 && sceneName == null) {
+      var split = f.split(':'); sceneName = split.shift(); f = split.join(':');
+    }
+    var scene = null;
+    if (sceneName != null) {
+      for (var si = 0; si < SCENES.length; si++) if (SCENES[si].name === String(sceneName)) { scene = SCENES[si]; break; }
+    }
     if (typeof f === 'string') {
       for (var i = 0; i < FRAMES.length; i++) {
-        if (FRAMES[i] && FRAMES[i].label === f) return i;
+        if (FRAMES[i] && FRAMES[i].label === f && (!scene || i >= scene.offset && i < scene.offset + scene.numFrames)) return i;
       }
       return timeline.frame | 0;
     }
     var n = f | 0;
+    if (scene) return Math.max(0, Math.min(FRAME_COUNT - 1, scene.offset + Math.max(0, n - 1)));
     // Treat 1..FRAME_COUNT as Flash 1-based; allow 0 as internal first frame.
     if (n >= 1 && n <= FRAME_COUNT) return n - 1;
     if (n < 0) return 0;
     return ((n % FRAME_COUNT) + FRAME_COUNT) % FRAME_COUNT;
   }
 
+  function sceneIndexForFrame(frame) {
+    for (var i = 0; i < SCENES.length; i++) {
+      if (frame >= SCENES[i].offset && frame < SCENES[i].offset + SCENES[i].numFrames) return i;
+    }
+    return 0;
+  }
+
+  function jumpScene(delta) {
+    var index = (sceneIndexForFrame(timeline.frame) + delta + SCENES.length) % SCENES.length;
+    timeline.gotoAndStop(SCENES[index].offset + 1);
+  }
+
   function syncRootFrame() {
+    var activeScene = SCENES[sceneIndexForFrame(timeline.frame)] || SCENES[0];
+    var labels = [];
+    for (var li = 0; li < FRAMES.length; li++) {
+      if (li >= activeScene.offset && li < activeScene.offset + activeScene.numFrames && FRAMES[li] && FRAMES[li].label) {
+        labels.push({ name: FRAMES[li].label, frame: li - activeScene.offset + 1 });
+      }
+    }
     if (typeof root !== 'undefined' && root) {
-      root.currentFrame = (timeline.frame | 0) + 1;
-      root.totalFrames = FRAME_COUNT;
+      root.currentFrame = (timeline.frame | 0) - activeScene.offset + 1;
+      root.totalFrames = activeScene.numFrames || FRAME_COUNT;
+      root.scenes = SCENES;
+      root.currentScene = activeScene;
+      root.currentLabels = labels;
     }
     var main = (typeof window !== 'undefined' && window.__swoof && window.__swoof.main) || null;
     if (main) {
-      main.currentFrame = (timeline.frame | 0) + 1;
-      main.totalFrames = FRAME_COUNT;
-      if (main.framesLoaded < FRAME_COUNT) main.framesLoaded = FRAME_COUNT;
+      main.currentFrame = (timeline.frame | 0) - activeScene.offset + 1;
+      main.totalFrames = activeScene.numFrames || FRAME_COUNT;
+      main.scenes = SCENES;
+      main.currentScene = activeScene;
+      main.currentLabels = labels;
+      if (main.framesLoaded < (activeScene.numFrames || FRAME_COUNT)) main.framesLoaded = activeScene.numFrames || FRAME_COUNT;
     }
   }
 
@@ -967,8 +1250,10 @@ export function generateTimelineEngine(displayList, opts) {
     frame: 0,
     // playing = main *scene* timeline advances. Games call stop() on menu/game scenes —
     // that must NOT kill the heartbeat (sprites + onEnterFrame keep running).
-    playing: false,
-    loop: false, // scene timelines do not loop; use gotoAndPlay between labels
+    // A SWF root timeline plays and loops by default. Frame scripts and calls to
+    // stop() can pause it; play() and gotoAndPlay() resume from the current frame.
+    playing: true,
+    loop: true,
     _timer: null,
     _ticks: 0,
     /** Start FPS heartbeat (sprites + enterFrame + optional main advance). */
@@ -1015,7 +1300,7 @@ export function generateTimelineEngine(displayList, opts) {
       if (main) main._playing = false;
     },
     gotoAndPlay: function (f) {
-      this.frame = resolveFrame(f);
+      this.frame = resolveFrame(f, arguments[1]);
       this.rebuild();
       // Play *before* frame scripts so a scripted stop() on the landed
       // frame wins (Flash: gotoAndPlay → run frame → stop sticks).
@@ -1027,7 +1312,7 @@ export function generateTimelineEngine(displayList, opts) {
       this.render();
     },
     gotoAndStop: function (f) {
-      this.frame = resolveFrame(f);
+      this.frame = resolveFrame(f, arguments[1]);
       this.rebuild();
       this.playing = false;
       this.start();
@@ -1035,6 +1320,13 @@ export function generateTimelineEngine(displayList, opts) {
       if (mainS) mainS._playing = false;
       this.enterFrameScripts();
       this.render();
+    },
+    nextScene: function () { jumpScene(1); },
+    prevScene: function () { jumpScene(-1); },
+    gotoScene: function (name) {
+      for (var i = 0; i < SCENES.length; i++) if (SCENES[i].name === String(name)) {
+        this.gotoAndStop(SCENES[i].offset + 1); return;
+      }
     },
     rebuild: function () {
       // Clear in place so window.__swoof.displayList keeps the same reference

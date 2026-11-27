@@ -143,6 +143,24 @@ describe('AVM2 transpiler', () => {
 });
 
 describe('AVM1 transpiler', () => {
+  it('paints MovieClip drawing commands from createEmptyMovieClip', () => {
+    const displayList = Object.create(null);
+    const run = new Function('displayList', `${SWFLIB_SOURCE}\n${AVM1_RUNTIME_STUB}\n` +
+      `var clip = root.createEmptyMovieClip('overlay', 10);\n` +
+      `clip.beginFill(0xff0000, 50);\n` +
+      `clip.lineStyle(2, 0x0000ff);\n` +
+      `clip.moveTo(1, 2); clip.lineTo(10, 2); clip.curveTo(12, 8, 4, 10); clip.endFill();\n` +
+      `return displayList[10];`);
+    const entry = run(displayList);
+    expect(entry.name).toBe('overlay');
+    expect(entry._dynamicDraws).toHaveLength(1);
+    expect(entry._dynamicDraws[0].fill).toBe('rgba(255,0,0,0.5)');
+    expect(entry._dynamicDraws[0].stroke.color).toBe('rgba(0,0,255,1)');
+    expect(entry._dynamicDraws[0].path).toEqual([
+      ['M', 1, 2], ['L', 10, 2], ['Q', 12, 8, 4, 10], ['Z']
+    ]);
+  });
+
   it('supports StoreRegister, Increment, Decrement, Jump, and valid ES2020 output', () => {
     // Push 41; StoreRegister 1; Increment; Pop; Jump +0; End
     const bytecode = new Uint8Array([
@@ -262,5 +280,102 @@ describe('AVM1 transpiler', () => {
     expect(sample.jsSource).toMatch(/\/\* sprite_\d+:/);
     expect(sample.jsSource).toContain('this.hb.scaleY');
     expect(sample.jsSource).toMatch(/\.visible\s*=/);
+  });
+});
+
+describe('swflib display controls', () => {
+  it('renders SimpleButton up, over, and down states from pointer position', () => {
+    const previousPath2D = globalThis.Path2D;
+    globalThis.Path2D = class {
+      moveTo() {} lineTo() {} quadraticCurveTo() {} bezierCurveTo() {} arc() {} closePath() {}
+    };
+    try {
+      const runtime = new Function(`${SWFLIB_SOURCE}\nreturn __swoof_swflib;`)();
+      const { builtins, stage, renderDisplayTree } = runtime;
+      const button = new builtins.SimpleButton();
+      const makeState = (color) => {
+        const shape = new builtins.Shape();
+        shape.graphics.beginFill(color);
+        shape.graphics.drawRect(0, 0, 20, 20);
+        shape.graphics.endFill();
+        return shape;
+      };
+      button.upState = makeState(0xff0000);
+      button.overState = makeState(0x00ff00);
+      button.downState = makeState(0x0000ff);
+      button.hitTestState = button.upState;
+      stage.addChild(button);
+      const painted = [];
+      const ctx = {
+        canvas: { width: 100, height: 100 }, globalAlpha: 1,
+        save() {}, restore() {}, translate() {}, rotate() {}, scale() {}, transform() {},
+        fill(path) { painted.push(this.fillStyle); }, stroke() {},
+      };
+      const paint = (x, y, down) => {
+        painted.length = 0;
+        stage._mouseX = x; stage._mouseY = y;
+        builtins.Mouse._isDown = down;
+        renderDisplayTree(ctx, stage);
+        return painted[0];
+      };
+      expect(paint(50, 50, false)).toBe('#ff0000');
+      expect(paint(5, 5, false)).toBe('#00ff00');
+      expect(paint(5, 5, true)).toBe('#0000ff');
+      expect(paint(50, 50, true)).toBe('#ff0000');
+    } finally {
+      if (previousPath2D === undefined) delete globalThis.Path2D;
+      else globalThis.Path2D = previousPath2D;
+    }
+  });
+
+  it('sends URLVariables and request headers through same-origin-capable URLLoader', () => {
+    const previousXhr = globalThis.XMLHttpRequest;
+    let sent = null;
+    class FakeXHR {
+      constructor() { this.headers = {}; this.status = 200; this.responseText = 'accepted'; }
+      open(method, url) { this.method = method; this.url = url; }
+      setRequestHeader(name, value) { this.headers[name] = value; }
+      send(body) { sent = this; this.body = body; this.onload(); }
+    }
+    globalThis.XMLHttpRequest = FakeXHR;
+    try {
+      const runtime = new Function(`${SWFLIB_SOURCE}\nreturn __swoof_swflib;`)();
+      const { URLRequest, URLVariables, URLLoader } = runtime.builtins;
+      const request = new URLRequest('/score');
+      request.method = 'POST';
+      request.data = new URLVariables();
+      request.data.name = 'A Flash Game';
+      request.requestHeaders = [{ name: 'X-Game', value: 'swoof' }];
+      const loader = new URLLoader();
+      loader.load(request);
+      expect(sent.method).toBe('POST');
+      expect(sent.url).toBe('/score');
+      expect(sent.body).toBe('name=A%20Flash%20Game');
+      expect(sent.headers['X-Game']).toBe('swoof');
+      expect(sent.headers['Content-Type']).toBe('application/x-www-form-urlencoded; charset=UTF-8');
+      expect(loader.data).toBe('accepted');
+    } finally {
+      if (previousXhr === undefined) delete globalThis.XMLHttpRequest;
+      else globalThis.XMLHttpRequest = previousXhr;
+    }
+  });
+
+  it('records allowDomain grants for runtime domain checks', () => {
+    const previousLocation = globalThis.location;
+    globalThis.location = { hostname: 'game.example.com', host: 'game.example.com' };
+    try {
+      const runtime = new Function(`${SWFLIB_SOURCE}\nreturn __swoof_swflib;`)();
+      const security = runtime.builtins.Security;
+      security.allowDomain('*.partner.test');
+      security.allowInsecureDomain('legacy.test');
+      expect(security.domain).toBe('game.example.com');
+      expect(security.isDomainAllowed('cdn.partner.test')).toBe(true);
+      expect(security.isDomainAllowed('legacy.test')).toBe(false);
+      expect(security.isDomainAllowed('legacy.test', true)).toBe(true);
+      expect(security.isDomainAllowed('unlisted.test')).toBe(false);
+    } finally {
+      if (previousLocation === undefined) delete globalThis.location;
+      else globalThis.location = previousLocation;
+    }
   });
 });

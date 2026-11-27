@@ -363,6 +363,8 @@ function buildBundleJs(opts) {
     parent: null,
     gotoAndPlay: function (f) { timeline.gotoAndPlay(f); },
     gotoAndStop: function (f) { timeline.gotoAndStop(f); },
+    nextFrame: function () { timeline.gotoAndStop(Math.min(timeline.frame + 2, FRAME_COUNT)); },
+    prevFrame: function () { timeline.gotoAndStop(Math.max(timeline.frame, 1)); },
     play: function () { timeline.play(); },
     stop: function () { timeline.stop(); },
   };

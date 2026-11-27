@@ -121,7 +121,10 @@ describe('bundle-emitter', () => {
     expect(js).toContain('var FRAME_SCRIPTS =');
     expect(js).toContain('displayList');
     expect(js).toContain('drawCharacter');
+    expect(js).toContain('drawDynamicMovieClip');
     expect(js).toContain('timeline.enter');
+    expect(js).toContain('playing: true');
+    expect(js).toContain('loop: true');
     // Bundle may *call* __swoof_swflib (stage/sound); must not embed the library body
     expect(js).not.toContain('global.__swoof_swflib =');
     expect(swflib).toContain('__swoof_swflib');

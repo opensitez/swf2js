@@ -70,10 +70,12 @@ class Avm1Context {
    * @param {DiagnosticsCollector} diagnostics
    * @param {string[]} constantPool
    */
-  constructor(bytecode, diagnostics, constantPool) {
+  constructor(bytecode, diagnostics, constantPool, inheritConstantPool = false) {
     this.bytes = bytecode;
     this.diag = diagnostics;
-    this.constantPool = constantPool;
+    this.initialConstantPool = Array.isArray(constantPool) ? constantPool.slice() : [];
+    this.constantPool = this.initialConstantPool.slice();
+    this.inheritConstantPool = inheritConstantPool;
     /** @type {string[]} - virtual operand stack (JS expression strings) */
     this.stack = [];
     /** @type {string[]} - emitted JS lines */
@@ -97,6 +99,9 @@ class Avm1Context {
    */
   transpile(prependLines = []) {
     const headerLines = [...prependLines];
+    if (!this.inheritConstantPool) {
+      headerLines.unshift(`var _constantPool = ${JSON.stringify(this.initialConstantPool)};`);
+    }
     const { instructions, blockStarts } = this._collectReachable();
 
     if (instructions.length === 0) {
@@ -113,6 +118,15 @@ class Avm1Context {
     if (this._needsRegisters) {
       headerLines.unshift(`var _registers = new Array(${this.registerCount});`);
     }
+
+    // JavaScript cannot be preempted in the middle of a synchronous AVM1
+    // handler. Count basic-block visits so malformed or non-terminating SWF
+    // loops fail out and return control to the browser event loop.
+    headerLines.push(
+      `var _avm1Budget = 100000;`,
+      `function _avm1CheckBudget() { if (--_avm1Budget < 0) throw new Error('AVM1 execution limit exceeded'); }`
+    );
+    for (const block of blocks) block.stmts.unshift('_avm1CheckBudget();');
 
     const structuredLines = structureCfg(blocks, blocks[0]?.id);
     return cleanupAvm1Js([...headerLines, ...structuredLines].join('\n'));
@@ -333,6 +347,12 @@ class Avm1Context {
   _execOp(op, data, pos, bodyBytes = null) {
     switch (op) {
 
+      // ---- Reserved action code ----
+      case OP.Reserved03:
+        // Reserved AVM1 action byte; no payload or stack effect. Some Boxhead 2
+        // branches land here inside an ActionPush length field, followed by End.
+        break;
+
       // ---- Push ----
       case OP.Push: {
         let di = 0;
@@ -413,6 +433,7 @@ class Avm1Context {
           di++;
           this.constantPool.push(s);
         }
+        this.lines.push(`_constantPool = ${JSON.stringify(this.constantPool)};`);
         break;
       }
 
@@ -515,7 +536,7 @@ class Avm1Context {
       case OP.DefineLocal: {
         const val = this._pop();
         const name = this._pop();
-        const lit = parseStringLiteral(name);
+        const lit = this._resolveStringLiteral(name);
         if (lit) {
           this.locals.add(lit);
           this.lines.push(`var ${_safeIdent(lit)} = ${val};`);
@@ -526,7 +547,7 @@ class Avm1Context {
       }
       case OP.DefineLocal2: {
         const name = this._pop();
-        const lit = parseStringLiteral(name);
+        const lit = this._resolveStringLiteral(name);
         if (lit) {
           this.locals.add(lit);
           this.lines.push(`var ${_safeIdent(lit)};`);
@@ -543,7 +564,7 @@ class Avm1Context {
       }
       case OP.Delete2: {
         const name = this._pop();
-        const lit = parseStringLiteral(name);
+        const lit = this._resolveStringLiteral(name);
         if (lit && isSafeIdent(lit)) {
           this.lines.push(`delete this.${lit};`);
         } else {
@@ -556,11 +577,11 @@ class Avm1Context {
       case OP.GetMember: {
         const prop = this._pop();
         const obj  = this._pop();
-        const propLit = parseStringLiteral(prop);
+        const propLit = this._resolveStringLiteral(prop);
         const jsProp = propLit != null ? flashPropToJs(propLit) : null;
         const objExpr = obj === '_root' ? 'root' : obj === '_global' ? 'globals' : obj;
         // Direct read on known clip chains; else _member (vivifies children, never throws)
-        if (jsProp && isSafeIdent(jsProp) && isKnownClipExpr(objExpr)) {
+        if (jsProp && isSafeIdent(jsProp) && (objExpr === 'this' || isKnownClipExpr(objExpr))) {
           this.stack.push(`${objExpr}.${jsProp}`);
         } else {
           const propExpr = jsProp != null ? JSON.stringify(jsProp) : prop;
@@ -572,7 +593,7 @@ class Avm1Context {
         const val  = this._pop();
         const prop = this._pop();
         const obj  = this._pop();
-        const propLit = parseStringLiteral(prop);
+        const propLit = this._resolveStringLiteral(prop);
         const jsProp = propLit != null ? flashPropToJs(propLit) : null;
         const objExpr = obj === '_root' ? 'root' : obj === '_global' ? 'globals' : obj;
         if ((objExpr === 'this' || objExpr === 'root' || isKnownClipExpr(objExpr)) && jsProp) {
@@ -612,7 +633,7 @@ class Avm1Context {
         const className = this._pop();
         const argCount  = Number(this._pop());
         const args = this._popN(argCount);
-        const lit = parseStringLiteral(className);
+        const lit = this._resolveStringLiteral(className);
         const tmp = this._tmp();
         // Prefer globals / globalThis constructors; never `new "StringLiteral"`.
         // Always bind to a temp so Dup / dual consumers share one instance.
@@ -691,7 +712,7 @@ class Avm1Context {
         const argCount = Number(this._pop());
         const args = this._popN(argCount);
         const tmp = this._tmp();
-        const lit = parseStringLiteral(fnName);
+        const lit = this._resolveStringLiteral(fnName);
         // Never emit this.Foo() directly — missing methods must no-op, not throw
         // (and must not hit clip auto-vivify).
         let call;
@@ -876,7 +897,10 @@ class Avm1Context {
         const len   = this._pop();
         const start = this._pop();
         const str   = this._pop();
-        this.stack.push(`(${str}).substr(${start}, ${len})`);
+        // AVM1 coerces the source operand to a string. Calling .substr directly
+        // on an undefined timeline variable throws in JS instead of yielding
+        // Flash's string conversion behavior.
+        this.stack.push(`String(${str}).substr(${start}, ${len})`);
         break;
       }
       case OP.SetTarget2:
@@ -963,18 +987,25 @@ class Avm1Context {
 
     // codeSize is last field; body lives in bodyBytes (after header in stream)
     const bodyBytecode = bodyBytes || new Uint8Array(0);
-    const bodyCtx = new Avm1Context(bodyBytecode, this.diag, this.constantPool.slice());
+    const bodyCtx = new Avm1Context(bodyBytecode, this.diag, this.constantPool.slice(), true);
     const body = bodyCtx.transpile();
 
     const safeName = _safeIdent(name);
-    const fnExpr = name
-      ? `function ${safeName}(${params.join(', ')}) {\n${indent(body)}\n}`
-      : `function (${params.join(', ')}) {\n${indent(body)}\n}`;
+    const inner = name
+      ? `function ${safeName}(${params.join(', ')}) {\n  var _constantPool = _capturedConstantPool.slice();\n${indent(body)}\n}`
+      : `function (${params.join(', ')}) {\n  var _constantPool = _capturedConstantPool.slice();\n${indent(body)}\n}`;
+    const fnExpr = `(function (_capturedConstantPool) { return ${inner}; })(_constantPool)`;
 
     if (name) {
       // AVM1 named functions are timeline/scope vars — expose on the clip
-      this.lines.push(fnExpr);
+      this.lines.push(`var ${safeName} = ${fnExpr};`);
       this.lines.push(`this.${safeName} = ${safeName};`);
+      if (name !== safeName) {
+        // Keep the original AVM1 name reachable too. Sanitizing names only for
+        // JavaScript declarations otherwise breaks GetVariable/CallFunction
+        // lookups for obfuscated names such as control characters.
+        this.lines.push(`this[${JSON.stringify(name)}] = ${safeName};`);
+      }
       noteUsage(this.profile, 'method', safeName);
     } else {
       this.stack.push(`(${fnExpr})`);
@@ -1021,7 +1052,7 @@ class Avm1Context {
     }
 
     const bodyBytecode = bodyBytes || new Uint8Array(0);
-    const bodyCtx = new Avm1Context(bodyBytecode, this.diag, this.constantPool.slice());
+    const bodyCtx = new Avm1Context(bodyBytecode, this.diag, this.constantPool.slice(), true);
     bodyCtx.registerCount = registerCount;
     bodyCtx.registerAliases = aliases;
 
@@ -1033,13 +1064,17 @@ class Avm1Context {
 
     const head = preamble.length ? preamble.map(l => '  ' + l).join('\n') + '\n' : '';
     const safeName = _safeIdent(name);
-    const fnExpr = name
-      ? `function ${safeName}(${params.join(', ')}) {\n${head}${indent(body)}\n}`
-      : `function (${params.join(', ')}) {\n${head}${indent(body)}\n}`;
+    const inner = name
+      ? `function ${safeName}(${params.join(', ')}) {\n  var _constantPool = _capturedConstantPool.slice();\n${head}${indent(body)}\n}`
+      : `function (${params.join(', ')}) {\n  var _constantPool = _capturedConstantPool.slice();\n${head}${indent(body)}\n}`;
+    const fnExpr = `(function (_capturedConstantPool) { return ${inner}; })(_constantPool)`;
 
     if (name) {
-      this.lines.push(fnExpr);
+      this.lines.push(`var ${safeName} = ${fnExpr};`);
       this.lines.push(`this.${safeName} = ${safeName};`);
+      if (name !== safeName) {
+        this.lines.push(`this[${JSON.stringify(name)}] = ${safeName};`);
+      }
       noteUsage(this.profile, 'method', safeName);
     } else {
       this.stack.push(`(${fnExpr})`);
@@ -1104,7 +1139,7 @@ class Avm1Context {
    * @returns {string}
    */
   _emitGetVar(nameExpr) {
-    const lit = parseStringLiteral(nameExpr);
+    const lit = this._resolveStringLiteral(nameExpr);
     if (lit === 'this') return 'this';
     if (lit === '_root' || lit === 'root') return 'root';
     if (lit === '_global' || lit === 'globals') return 'globals';
@@ -1133,7 +1168,7 @@ class Avm1Context {
    * @returns {string}
    */
   _emitSetVar(nameExpr, val) {
-    const lit = parseStringLiteral(nameExpr);
+    const lit = this._resolveStringLiteral(nameExpr);
     if (lit && this.locals.has(lit)) return `${_safeIdent(lit)} = ${val};`;
     if (lit && AVM1_PACKAGES.has(lit)) return `_pkg(${JSON.stringify(lit)}); globals[${JSON.stringify(lit)}] = ${val};`;
     if (lit && lit.indexOf('.') >= 0) return `_setScope.call(this, ${nameExpr}, ${val});`;
@@ -1144,6 +1179,13 @@ class Avm1Context {
       return `this.${jsName} = ${val};`;
     }
     return `_setScope.call(this, ${nameExpr}, ${val});`;
+  }
+
+  _resolveStringLiteral(expr) {
+    const literal = parseStringLiteral(expr);
+    if (literal != null) return literal;
+    const match = /^_constantPool\[(\d+)\]$/.exec(String(expr).trim());
+    return match ? (this.constantPool[Number(match[1])] ?? null) : null;
   }
 
   /**
@@ -1182,9 +1224,6 @@ class Avm1Context {
    * @returns {string}
    */
   _const(idx) {
-    if (idx < this.constantPool.length) {
-      return JSON.stringify(this.constantPool[idx]);
-    }
     return `_constantPool[${idx}]`;
   }
 }
@@ -1278,13 +1317,15 @@ Avm1MovieClip.prototype.addProperty = function (name, getter, setter) {
   return true;
 };
 Avm1MovieClip.prototype.createEmptyMovieClip = function (a, b) {
-  var n = a;
-  if (typeof a === 'number' && typeof b === 'string') n = b;
-  var child = createMovieClip(String(n));
-  child.parent = this;
-  this[n] = child;
-  return child;
+  return _mcCreateEmptyMovieClip.call(this, a, b);
 };
+Avm1MovieClip.prototype.beginFill = _mcBeginFill;
+Avm1MovieClip.prototype.lineStyle = _mcLineStyle;
+Avm1MovieClip.prototype.moveTo = _mcMoveTo;
+Avm1MovieClip.prototype.lineTo = _mcLineTo;
+Avm1MovieClip.prototype.curveTo = _mcCurveTo;
+Avm1MovieClip.prototype.endFill = _mcEndFill;
+Avm1MovieClip.prototype.clear = _mcClear;
 Avm1MovieClip.prototype.createClassObject = function (classObj, instanceName, depth, initObj) {
   // Flash UIObject.createClassObject(className, instanceName, depth, initObject)
   var Ctor = classObj;
@@ -1319,6 +1360,8 @@ Avm1MovieClip.prototype.attachMovie = function (id, newName, depth, initObj) {
 Avm1MovieClip.prototype.removeMovieClip = function () {
   _removeMovieClipImpl(this);
 };
+Avm1MovieClip.prototype.setMask = function (mask) { _setClipMask(this, mask); };
+Avm1MovieClip.prototype.swapDepths = function (other) { _swapClipDepths(this, other); };
 Avm1MovieClip.prototype.getDepth = function () { return this._swoofDepth | 0; };
 Avm1MovieClip.prototype.getNextHighestDepth = function () {
   var max = 0;
@@ -1678,12 +1721,11 @@ function _attachMovieImpl(parent, id, newName, depth, initObj) {
     var absDepth = (parent._swoofDepth | 0) * 1000 + (dep | 0);
     displayList[absDepth] = {
       characterId: charId | 0,
-      matrix: {
-        a: ((+child.scaleX || 100) / 100), b: 0, c: 0, d: ((+child.scaleY || 100) / 100),
-        tx: (+child.x || 0) * 20, ty: (+child.y || 0) * 20
-      },
+      matrix: _clipMatrix(child),
       name: child.name,
-      _clip: child
+      _clip: child,
+      maskCharacterId: child._swoofMask && child._swoofMask._swoofCharacterId,
+      maskMatrix: child._swoofMask ? _clipMatrix(child._swoofMask) : null,
     };
     child._swoofDisplayDepth = absDepth;
   }
@@ -1704,6 +1746,153 @@ function _removeMovieClipImpl(mc) {
   mc.visible = false;
 }
 
+function _clipMatrix(mc) {
+  var angle = ((+mc.rotation || 0) * Math.PI) / 180;
+  var sx = (+mc.scaleX || 100) / 100, sy = (+mc.scaleY || 100) / 100;
+  var cos = Math.cos(angle), sin = Math.sin(angle);
+  return {
+    a: cos * sx, b: sin * sx, c: -sin * sy, d: cos * sy,
+    tx: (+mc.x || 0) * 20, ty: (+mc.y || 0) * 20,
+  };
+}
+
+function _syncDynamicMovieClip(mc) {
+  if (!mc || !mc._swoofDraws || typeof displayList === 'undefined' || !displayList) return;
+  var depth = mc._swoofDisplayDepth;
+  if (depth == null) {
+    depth = ((mc.parent && mc.parent._swoofDepth) | 0) * 1000 + (mc._swoofDepth | 0);
+    mc._swoofDisplayDepth = depth;
+  }
+  var entry = displayList[depth];
+  if (!entry) entry = displayList[depth] = { name: mc.name, _clip: mc };
+  entry.matrix = _clipMatrix(mc);
+  entry._clip = mc;
+  entry._dynamicDraws = mc._swoofDraws;
+}
+
+function _dynamicDrawColor(color, alpha) {
+  var rgb = (color == null ? 0 : color) >>> 0;
+  var rawAlpha = alpha == null ? 100 : +alpha;
+  var a = Math.max(0, Math.min(1, rawAlpha > 1 ? rawAlpha / 100 : rawAlpha));
+  return 'rgba(' + ((rgb >>> 16) & 255) + ',' + ((rgb >>> 8) & 255) + ',' + (rgb & 255) + ',' + a + ')';
+}
+
+function _dynamicPath(mc) {
+  if (!mc._swoofDraws) mc._swoofDraws = [];
+  var path = { path: [], fill: mc._swoofFill || null, stroke: mc._swoofStroke || null };
+  mc._swoofDraws.push(path);
+  _syncDynamicMovieClip(mc);
+  return path;
+}
+
+function _mcBeginFill(color, alpha) {
+  this._swoofFill = _dynamicDrawColor(color, alpha);
+}
+function _mcLineStyle(thickness, color, alpha) {
+  var x = null, y = null;
+  if (this._swoofActivePath && this._swoofActivePath.path.length) {
+    var last = this._swoofActivePath.path[this._swoofActivePath.path.length - 1];
+    x = last[last.length - 2]; y = last[last.length - 1];
+    this._swoofActivePath = null;
+  }
+  this._swoofStroke = thickness > 0
+    ? { color: _dynamicDrawColor(color, alpha), width: +thickness || 1 }
+    : null;
+  if (x != null && y != null) _mcMoveTo.call(this, x, y);
+}
+function _mcMoveTo(x, y) {
+  var p = _dynamicPath(this);
+  p.stroke = this._swoofStroke || null;
+  p.path.push(['M', +x || 0, +y || 0]);
+  this._swoofActivePath = p;
+}
+function _mcLineTo(x, y) {
+  if (!this._swoofActivePath) _mcMoveTo.call(this, 0, 0);
+  this._swoofActivePath.path.push(['L', +x || 0, +y || 0]);
+  _syncDynamicMovieClip(this);
+}
+function _mcCurveTo(controlX, controlY, anchorX, anchorY) {
+  if (!this._swoofActivePath) _mcMoveTo.call(this, 0, 0);
+  this._swoofActivePath.path.push(['Q', +controlX || 0, +controlY || 0, +anchorX || 0, +anchorY || 0]);
+  _syncDynamicMovieClip(this);
+}
+function _mcEndFill() {
+  if (this._swoofActivePath) this._swoofActivePath.path.push(['Z']);
+  this._swoofActivePath = null;
+  this._swoofFill = null;
+  _syncDynamicMovieClip(this);
+}
+function _mcClear() {
+  if (this._swoofDraws) this._swoofDraws.length = 0;
+  this._swoofActivePath = null;
+  this._swoofFill = null;
+  this._swoofStroke = null;
+  _syncDynamicMovieClip(this);
+}
+function _mcCreateEmptyMovieClip(a, b) {
+  var name = a, depth = b;
+  if (typeof a === 'number' && typeof b === 'string') { name = b; depth = a; }
+  name = String(name == null ? '' : name);
+  var child = createMovieClip(name);
+  child.parent = this;
+  child._swoofDepth = depth | 0;
+  child._swoofDraws = [];
+  if (!this._swoofChildren) this._swoofChildren = Object.create(null);
+  this._swoofChildren[depth | 0] = child;
+  this[name] = child;
+  _syncDynamicMovieClip(child);
+  return child;
+}
+
+function _setClipMask(mc, mask) {
+  mc._swoofMask = mask || null;
+  if (mc._swoofDisplayDepth == null || typeof displayList === 'undefined' || !displayList) return;
+  var entry = displayList[mc._swoofDisplayDepth];
+  if (!entry) return;
+  if (mask && mask._swoofCharacterId != null) {
+    entry.maskCharacterId = mask._swoofCharacterId | 0;
+    entry.maskMatrix = _clipMatrix(mask);
+  } else {
+    delete entry.maskCharacterId; delete entry.maskMatrix;
+  }
+}
+
+function _swapClipDepths(mc, other) {
+  if (!mc || mc._swoofDepth == null) return;
+  var parent = mc.parent, oldDepth = mc._swoofDepth | 0;
+  var newDepth = typeof other === 'number' ? (other | 0) : other && (other._swoofDepth | 0);
+  if (newDepth == null || oldDepth === newDepth) return;
+  var sibling = parent && parent._swoofChildren && parent._swoofChildren[newDepth];
+  var baseDepth = ((parent && parent._swoofDepth) | 0) * 1000;
+  if (!sibling && mc._swoofDisplayDepth != null && typeof displayList !== 'undefined' && displayList) {
+    var occupying = displayList[baseDepth + newDepth];
+    if (occupying && occupying._clip !== mc) {
+      sibling = occupying._clip || null;
+      if (sibling && sibling._swoofDisplayDepth == null) sibling._swoofDisplayDepth = baseDepth + newDepth;
+      if (sibling && sibling._swoofDepth == null) sibling._swoofDepth = newDepth;
+    }
+  }
+  if (parent && parent._swoofChildren) {
+    delete parent._swoofChildren[oldDepth];
+    if (sibling && sibling !== mc) {
+      sibling._swoofDepth = oldDepth;
+      parent._swoofChildren[oldDepth] = sibling;
+    }
+    mc._swoofDepth = newDepth;
+    parent._swoofChildren[newDepth] = mc;
+  }
+  function moveEntry(clip, depth) {
+    if (clip._swoofDisplayDepth == null || typeof displayList === 'undefined' || !displayList) return;
+    var oldKey = clip._swoofDisplayDepth;
+    var newKey = ((parent && parent._swoofDepth) | 0) * 1000 + depth;
+    var value = displayList[oldKey];
+    if (value) { delete displayList[oldKey]; displayList[newKey] = value; }
+    clip._swoofDisplayDepth = newKey;
+  }
+  moveEntry(mc, newDepth);
+  if (sibling && sibling !== mc) moveEntry(sibling, oldDepth);
+}
+
 function createMovieClip(name) {
   var raw = {
     name: name || '',
@@ -1714,6 +1903,13 @@ function createMovieClip(name) {
     parent: null,
     _swoofDepth: 0,
     _swoofChildren: Object.create(null),
+    beginFill: _mcBeginFill,
+    lineStyle: _mcLineStyle,
+    moveTo: _mcMoveTo,
+    lineTo: _mcLineTo,
+    curveTo: _mcCurveTo,
+    endFill: _mcEndFill,
+    clear: _mcClear,
     gotoAndPlay: function (f) {
       var s = _spriteHead(this);
       if (!s) return;
@@ -1762,16 +1958,9 @@ function createMovieClip(name) {
     },
     removeMovieClip: function () { _removeMovieClipImpl(this); },
     swapDepths: function (other) {
-      var d = this._swoofDepth | 0;
-      if (typeof other === 'number') {
-        this._swoofDepth = other | 0;
-        return;
-      }
-      if (!other) return;
-      var od = other._swoofDepth | 0;
-      this._swoofDepth = od;
-      other._swoofDepth = d;
+      _swapClipDepths(this, other);
     },
+    setMask: function (mask) { _setClipMask(this, mask); },
     getDepth: function () { return this._swoofDepth | 0; },
     hitTest: function (a, b, c) { return _hitTestImpl(this, a, b, c); },
     getBytesLoaded: function () { return 1; },
@@ -1807,15 +1996,7 @@ function createMovieClip(name) {
     },
     // Flash: createEmptyMovieClip(instanceName, depth). Some games pass (depth, name).
     createEmptyMovieClip: function (a, b) {
-      var n = a, d = b;
-      if (typeof a === 'number' && typeof b === 'string') { n = b; d = a; }
-      var child = createMovieClip(String(n));
-      child.parent = this;
-      child._swoofDepth = d | 0;
-      this[n] = child;
-      if (!this._swoofChildren) this._swoofChildren = Object.create(null);
-      this._swoofChildren[d | 0] = child;
-      return child;
+      return _mcCreateEmptyMovieClip.call(this, a, b);
     },
   };
   // Vivify missing lowercase children so root.game.ennemies works without display-list
@@ -1870,7 +2051,10 @@ function _member(obj, prop) {
     if (Object.prototype.hasOwnProperty.call(obj, prop)) return obj[prop];
     return obj[prop];
   }
-  if (Object.prototype.hasOwnProperty.call(obj, prop) || prop in obj) {
+  // AVM1 frequently reads properties from strings and numbers. Box primitives
+  // before the in-operator check, which otherwise throws for primitives.
+  var boxed = Object(obj);
+  if (Object.prototype.hasOwnProperty.call(boxed, prop) || prop in boxed) {
     var cur = obj[prop];
     if (cur !== undefined && cur !== null) return cur;
   }
@@ -1886,8 +2070,10 @@ function _member(obj, prop) {
   return undefined;
 }
 
-function _setMember(obj, prop, val) {
+function _setMember(obj, prop, val, scope) {
   prop = _normProp(prop);
+  // AVM1 uses an empty target path to mean the current clip in several SWFs.
+  if (obj === '') obj = scope;
   if (obj == null) return val;
   obj[prop] = val;
   return val;
@@ -1902,7 +2088,8 @@ function seedClipProps(mc, props) {
       mc[p] = CLIP_DEFAULTS[p];
     } else if (typeof p === 'string' && p.indexOf('on') === 0) {
       mc[p] = undefined;
-    } else if (typeof p === 'string' && _canVivify(p)) {
+    } else if (typeof p === 'string' && (_canVivify(p) ||
+        (/^[A-Z][A-Za-z0-9_$]*$/.test(p) && !Object.prototype.hasOwnProperty.call(globals, p)))) {
       var child = createMovieClip(p);
       child.parent = mc;
       mc[p] = child;
@@ -1917,7 +2104,7 @@ var root = createMovieClip('root');
 if (typeof __swoof_root !== 'undefined' && __swoof_root) {
   // Preserve host timeline hooks on the proxied clip
   var _host = __swoof_root;
-  ['play', 'stop', 'gotoAndPlay', 'gotoAndStop'].forEach(function (k) {
+  ['play', 'stop', 'gotoAndPlay', 'gotoAndStop', 'nextFrame', 'prevFrame'].forEach(function (k) {
     if (typeof _host[k] === 'function') root[k] = _host[k].bind(_host);
   });
   for (var _hk in _host) {
@@ -2113,7 +2300,7 @@ function runClipScript(mc, fn) {
   try {
     fn.call(mc || root);
   } catch (err) {
-    if (_enterFrameErrorCount < 8) console.warn('swoof: script error', err && err.message ? err.message : err);
+    if (_enterFrameErrorCount < 8) console.warn('swoof: script error', err);
     _enterFrameErrorCount++;
   }
 }
@@ -2159,6 +2346,8 @@ function _own(obj, name) {
 function _scope(name) {
   if (typeof name !== 'string') return name;
   name = _normProp(name);
+  if (name === 'this') return this;
+  if (name === 'globals' || name === '_global') return globals;
   // Dotted package / class paths: mx.core.UIObject → globals.mx.core.UIObject
   if (name.indexOf('.') >= 0) {
     var parts = name.split('.');
@@ -2171,6 +2360,14 @@ function _scope(name) {
   }
   if (name === 'mx' || name === 'flash') return _pkg(name);
   var v;
+  // Resolve already-registered global package namespaces before reading from a
+  // MovieClip proxy. Its get trap auto-creates unknown lowercase names as clip
+  // children, which otherwise shadows globals.com (and similar namespaces).
+  if (!Object.prototype.hasOwnProperty.call(this || {}, name) &&
+      Object.prototype.hasOwnProperty.call(globals, name) &&
+      globals[name] && typeof globals[name] === 'object') {
+    return globals[name];
+  }
   if (this) {
     v = this[name];
     if (typeof v === 'function') return v;

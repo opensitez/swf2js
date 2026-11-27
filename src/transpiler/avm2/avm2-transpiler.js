@@ -284,8 +284,12 @@ export function transpileAvm2(abcData, diagnostics, opts = {}) {
     const hasSuper = Boolean(superRaw && superRaw !== 'Object');
     // Resolve via _getlex so flash.utils.ByteArray / swflib builtins work even when
     // the bare identifier is not a lexical binding (ReferenceError on `extends ByteArray`).
+    const nativeSuperNames = new Set(['Sprite', 'MovieClip', 'Shape', 'Bitmap', 'DisplayObject',
+      'DisplayObjectContainer', 'EventDispatcher', 'ByteArray', 'Point', 'Rectangle', 'Matrix', 'TextField']);
     const extendsClause = hasSuper
-      ? ` extends (_getlex(${JSON.stringify(superRaw)}) || Object)`
+      ? nativeSuperNames.has(superRaw)
+        ? ` extends ${superRaw}`
+        : ` extends (_getlex(${JSON.stringify(superRaw)}) || Object)`
       : '';
 
     const classLines = [];
@@ -309,7 +313,13 @@ export function transpileAvm2(abcData, diagnostics, opts = {}) {
     for (const trait of cls.traits) {
       if (trait.kind === 0 || trait.kind === 6) {
         const rawName = cp.multinames[trait.nameIndex]?.localName || `_trait${trait.nameIndex}`;
-        staticSlots.push(`${className}${_propAccess(rawName)} = undefined;`);
+        // JavaScript function/class constructors have a built-in, read-only
+        // `name` property. In ActionScript, `name` is an ordinary static trait
+        // (Strike Force Heroes uses SD.name for the player name), so replace
+        // the configurable JS descriptor with a writable AS3 field.
+        staticSlots.push(rawName === 'name'
+          ? `Object.defineProperty(${className}, "name", { value: undefined, writable: true, configurable: true });`
+          : `${className}${_propAccess(rawName)} = undefined;`);
       } else {
         emitTrait(trait, true, methodLines, abc, cp, emitBody, false);
       }
@@ -455,6 +465,7 @@ class Avm2Context {
         headerLines.push(`super();`);
         this._emittedSuper = true;
         for (const s of this.instanceSlots) headerLines.push(s);
+        headerLines.push(`if (typeof globalThis.__swoof_bindAs3SymbolInstance === 'function') globalThis.__swoof_bindAs3SymbolInstance(this);`);
       } else {
         // AS3 allows reading/writing slots before constructsuper; ES6 does not.
         // Buffer pre-super `this` ops on `_pre`, then assign onto `this` after super().
@@ -477,6 +488,15 @@ class Avm2Context {
       const stackVars = Array.from({ length: maxSpill }, (_, k) => `_s${k}`);
       headerLines.push(`var ${stackVars.join(', ')};`);
     }
+
+    // A synchronous AVM2 handler cannot yield to the browser while running.
+    // Bound basic-block visits so malformed or non-terminating loops return
+    // control instead of locking the tab indefinitely.
+    headerLines.push(
+      `var _avm2Budget = 100000;`,
+      `function _avm2CheckBudget() { if (--_avm2Budget < 0) throw new Error('AVM2 execution limit exceeded'); }`
+    );
+    for (const block of blocks) block.stmts.unshift('_avm2CheckBudget();');
 
     const structuredLines = structureCfg(blocks, blocks[0]?.id);
     return [...headerLines, ...structuredLines].join('\n');
@@ -1218,6 +1238,10 @@ class Avm2Context {
           if (this._usePreSuper) {
             this.lines.push(`for (var _pk in _pre) { this[_pk] = _pre[_pk]; }`);
           }
+          // Flash attaches a linked symbol's frame children before its AS3
+          // constructor body accesses them. The callback maps this class name
+          // back to its SymbolClass character and binds those child instances.
+          this.lines.push(`if (typeof globalThis.__swoof_bindAs3SymbolInstance === 'function') globalThis.__swoof_bindAs3SymbolInstance(this);`);
         }
         return false;
       }

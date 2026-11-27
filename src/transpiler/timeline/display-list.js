@@ -3,7 +3,7 @@
  */
 
 import { decodeTag } from '../../decoder/tag-decoder.js';
-import { decodeShape } from '../../decoder/shape-decoder.js';
+import { decodeShape, decodeMorphShape } from '../../decoder/shape-decoder.js';
 import { decodeButton } from '../../decoder/button-decoder.js';
 import { BitReader } from '../../parser/bit-reader.js';
 
@@ -46,13 +46,23 @@ import { BitReader } from '../../parser/bit-reader.js';
  */
 export function buildDisplayList(tags, symbolTable, diagnostics = null) {
   const frames = buildFramesFromTags(tags);
+  const sceneTag = (tags || []).find((tag) => tag && tag.type === 'SceneAndFrameLabels');
+  const rawScenes = sceneTag?.scenes?.length ? sceneTag.scenes : [{ offset: 0, name: 'Scene 1' }];
+  const scenes = rawScenes.map((scene, index) => ({
+    name: scene.name || `Scene ${index + 1}`,
+    offset: scene.offset | 0,
+    numFrames: Math.max(0, (rawScenes[index + 1]?.offset ?? frames.length) - (scene.offset | 0)),
+  }));
+  for (const label of sceneTag?.labels || []) {
+    if (frames[label.frame | 0]) frames[label.frame | 0].label = label.name;
+  }
   /** @type {Record<string, CharacterInfo>} */
   const characters = {};
 
   for (const id of symbolTable.ids()) {
     const char = symbolTable.get(id);
     if (!char) continue;
-    characters[String(id)] = characterInfoFromDefine(char, diagnostics);
+    characters[String(id)] = characterInfoFromDefine(char, diagnostics, symbolTable);
   }
 
   // Ensure every PlaceObject characterId has an entry (even if define missing)
@@ -85,7 +95,7 @@ export function buildDisplayList(tags, symbolTable, diagnostics = null) {
     }
   }
 
-  return { frames, characters };
+  return { frames, characters, scenes };
 }
 
 /**
@@ -237,6 +247,10 @@ function serializePlace(tag) {
       ty: num(tag.matrix.ty, 0),
     };
   }
+  for (const key of ['ratio', 'clipDepth', 'blendMode', 'visible']) {
+    if (tag[key] != null) p[key] = tag[key];
+  }
+  if (tag.colorTransform) p.colorTransform = { ...tag.colorTransform };
   return p;
 }
 
@@ -245,7 +259,7 @@ function serializePlace(tag) {
  * @param {object|null} diagnostics
  * @returns {CharacterInfo}
  */
-function characterInfoFromDefine(char, diagnostics) {
+function characterInfoFromDefine(char, diagnostics, symbolTable) {
   switch (char.type) {
     case 'Bitmap':
       return { type: 'bitmap', assetId: char.characterId | 0 };
@@ -271,13 +285,20 @@ function characterInfoFromDefine(char, diagnostics) {
         };
       }
     }
-    case 'MorphShape':
-      // Morph ratio not wired yet — skip geometry
-      return {
-        type: 'shape',
-        bounds: boundsToPixels(char.bounds),
-        draws: [],
-      };
+    case 'MorphShape': {
+      try {
+        const morph = decodeMorphShape(char.rawData, char.version || 1);
+        return {
+          type: 'shape',
+          bounds: boundsToPixels(morph.startBounds),
+          morph: { startDraws: morph.startDraws, endDraws: morph.endDraws },
+          draws: morph.startDraws,
+        };
+      } catch (err) {
+        diagnostics?.warn?.(`MorphShape ${char.characterId} decode failed: ${err.message}`, 'transpile', { characterId: char.characterId });
+        return { type: 'shape', bounds: boundsToPixels(char.bounds), draws: [] };
+      }
+    }
     case 'Sprite': {
       const decoded = (char.tags || []).map((raw) => {
         try {
@@ -303,6 +324,16 @@ function characterInfoFromDefine(char, diagnostics) {
         const btn = decodeButton(char.rawData, char.version || 2);
         return {
           type: 'button',
+          buttonStates: Object.fromEntries(['up', 'over', 'down', 'hit'].map((state) => [state,
+            btn[state] ? {
+              characterId: btn[state].characterId,
+              depth: btn[state].depth,
+              matrix: {
+                a: num(btn[state].matrix?.a, 1), b: num(btn[state].matrix?.b, 0),
+                c: num(btn[state].matrix?.c, 0), d: num(btn[state].matrix?.d, 1),
+                tx: num(btn[state].matrix?.tx, 0), ty: num(btn[state].matrix?.ty, 0),
+              },
+            } : null])),
           buttonUp: btn.up
             ? {
                 characterId: btn.up.characterId,
@@ -327,13 +358,36 @@ function characterInfoFromDefine(char, diagnostics) {
       }
     }
     case 'Text':
+      const textRuns = (char.records || []).map((record) => {
+        const font = symbolTable?.get?.(record.fontId);
+        const value = (record.glyphs || []).map((glyph) => {
+          const code = font?.codes?.[glyph.glyphIndex];
+          const cp = code == null ? glyph.glyphIndex : code;
+          try { return String.fromCodePoint(cp); } catch (_) { return '\uFFFD'; }
+        }).join('');
+        return {
+          text: value,
+          x: (record.x || 0) / 20,
+          y: (record.y || 0) / 20,
+          font: font?.name || 'Arial',
+          fontSize: Math.max(1, (record.fontHeight || 240) / 20),
+          color: record.color || '#000000',
+        };
+      });
+      const plainText = textRuns.map((run) => run.text).join('');
+      const firstRun = textRuns.find((run) => run.text) || textRuns[0] || { fontSize: 12, color: '#000000' };
+      const textBounds = boundsToPixels(char.bounds) || { x: 0, y: 0, w: 80, h: 16 };
+      const richText = textRuns.map((run) => `<span style="position:absolute;left:${run.x - textBounds.x}px;top:${run.y - textBounds.y}px;white-space:pre;font-family:&quot;${escapeTextHtml(run.font)}&quot;;font-size:${run.fontSize}px;color:${escapeTextHtml(run.color)}">${escapeTextHtml(run.text)}</span>`).join('');
       return {
         type: 'text',
         kind: 'static',
-        bounds: boundsToPixels(char.bounds) || { x: 0, y: 0, w: 80, h: 16 },
-        color: '#e8e8e8',
-        text: '',
-        fontSize: 12,
+        bounds: textBounds,
+        matrix: char.matrix || undefined,
+        color: firstRun.color,
+        text: plainText,
+        html: !!richText,
+        htmlText: richText,
+        fontSize: firstRun.fontSize,
         readOnly: true,
         editable: false,
       };
@@ -384,6 +438,11 @@ function colorForId(id) {
   const g = 80 + ((n >> 8) & 0x7f);
   const b = 80 + ((n >> 16) & 0x7f);
   return `#${[r, g, b].map((v) => v.toString(16).padStart(2, '0')).join('')}`;
+}
+
+function escapeTextHtml(value) {
+  return String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
 /**

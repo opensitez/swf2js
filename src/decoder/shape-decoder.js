@@ -44,6 +44,145 @@ export function decodeShape(rawData, version = 1) {
   return { bounds, draws: buildDrawList(parsed, evenOdd), evenOdd };
 }
 
+/** Decode the paired geometry and styles stored by DefineMorphShape/2. */
+export function decodeMorphShape(rawData, version = 1) {
+  const r = new BitReader(rawData);
+  const characterId = r.readUI16();
+  const startBounds = r.readRect();
+  r.align();
+  const endBounds = r.readRect();
+  r.align();
+  if (version >= 2) {
+    r.readRect(); r.align(); r.readRect(); r.align();
+    r.readUB(6); r.readUB(1); r.readUB(1);
+  }
+  const offset = r.readUI32();
+  const endEdgesPos = r.bytePos + offset;
+  if (endEdgesPos > rawData.length || endEdgesPos < r.bytePos) throw new Error('Invalid morph EndEdges offset');
+
+  const startFills = [], endFills = [];
+  const fillCount = readStyleCount(r);
+  for (let i = 0; i < fillCount; i++) {
+    const pair = readMorphFillStyle(r);
+    startFills.push(pair.start); endFills.push(pair.end);
+  }
+  const startLines = [], endLines = [];
+  const lineCount = readStyleCount(r);
+  for (let i = 0; i < lineCount; i++) {
+    const pair = readMorphLineStyle(r, version >= 2);
+    startLines.push(pair.start); endLines.push(pair.end);
+  }
+
+  const startRecords = readMorphEdges(r, false);
+  if (r.bytePos > endEdgesPos) throw new Error('Morph StartEdges crossed EndEdges offset');
+  r.seek(endEdgesPos);
+  const endRecords = readMorphEdges(r, true);
+  if (startRecords.edges.length !== endRecords.edges.length) {
+    throw new Error(`Morph edge count mismatch (${startRecords.edges.length}/${endRecords.edges.length})`);
+  }
+
+  const start = parsedMorphDraws(startRecords, startFills, startLines);
+  const end = parsedMorphDraws({ ...endRecords, styles: startRecords.styles }, endFills, endLines);
+  return { characterId, version, startBounds, endBounds, startDraws: start, endDraws: end };
+}
+
+function readStyleCount(r) {
+  let count = r.readUI8();
+  if (count === 0xff) count = r.readUI16();
+  return count;
+}
+
+function readMorphFillStyle(r) {
+  const type = r.readUI8();
+  if (type === 0) {
+    const a = colorToCss(r.readRGBA()), b = colorToCss(r.readRGBA());
+    return { start: { type: 'solid', color: a }, end: { type: 'solid', color: b } };
+  }
+  if (type === 0x10 || type === 0x12) {
+    const startMatrix = r.readMatrix(), endMatrix = r.readMatrix();
+    const n = r.readUI8(), startStops = [], endStops = [];
+    for (let i = 0; i < n; i++) {
+      startStops.push({ ratio: r.readUI8(), color: colorToCss(r.readRGBA()) });
+      endStops.push({ ratio: r.readUI8(), color: colorToCss(r.readRGBA()) });
+    }
+    return {
+      start: { type: type === 0x10 ? 'linear' : 'radial', matrix: startMatrix, stops: startStops },
+      end: { type: type === 0x10 ? 'linear' : 'radial', matrix: endMatrix, stops: endStops },
+    };
+  }
+  if (type >= 0x40 && type <= 0x43) {
+    const bitmapId = r.readUI16(), startMatrix = r.readMatrix(), endMatrix = r.readMatrix();
+    const base = { type: 'bitmap', bitmapId, repeat: type === 0x40 || type === 0x42, smoothed: type === 0x40 || type === 0x41 };
+    return { start: { ...base, matrix: startMatrix }, end: { ...base, matrix: endMatrix } };
+  }
+  throw new Error(`Unsupported morph fill style ${type}`);
+}
+
+function readMorphLineStyle(r, v2) {
+  const startWidth = r.readUI16(), endWidth = r.readUI16();
+  if (v2) {
+    const startCap = r.readUB(2), join = r.readUB(2), hasFill = r.readUB(1);
+    r.readUB(1); r.readUB(1); r.readUB(1); r.readUB(5);
+    const noClose = !!r.readUB(1), endCap = r.readUB(2);
+    if (join === 2) r.readUI16();
+    r.align();
+    if (hasFill) {
+      const fill = readMorphFillStyle(r);
+      return {
+        start: { width: startWidth, color: fill.start.color || '#000000', noClose, startCap, endCap },
+        end: { width: endWidth, color: fill.end.color || '#000000', noClose, startCap, endCap },
+      };
+    }
+    return { start: { width: startWidth, color: colorToCss(r.readRGBA()), noClose }, end: { width: endWidth, color: colorToCss(r.readRGBA()), noClose } };
+  }
+  return { start: { width: startWidth, color: colorToCss(r.readRGBA()) }, end: { width: endWidth, color: colorToCss(r.readRGBA()) } };
+}
+
+function readMorphEdges(r, endShape) {
+  let fillBits = r.readUB(4), lineBits = r.readUB(4);
+  let x = 0, y = 0, fill0 = 0, fill1 = 0, line = 0;
+  const edges = [], styles = [];
+  while (!r.eof) {
+    const type = r.readUB(1);
+    if (!type) {
+      const newStyles = r.readUB(1), hasLine = r.readUB(1), hasFill1 = r.readUB(1), hasFill0 = r.readUB(1), hasMove = r.readUB(1);
+      if (!(newStyles || hasLine || hasFill1 || hasFill0 || hasMove)) break;
+      if (hasMove) { const bits = r.readUB(5); x = r.readSB(bits); y = r.readSB(bits); }
+      if (hasFill0) { const value = r.readUB(fillBits); if (!endShape) fill0 = value; }
+      if (hasFill1) { const value = r.readUB(fillBits); if (!endShape) fill1 = value; }
+      if (hasLine) { const value = r.readUB(lineBits); if (!endShape) line = value; }
+      if (newStyles) throw new Error('NewStyles is invalid in morph edge records');
+      continue;
+    }
+    const straight = r.readUB(1), bits = r.readUB(4) + 2;
+    let edge;
+    if (straight) {
+      const general = r.readUB(1); let dx = 0, dy = 0;
+      if (general) { dx = r.readSB(bits); dy = r.readSB(bits); }
+      else if (r.readUB(1)) dy = r.readSB(bits); else dx = r.readSB(bits);
+      edge = { x0: x, y0: y, x1: x + dx, y1: y + dy }; x += dx; y += dy;
+    } else {
+      const cdx = r.readSB(bits), cdy = r.readSB(bits), adx = r.readSB(bits), ady = r.readSB(bits);
+      const cx = x + cdx, cy = y + cdy, x1 = cx + adx, y1 = cy + ady;
+      edge = { x0: x, y0: y, cx, cy, x1, y1 }; x = x1; y = y1;
+    }
+    edges.push(edge); styles.push({ fill0, fill1, line });
+  }
+  r.align();
+  return { edges, styles };
+}
+
+function parsedMorphDraws(records, fills, lines) {
+  const fillEdges = [], strokes = [];
+  for (let i = 0; i < records.edges.length; i++) {
+    const edge = records.edges[i], style = records.styles[i] || {};
+    if (style.fill1) fillEdges.push({ style: style.fill1, edge });
+    if (style.fill0) fillEdges.push({ style: style.fill0, edge: reverseEdge(edge) });
+    if (style.line) strokes.push({ style: style.line, edge });
+  }
+  return buildDrawList({ fillStyles: fills, lineStyles: lines, fills: fillEdges, strokes }, false);
+}
+
 /**
  * @param {BitReader} r
  * @param {number} version
