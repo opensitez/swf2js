@@ -8,14 +8,21 @@ It parses the binary SWF format, decodes tags (shapes, timelines, sounds, fonts)
 
 ## Install and run
 
-Install Node.js 20 or later with npm. From the `swoof` project directory, install the locked dependencies and check the CLI.
+Install Node.js 20 or later. Run the published CLI without installing it globally:
+
+```bash
+npx swf2js --help
+npx swf2js -o out "path/to/game.swf"
+```
+
+To run from a source checkout, install the locked dependencies and check the CLI:
 
 ```bash
 npm ci
 npm start -- --help
 ```
 
-Convert a bundled SWF to try the full workflow.
+Convert a demo SWF from the source checkout to try the full workflow:
 
 ```bash
 npm start -- -o out demos/neon-grid.swf
@@ -23,7 +30,7 @@ npm start -- -o out demos/neon-grid.swf
 
 Open `out/neon-grid/index.html` in a browser. Click a square to make your move. The computer takes the next turn.
 
-To convert your own movie, run `npm start -- -o out "path/to/game.swf"` and open `out/game/index.html`. If you omit `-o`, Swoof creates the output folder next to the source SWF.
+To convert your own movie from the source checkout, run `npm start -- -o out "path/to/game.swf"` and open `out/game/index.html`. If you omit `-o`, Swoof creates the output folder next to the source SWF.
 
 To test over HTTP, serve the output directory with Python 3 and open `http://127.0.0.1:8000/neon-grid/`.
 
@@ -33,7 +40,7 @@ python3 -m http.server 8000 --bind 127.0.0.1 --directory out
 
 ## Test with the provided demos
 
-Run this command from the project directory to convert all seven demo SWFs with your current Swoof checkout.
+The demo SWFs are included in the source checkout, but not in the published npm package. Run this command from the project directory to convert all seven demos.
 
 ```bash
 npm start -- -o out/demos demos/*.swf
@@ -57,13 +64,13 @@ Open `out/demos/<folder>/index.html` for each demo. Click inside the game before
 
 **swoof** is available under a dual-licensing model:
 
-* **Open Source (GPL):** Licensed under the [GNU General Public License v3.0](./LICENSE-GPL) (or specify your exact GPL version). Anyone may use, modify, and distribute the software under the terms and copyleft obligations of the GPL.
-* **Commercial License:** For organizations or projects that want to use or integrate **swoof** without GPL obligations, a separate commercial license is available upon Request
+* **Open Source:** Licensed under the [GNU General Public License v3.0](./LICENSE-GPL) (`GPL-3.0-only`).
+* **Commercial License:** For proprietary use without GPL obligations, contact the project maintainer to discuss a commercial license.
 
 ## Usage
 
 ```bash
-node src/cli.js [options] <file.swf> [file.swf ...]
+npx swf2js [options] <file.swf> [file.swf ...]
 ```
 
 | Option | Description |

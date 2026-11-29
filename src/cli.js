@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * swoof — SWF-to-browser transpiler CLI
- * Usage: swoof [options] <file.swf> ...
+ * Usage: swf2js [options] <file.swf> ...
  */
 
 import { readFileSync, globSync, existsSync, statSync } from 'fs';
@@ -237,12 +237,12 @@ function printUsage() {
 swoof ${VERSION} — SWF-to-browser transpiler
 
 Usage:
-  swoof [options] <file.swf> [file.swf ...]
-  swoof [options] <glob>            e.g. Swf/*.swf
+  swf2js [options] <file.swf> [file.swf ...]
+  swf2js [options] <glob>            e.g. Swf/*.swf
 
 By default each SWF writes a folder next to that file (same directory):
-  swoof games/aow2.swf     → games/aow2/index.html + bundle.js + assets/
-  swoof Swf/*.swf          → Swf/<name>/ for each match
+  swf2js demos/neon-grid.swf → demos/neon-grid/index.html + bundle.js + assets/
+  swf2js demos/*.swf         → demos/<name>/ for each match
 
 Options:
   --output-dir, -o <path>   Parent directory for output folders (default: beside each SWF)
@@ -262,11 +262,11 @@ Options:
   --help, -h                Print this help
 
 Examples:
-  swoof game.swf
-  swoof Swf/*.swf
-  swoof game.swf -o out/
-  swoof game.swf --companion-swf intro.swf=../shared/intro.swf
-  swoof game.swf --inspect
-  swoof game.swf --actionscript
+  swf2js demos/neon-grid.swf
+  swf2js demos/*.swf -o out/
+  swf2js demos/neon-grid.swf --inspect
+  swf2js demos/neon-grid.swf --actionscript
+
+Demo files are available in the source checkout and are not included in the npm package.
 `.trimStart());
 }

@@ -1,0 +1,11 @@
+.DS_Store
+spec
+doc
+swf
+archive
+node_modules
+demos/source
+.kiro
+demos/
+src/__tests__/
+vitest.integration.config.js
