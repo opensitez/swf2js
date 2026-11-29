@@ -1,5 +1,10 @@
+import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { parse } from '../parser/swf-parser.js';
+import { decode } from '../decoder/tag-decoder.js';
 import { SWFLIB_SOURCE } from '../runtime/index.js';
+import { transpileActionScript } from '../transpiler/actionscript.js';
 
 function context() {
   const draws = [];
@@ -32,6 +37,34 @@ function textField() {
 afterEach(() => vi.unstubAllGlobals());
 
 describe('TextField line layout', () => {
+  it('fits the plain LEFT autosize field created by the original Strike Force Heroes 2 DebugTracker', async () => {
+    const { doc, diagnostics } = await parse(readFileSync('Swf/strike-force-heroes-2.swf'));
+    const { tags } = decode(doc, diagnostics);
+    const { fullJs } = transpileActionScript(tags.filter(tag => tag.type === 'DoABC'), diagnostics,
+      { sharedAvm2Runtime: true, deferAvm2Initializers: true });
+    const { field, runtime } = runInNewContext(`${SWFLIB_SOURCE}\n${fullJs}
+      const tracker = new DebugTracker(new __swoof_swflib.builtins.Sprite(), false);
+      tracker.track({ damage: 123.45 }, 'damage');
+      ({ field: tracker.__avm2ns_5_abc_788d76dd_0_ns_83__list[0].text, runtime: __swoof_swflib });
+    `, { OffscreenCanvas: class { getContext() { return context(); } } });
+    expect(field.autoSize).toBe('left');
+    const draw = context();
+    const rectangles = [];
+    draw.rect = (...args) => rectangles.push(args);
+    field.text = 'damage: 123.45 points';
+    expect(field.width).toBeGreaterThan(100);
+    expect(field.width).toBe(field.textWidth);
+    expect(field.height).toBe(field.textHeight);
+    runtime.renderDisplayTree(draw, field);
+    expect(rectangles).toEqual([[0, 0, field.width, field.height]]);
+
+    field.text = '7';
+    expect(field.width).toBeLessThan(100);
+    field.autoSize = 'none';
+    expect(field.width).toBe(100);
+    expect(field.height).toBe(20);
+  });
+
   it('indexes source UTF-16 characters, preserves delimiters, and exposes empty lines before paint', () => {
     const { field } = textField();
     field.text = 'X😀\r\n\rZ\n';

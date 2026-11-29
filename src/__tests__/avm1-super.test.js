@@ -46,3 +46,25 @@ it('calls a preloaded superclass constructor and overridden method on the origin
   `)();
   expect(result).toEqual({ callsAfterExtends: 0, constructorsRun: 1, baseValue: 9, result: 13, prototype: true });
 });
+
+it('finds the parent constructor when legacy bytecode replaces the subclass prototype with a new parent object', () => {
+  const pushString = value => action(0x96, [0, ...string(value)]);
+  const pushZero = action(0x96, [7, 0, 0, 0, 0]);
+  const bytecode = Uint8Array.from([
+    ...defineSuperFunction('Child', superCall('', 0x17)),
+    ...pushString('Child'), 0x1c, ...pushString('prototype'),
+    ...pushZero, ...pushString('Parent'), 0x1c, ...pushString(''), 0x53, 0x4f,
+    ...pushString('child'), ...pushZero, ...pushString('Child'), 0x40, 0x1d,
+    0,
+  ]);
+  const transpiled = transpileAvm1(bytecode, new DiagnosticsCollector(), { swfVersion: 8 });
+  const result = new Function(`${AVM1_RUNTIME_STUB}
+    const receivers = [];
+    root.Parent = _avm1MarkBytecodeFunction(function Parent() { receivers.push(this); this.parentReady = true; });
+    root.Parent.prototype = Object.create(null);
+    (function () { ${transpiled} }).call(root);
+    return [receivers.length, receivers[0] === root.Child.prototype, receivers[1] === root.child,
+      Object.hasOwn(root.child, 'parentReady')];
+  `)();
+  expect(result).toEqual([2, true, true, true]);
+});

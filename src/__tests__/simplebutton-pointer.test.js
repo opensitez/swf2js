@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { SWFLIB_SOURCE } from '../runtime/index.js';
 
 function createHarness(pointerEvents) {
@@ -41,7 +41,7 @@ function createHarness(pointerEvents) {
     button.addEventListener(builtins.MouseEvent.MOUSE_UP, () => events.push('up'));
     button.addEventListener(builtins.MouseEvent.CLICK, () => events.push('click'));
     return {
-      canvas, stageWrap, body, canvasListeners, windowListeners, events, stage, builtins, button,
+      canvas, stageWrap, body, canvasListeners, windowListeners, events, stage, builtins, button, runtime,
       restore() {
         if (previousWindow) Object.defineProperty(globalThis, 'window', previousWindow);
         else delete globalThis.window;
@@ -733,13 +733,13 @@ describe('AS3 SimpleButton pointer input', () => {
       click(44, 14);
       click(52, 22); // Inside the stencil bounds but outside its triangle.
       click(21, 14); // Inside the button but outside the stencil bounds.
-      expect(hits).toEqual([button, target]);
+      expect(hits).toEqual([button, target, stage, stage]);
       shape.graphics.clear();
       shape.graphics.lineStyle(8, 0);
       shape.graphics.moveTo(0, 0);
       shape.graphics.lineTo(12, 0);
       click(27, 14);
-      expect(hits).toEqual([button, target]);
+      expect(hits).toEqual([button, target, stage, stage, stage]);
     } finally {
       harness.restore();
       if (oldPath === undefined) delete globalThis.Path2D;
@@ -768,7 +768,7 @@ describe('AS3 SimpleButton pointer input', () => {
         stage.addEventListener(type, (e) => seen.push([e.type, e.target, e.buttonDown, e.ctrlKey]));
       }
       canvasListeners.mousedown[0](event({ button: 1, buttons: 4 }));
-      windowListeners.mouseup[0](event({ button: 1, buttons: 0, clientX: 40 }));
+      windowListeners.mouseup[0](event({ button: 1, buttons: 0, clientX: 140 }));
       canvasListeners.mousedown[0](event({ button: 1, buttons: 4 }));
       windowListeners.mouseup[0](event({ button: 1, buttons: 0 }));
       canvasListeners.mousedown[0](event({ button: 2, buttons: 2, ctrlKey: true }));
@@ -788,6 +788,43 @@ describe('AS3 SimpleButton pointer input', () => {
       ]);
       expect(events).toEqual([]);
       expect(stage.focus).toBeNull();
+    } finally {
+      restore();
+    }
+  });
+
+  it('routes secondary presses, releases, and clicks over authored content and empty Stage', () => {
+    const { canvasListeners, windowListeners, stage, runtime, builtins, restore } = createHarness(true);
+    try {
+      const { MouseEvent, MovieClip } = builtins;
+      const authored = stage.addChild(new MovieClip());
+      authored.name = 'authored';
+      runtime.setCanvasHoverRouting(target => target === authored);
+      runtime.setCanvasTouchRouting((x, y, touch) => !touch && x >= 30 && x < 60 ? { target: authored } : null);
+      const seen = [];
+      for (const type of [MouseEvent.RIGHT_MOUSE_DOWN, MouseEvent.RIGHT_MOUSE_UP, MouseEvent.RIGHT_CLICK]) {
+        stage.addEventListener(type, e => seen.push([e.type, e.target === stage ? 'stage' : e.target.name]));
+      }
+      const press = x => canvasListeners.mousedown[0](event({ clientX: x, button: 2, buttons: 2 }));
+      const release = x => windowListeners.mouseup[0](event({ clientX: x, button: 2, buttons: 0 }));
+      press(40);
+      release(80);
+      press(40);
+      release(40);
+      press(80);
+      const menu = event({ clientX: 80, button: 2, buttons: 2 });
+      canvasListeners.contextmenu[0](menu);
+      release(80);
+      press(80);
+      release(100);
+
+      expect(seen).toEqual([
+        ['rightMouseDown', 'authored'], ['rightMouseUp', 'stage'],
+        ['rightMouseDown', 'authored'], ['rightMouseUp', 'authored'], ['rightClick', 'authored'],
+        ['rightMouseDown', 'stage'], ['rightMouseUp', 'stage'], ['rightClick', 'stage'],
+        ['rightMouseDown', 'stage'],
+      ]);
+      expect(menu.prevented).toBe(true);
     } finally {
       restore();
     }
@@ -837,20 +874,60 @@ describe('AS3 SimpleButton pointer input', () => {
     }
   });
 
-  it('bubbles vertical wheel deltas from the hit button in local coordinates', () => {
+  it('bubbles vertical wheel deltas from the hit button and targets Stage over empty space', () => {
     const { canvasListeners, stage, button, builtins, restore } = createHarness(true);
     try {
       button.x = 2;
       const wheel = [];
-      stage.addEventListener(builtins.MouseEvent.MOUSE_WHEEL, (e) => wheel.push(e));
+      stage.addEventListener(builtins.MouseEvent.MOUSE_WHEEL, (e) => {
+        wheel.push([e.target === button ? 'button' : e.target === stage ? 'stage' : 'other',
+          e.stageX, e.localX, e.delta, e.cancelable]);
+      });
       canvasListeners.wheel[0](event({ buttons: 0, deltaMode: 1, deltaY: -3 }));
       canvasListeners.wheel[0](event({ buttons: 0, deltaMode: 0, deltaY: 80 }));
       canvasListeners.wheel[0](event({ buttons: 0, deltaMode: 0, deltaY: 0, deltaX: 30 }));
       canvasListeners.wheel[0](event({ buttons: 0, deltaMode: 1, deltaY: 3, clientX: 40 }));
-      expect(wheel).toMatchObject([
-        { target: button, stageX: 5, localX: 3, delta: 3, cancelable: false },
-        { target: button, stageX: 5, localX: 3, delta: -2, cancelable: false },
+      canvasListeners.wheel[0](event({ buttons: 0, deltaMode: 1, deltaY: 3, clientX: 100 }));
+      expect(wheel).toEqual([
+        ['button', 5, 3, 3, false],
+        ['button', 5, 3, -2, false],
+        ['stage', 40, 40, -3, false],
       ]);
+    } finally {
+      restore();
+    }
+  });
+
+  it('routes wheel input through the authored pointer pick in display order', () => {
+    const { canvas, canvasListeners, stage, button, runtime, builtins, restore } = createHarness(true);
+    try {
+      const { MouseEvent, MovieClip } = builtins;
+      const authored = stage.addChild(new MovieClip());
+      Object.assign(authored, { x: 4, y: 8 });
+      authored.name = 'authored';
+      button.name = 'programmatic';
+      runtime.setCanvasHoverRouting(target => target === authored);
+      runtime.setCanvasTouchRouting((x, y, touch) => !touch && x < 30 ? { target: authored } : null);
+      const hits = [];
+      const record = e => hits.push([e.target.name, e.currentTarget === stage ? 'stage' : e.currentTarget.name,
+        e.localX, e.localY, e.delta]);
+      authored.addEventListener(MouseEvent.MOUSE_WHEEL, record);
+      stage.addEventListener(MouseEvent.MOUSE_WHEEL, record);
+      const wheel = x => canvasListeners.wheel[0](event({ clientX: x, clientY: 10, deltaMode: 1, deltaY: 2 }));
+      wheel(8);
+      runtime.setCanvasTimelineOrder((x, y, touch, target) => target === button);
+      wheel(8);
+      canvas._swoofAvm1Pointer = true;
+      const avm1Wheel = vi.fn();
+      canvas._swoofAvm1Wheel = avm1Wheel;
+      wheel(40);
+
+      expect(hits).toEqual([
+        ['programmatic', 'stage', 8, 10, -2],
+        ['authored', 'authored', 4, 2, -2],
+        ['authored', 'stage', 4, 2, -2],
+      ]);
+      expect(avm1Wheel).toHaveBeenCalledWith(expect.objectContaining({ clientX: 40 }), -2);
     } finally {
       restore();
     }

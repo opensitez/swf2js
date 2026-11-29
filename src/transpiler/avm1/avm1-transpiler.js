@@ -54,7 +54,7 @@ function decodeAvm1String(bytes) {
  * @param {string} [opts.label] - clip/script label for shape comments
  * @param {number} [opts.entryOffset=0] - initial PC within an action stream with a linked prefix
  * @param {boolean} [opts.timelineDeclarations=false] - declare top-level variables on the active movie clip
- * @param {boolean} [opts.spriteFrameScope=false] - retain a nested frame's clip for bare variable fallback in its functions
+ * @param {boolean} [opts.spriteFrameScope=false] - retain an authored frame's clip for bare variable fallback in its functions
  * @param {boolean} [opts.clipActionScope=false] - resolve clip handlers' variables through the clip and globals
  * @param {boolean} [opts.sharedAvm1Runtime=false] - use the shared player budget helper
  * @returns {string}
@@ -186,7 +186,7 @@ class Avm1Context {
       }
     }
     if (this._needsTargetBase) headerLines.push('var _avm1TargetBase = _avm1ClosureTargetBase(_capturedTargetBase, this);');
-    if (this._usesSetTarget && !this._inlineTry) headerLines.push('var _avm1Target = this;');
+    if (this._usesSetTarget && !this._inlineTry) headerLines.push(`var _avm1Target = ${this._targetBase()};`);
     if (!this._inlineTry && (this._hasWith || hasTry)) {
       headerLines.push(this._capturesWith ? 'var _avm1With = _capturedWith.slice();' : 'var _avm1With = [];');
     }
@@ -442,7 +442,16 @@ class Avm1Context {
         current = { id: insn.pc, insns: [], fallthroughId: null };
         rawBlocks.push(current);
       }
-      current.insns.push(insn);
+      const previous = current.insns.at(-1);
+      if ((insn.op === OP.Play || insn.op === OP.Stop) && previous?.nextPc === insn.pc &&
+          (previous.op === OP.GotoFrame || previous.op === OP.GotoLabel) && previous.seekPlayback == null) {
+        // Legacy navigation and its playback instruction run before the destination's actions.
+        current.insns[current.insns.length - 1] = {
+          ...previous, nextPc: insn.nextPc, seekPlayback: insn.op === OP.Play,
+        };
+      } else {
+        current.insns.push(insn);
+      }
       const endsBlock =
         insn.op === OP.Jump ||
         insn.op === OP.If ||
@@ -522,14 +531,14 @@ class Avm1Context {
       const lastIdx = raw.insns.length - 1;
       for (let k = 0; k < lastIdx; k++) {
         const insn = raw.insns[k];
-        this._execOp(insn.op, insn.data, insn.nextPc, insn.bodyBytes);
+        this._execOp(insn);
       }
 
       const last = raw.insns[lastIdx];
       let bb;
 
       if (last.op === OP.Return || last.op === OP.Throw) {
-        this._execOp(last.op, last.data, last.nextPc, last.bodyBytes);
+        this._execOp(last);
         bb = {
           id: bid,
           stmts: this.lines,
@@ -585,7 +594,7 @@ class Avm1Context {
           }
         }
       } else {
-        this._execOp(last.op, last.data, last.nextPc, last.bodyBytes);
+        this._execOp(last);
         const outDepth = this._spillStack();
         if (outDepth > maxSpill) maxSpill = outDepth;
         const nxt = raw.fallthroughId !== null && rawMap.has(raw.fallthroughId) ? raw.fallthroughId : null;
@@ -633,14 +642,9 @@ class Avm1Context {
   }
 
   /**
-   * Execute a single opcode. Returns the updated byte position (unchanged for fixed-length ops).
-   * @param {number} op
-   * @param {Uint8Array|null} data
-   * @param {number} pos
-   * @param {Uint8Array|null} [bodyBytes] - DefineFunction(2) body that follows the header
-   * @returns {number}
+   * Emit JavaScript for a decoded action.
    */
-  _execOp(op, data, pos, bodyBytes = null) {
+  _execOp({ op, data, nextPc: pos, bodyBytes = null, seekPlayback }) {
     switch (op) {
 
       // ---- Reserved action code ----
@@ -933,7 +937,7 @@ class Avm1Context {
       }
 
       // ---- Properties (numeric index) ----
-      // AS1: empty target path "" means the current clip (this)
+      // An empty path refers to the active timeline of the action.
       case OP.GetProperty: {
         const idx = this._pop();
         const target = this._pop();
@@ -945,7 +949,7 @@ class Avm1Context {
         const idx = this._pop();
         const target = this._pop();
         this._snapshotPendingValues();
-        this.lines.push(`_setProperty.call(${this._targetScope()}, ${target}, ${idx}, ${val});`);
+        this.lines.push(`_setProperty.call(${this._indexedPropertyTarget()}, ${target}, ${idx}, ${val});`);
         break;
       }
 
@@ -1100,9 +1104,10 @@ class Avm1Context {
         this.lines.push(`(globals.__soundPlayer || { stopAll() {} }).stopAll();`);
         break;
       case OP.GotoFrame: {
-        // SWF ActionGotoFrame is 0-based; AS gotoAndStop is 1-based.
-        const frame = data[0] | (data[1] << 8);
-        this.lines.push(`${this._timelineTarget()}gotoAndStop(${(frame | 0) + 1});`);
+        // SWF ActionGotoFrame is 0-based; ActionScript frame numbers are 1-based.
+        const frame = (data[0] | (data[1] << 8)) + 1;
+        const method = seekPlayback ? 'gotoAndPlay' : 'gotoAndStop';
+        this.lines.push(`${this._timelineTarget()}${method}(${frame});`);
         break;
       }
       case OP.GotoFrame2: {
@@ -1119,7 +1124,8 @@ class Avm1Context {
       case OP.GotoLabel: {
         let label = '';
         for (let j = 0; j < data.length && data[j] !== 0; j++) label += String.fromCharCode(data[j]);
-        this.lines.push(`${this._timelineTarget()}gotoAndStop(${JSON.stringify(label)});`);
+        const method = seekPlayback ? 'gotoAndPlay' : 'gotoAndStop';
+        this.lines.push(`${this._timelineTarget()}${method}(${JSON.stringify(label)});`);
         break;
       }
 
@@ -1664,6 +1670,14 @@ class Avm1Context {
     return this._formalNames || this._inheritedTargetBase ? '_avm1TargetBase' : 'this';
   }
 
+  _indexedPropertyTarget() {
+    if (this._usesSetTarget) return this._targetScope();
+    // A method's receiver can be an ordinary object. Relative paths still
+    // start from the timeline where its bytecode was defined.
+    if (this._formalNames) this._needsTargetBase = true;
+    return this._targetBase();
+  }
+
   _utilityCall(helper, args) {
     const target = this.sharedAvm1Runtime ? helper.name : `(${helper})`;
     return `${target}(${args.join(', ')})`;
@@ -1690,6 +1704,7 @@ class Avm1Context {
     if (this._isNumberBuiltin(lit)) return 'globals.Number';
     if (lit === 'Math' || this.nameSpellings && pathKeyword === 'math') return 'globals.Math';
     if (lit === 'Mouse' || this.nameSpellings && pathKeyword === 'mouse') return 'globals.Mouse';
+    if (lit === 'Key') return 'globals.Key';
     if (lit === 'Stage' || this.nameSpellings && pathKeyword === 'stage') return 'globals.Stage';
     // Player classes live on `globals` — bare `MovieClip` throws under strict when
     // swflib did not define a global binding (DepthManager patches MovieClip.prototype).
@@ -1853,13 +1868,14 @@ class Avm1Context {
    * @returns {string}
    */
   _emitGetProperty(target, idx) {
-    if (this._usesSetTarget) return `_getProperty.call(${this._targetScope()}, ${target}, ${idx})`;
-    const t = (target === '""' || target === "''") ? 'this' : target === '_root' ? 'root' : target;
+    const scope = this._indexedPropertyTarget();
+    if (this._usesSetTarget) return `_getProperty.call(${scope}, ${target}, ${idx})`;
+    const t = (target === '""' || target === "''") ? scope : target === '_root' ? 'root' : target;
     const prop = /^\d+$/.test(String(idx).trim()) ? PROP_INDEX[Number(idx)] : null;
-    if (prop && Number(idx) < 19 && (t === 'this' || t === 'root' || /^_r\d+$/.test(t))) {
+    if (prop && Number(idx) !== 13 && Number(idx) < 19 && (t === 'this' || t === 'root' || /^_r\d+$/.test(t))) {
       return `${t}.${prop}`;
     }
-    return `_getProperty.call(this, ${target}, ${idx})`;
+    return `_getProperty.call(${scope}, ${target}, ${idx})`;
   }
 
   /**

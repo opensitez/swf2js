@@ -304,7 +304,7 @@
       self._syncOwnerFromMatrix(field);
     };
   };
-  Transform.prototype._syncOwnerFromMatrix = function (field) {
+  Transform.prototype._syncOwnerFromMatrix = function (field, useLayoutScale) {
     var owner = this._owner, m = this._matrix;
     if (!owner || !m) return;
     if (field === 'tx' || field === 'ty') {
@@ -313,12 +313,21 @@
     }
     if (!field) { owner.x = m.tx; owner.y = m.ty; }
     var xAngle = Math.atan2(m.b, m.a), yAngle = Math.atan2(-m.c, m.d);
+    var scaleX = useLayoutScale ? 'scaleX' : displayScaleProperty(owner, 'scaleX');
+    var scaleY = useLayoutScale ? 'scaleY' : displayScaleProperty(owner, 'scaleY');
     this._affineParts = {
       rotation: owner.rotation = xAngle * 180 / Math.PI,
-      scaleX: owner.scaleX = Math.hypot(m.a, m.b),
-      scaleY: owner.scaleY = Math.hypot(m.c, m.d),
+      scaleX: owner[scaleX] = Math.hypot(m.a, m.b),
+      scaleY: owner[scaleY] = Math.hypot(m.c, m.d),
       skew: yAngle - xAngle,
     };
+  };
+  Transform.prototype._setMatrix = function (value, useLayoutScale) {
+    if (value != null) this.matrix3D = null;
+    this._matrix = value instanceof Matrix ? value : value ? new Matrix(value.a, value.b, value.c, value.d, value.tx, value.ty) : new Matrix();
+    this._matrixExplicit = true;
+    this._bindMatrix(this._matrix);
+    this._syncOwnerFromMatrix(null, useLayoutScale);
   };
   Object.defineProperty(Transform.prototype, 'matrix', {
     get: function () {
@@ -326,8 +335,8 @@
       var owner = this._owner, m = this._matrix;
       if (owner) {
         var rotation = +owner.rotation || 0;
-        var scaleX = owner.scaleX == null ? 1 : +owner.scaleX;
-        var scaleY = owner.scaleY == null ? 1 : +owner.scaleY;
+        var scaleX = readDisplayScale(owner, 'scaleX');
+        var scaleY = readDisplayScale(owner, 'scaleY');
         var parts = this._affineParts;
         if (!parts || parts.rotation !== rotation || parts.scaleX !== scaleX) {
           var xAngle = rotation * Math.PI / 180;
@@ -346,13 +355,7 @@
       }
       return m;
     },
-    set: function (value) {
-      if (value != null) this.matrix3D = null;
-      this._matrix = value instanceof Matrix ? value : value ? new Matrix(value.a, value.b, value.c, value.d, value.tx, value.ty) : new Matrix();
-      this._matrixExplicit = true;
-      this._bindMatrix(this._matrix);
-      this._syncOwnerFromMatrix();
-    },
+    set: function (value) { this._setMatrix(value, false); },
     configurable: true,
   });
   Object.defineProperty(Transform.prototype, 'colorTransform', {
@@ -1002,6 +1005,9 @@
   var TextFieldAutoSize = {
     NONE: 'none', LEFT: 'left', CENTER: 'center', RIGHT: 'right',
   };
+  var AntiAliasType = Object.freeze({ NORMAL: 'normal', ADVANCED: 'advanced' });
+  var GridFitType = Object.freeze({ NONE: 'none', PIXEL: 'pixel', SUBPIXEL: 'subpixel' });
+  var csmGridFitTypes = [GridFitType.NONE, GridFitType.PIXEL, GridFitType.SUBPIXEL];
   var BlendMode = {
     NORMAL: 'normal', LAYER: 'layer', MULTIPLY: 'multiply', SCREEN: 'screen',
     LIGHTEN: 'lighten', DARKEN: 'darken', ADD: 'add', SUBTRACT: 'subtract',
@@ -1009,6 +1015,24 @@
   };
 
   function EventDispatcher() { this._listeners = Object.create(null); }
+  var enterFrameReceivers = new Set();
+  var enterFrameSubscriptions = new WeakMap();
+  var directFrameEvents = new WeakSet();
+  var weakFrameReceivers = typeof WeakRef === 'function';
+  function unregisterEnterFrameReceiver(target) {
+    enterFrameReceivers.delete(enterFrameSubscriptions.get(target));
+    enterFrameSubscriptions.delete(target);
+  }
+  function hasDirectFrameListener(target, type) {
+    return target._listeners?.[type]?.some(function (listener) {
+      return !listener.useCapture && getEventListener(listener);
+    });
+  }
+  function dispatchDirectFrameEvent(target, type) {
+    var event = new Event(type);
+    directFrameEvents.add(event);
+    try { target.dispatchEvent(event); } catch (_) {}
+  }
   function getEventListener(item) {
     return item && item.weak ? (item.ref && item.ref.deref()) : item && item.fn;
   }
@@ -1031,6 +1055,11 @@
       : { fn: fn, useCapture: useCapture, priority: listenerPriority, order: EventDispatcher._listenerOrder++ };
     list.push(item);
     list.sort(function (a, b) { return b.priority - a.priority || a.order - b.order; });
+    if (type === Event.ENTER_FRAME && !useCapture && this instanceof DisplayObject && !enterFrameSubscriptions.has(this)) {
+      var receiver = weakFrameReceivers ? new WeakRef(this) : this;
+      enterFrameReceivers.add(receiver);
+      enterFrameSubscriptions.set(this, receiver);
+    }
   };
   EventDispatcher._listenerOrder = 0;
   EventDispatcher.prototype.removeEventListener = function (type, fn, useCapture) {
@@ -1040,6 +1069,7 @@
     for (var i = list.length - 1; i >= 0; i--) {
       if (!getEventListener(list[i]) || (getEventListener(list[i]) === fn && list[i].useCapture === useCapture)) list.splice(i, 1);
     }
+    if (type === Event.ENTER_FRAME && !hasDirectFrameListener(this, type)) unregisterEnterFrameReceiver(this);
   };
   EventDispatcher.prototype.dispatchEvent = function (e) {
     if (!e || !e.type) return true;
@@ -1059,7 +1089,8 @@
     e._propagationStopped = false;
     e._immediatePropagationStopped = false;
     var path = [];
-    var node = this.parent;
+    var direct = directFrameEvents.has(e);
+    var node = direct ? null : this.parent;
     while (node) { path.push(node); node = node.parent; }
 
     function invoke(target, capture, phase) {
@@ -1082,7 +1113,7 @@
       invoke(path[p], true, Event.CAPTURING_PHASE);
     }
     if (!e._propagationStopped) {
-      invoke(this, true, Event.AT_TARGET);
+      if (!direct) invoke(this, true, Event.AT_TARGET);
       if (!e._immediatePropagationStopped) invoke(this, false, Event.AT_TARGET);
     }
     if (e.bubbles && !e._propagationStopped) {
@@ -1390,16 +1421,17 @@
   // ---- display ----
   var displayMasks = new WeakMap();
   var displayMaskOwners = new WeakMap();
+  var detachedAuthoredMaskBases = new WeakMap();
   var authoredMaskSources = new WeakMap();
   var authoredSpriteSizing = new WeakSet();
 
   function DisplayObject() {
     EventDispatcher.call(this);
-    this.x = 0; this.y = 0; this.z = 0;
-    this.scaleX = 1; this.scaleY = 1; this.scaleZ = 1;
+    initializeDisplayGeometry(this);
+    this.z = 0;
+    this.scaleZ = 1;
     this.rotation = 0; this.rotationX = 0; this.rotationY = 0; this.rotationZ = 0;
-    this.visible = true;
-    this.width = 0; this.height = 0; this.name = '';
+    this.name = '';
     this.parent = null; this._stageOverride = null; this.filters = null;
     this._cacheAsBitmap = false;
     this.cacheAsBitmapMatrix = null;
@@ -1411,6 +1443,53 @@
   }
   DisplayObject.prototype = Object.create(EventDispatcher.prototype);
   DisplayObject.prototype.constructor = DisplayObject;
+  var displayGeometryDefaults = { x: 0, y: 0, scaleX: 1, scaleY: 1, width: 0, height: 0, visible: true };
+  var displayGeometrySlots = Object.create(null);
+  var displayGeometryDescriptors = new WeakMap();
+  function displayScaleProperty(object, name) {
+    var slot = displayGeometrySlots[name];
+    return Object.hasOwn(object, slot) ? slot : name;
+  }
+  function readDisplayScale(object, name) {
+    var value = object[displayScaleProperty(object, name)];
+    return value == null ? 1 : +value;
+  }
+  for (let [name, initial] of Object.entries(displayGeometryDefaults)) {
+    let slot = displayGeometrySlots[name] = Symbol(name);
+    Object.defineProperty(DisplayObject.prototype, name, {
+      enumerable: true, configurable: true,
+      get: function () {
+        if (Object.hasOwn(this, name)) return this[name];
+        return Object.hasOwn(this, slot) ? this[slot] : initial;
+      },
+      set: function (value) {
+        if (Object.hasOwn(this, name)) this[name] = value;
+        else this[slot] = value;
+      },
+    });
+  }
+  function initializeDisplayGeometry(object) {
+    var prototype = Object.getPrototypeOf(object);
+    var descriptors = displayGeometryDescriptors.get(prototype);
+    if (!descriptors) {
+      descriptors = Object.create(null);
+      for (var name of Object.keys(displayGeometryDefaults)) {
+        var owner = prototype;
+        while (owner && owner !== DisplayObject.prototype && !Object.hasOwn(owner, name)) {
+          owner = Object.getPrototypeOf(owner);
+        }
+        // A scripted accessor can depend on state initialized only after super().
+        // Seed its native value privately so it stays available through super.x, etc.
+        var overridden = owner && owner !== DisplayObject.prototype;
+        var key = overridden ? displayGeometrySlots[name] : name;
+        descriptors[key] = {
+          value: displayGeometryDefaults[name], writable: true, configurable: true, enumerable: !overridden,
+        };
+      }
+      displayGeometryDescriptors.set(prototype, descriptors);
+    }
+    Object.defineProperties(object, descriptors);
+  }
   Object.defineProperty(DisplayObject.prototype, 'alpha', {
     enumerable: true, configurable: true,
     get: function () { return this.transform?._colorTransform.alphaMultiplier ?? 1; },
@@ -1435,11 +1514,17 @@
       if (!value || typeof value !== 'object' || value === this) value = null;
       var previous = displayMasks.get(this);
       if (previous === value) return;
-      if (previous) displayMaskOwners.delete(previous);
+      if (previous) {
+        displayMaskOwners.delete(previous);
+        detachedAuthoredMaskBases.delete(previous);
+      }
       displayMasks.delete(this);
       if (value) {
         var previousOwner = displayMaskOwners.get(value);
-        if (previousOwner) displayMasks.delete(previousOwner);
+        if (previousOwner) {
+          displayMasks.delete(previousOwner);
+          detachedAuthoredMaskBases.delete(value);
+        }
         displayMasks.set(this, value);
         displayMaskOwners.set(value, this);
       }
@@ -1543,8 +1628,8 @@
     var matrix = node.transform?.matrix;
     if (matrix) return matrix;
     var rot = ((+node.rotation || 0) * Math.PI) / 180;
-    var sx = node.scaleX == null ? 1 : +node.scaleX;
-    var sy = node.scaleY == null ? 1 : +node.scaleY;
+    var sx = readDisplayScale(node, 'scaleX');
+    var sy = readDisplayScale(node, 'scaleY');
     return new Matrix(Math.cos(rot) * sx, Math.sin(rot) * sx,
       -Math.sin(rot) * sy, Math.cos(rot) * sy, +node.x || 0, +node.y || 0);
   }
@@ -1569,6 +1654,7 @@
     return localPointToStage(this, new Point(point.x, point.y), Number(point.z) || 0);
   };
   function localPointToStage(node, p, z) {
+    var avm1LocalMatrix = node?._swoofAvm1LocalMatrix;
     while (node) {
       var rect = node._scrollRect;
       if (rect) {
@@ -1593,7 +1679,7 @@
         p.y = (camera.focalLength * p.y + (center?.y || 0) * z) / distance;
         z = 0;
       }
-      var m = displayObjectMatrix(node);
+      var m = avm1LocalMatrix?.(node) || displayObjectMatrix(node);
       var x = p.x, y = p.y;
       p.x = m.a * x + m.c * y + m.tx;
       p.y = m.b * x + m.d * y + m.ty;
@@ -1605,6 +1691,7 @@
     p = p ? new Point(p.x, p.y) : new Point();
     var chain = [];
     var node = this;
+    var avm1LocalMatrix = node._swoofAvm1LocalMatrix;
     while (node) { chain.push(node); node = node.parent; }
     for (var i = chain.length - 1; i >= 0; i--) {
       node = chain[i];
@@ -1614,7 +1701,7 @@
         if (!local) return invalidPoint();
         p = local;
       } else {
-        var m = displayObjectMatrix(node);
+        var m = avm1LocalMatrix?.(node) || displayObjectMatrix(node);
         var det = m.a * m.d - m.b * m.c;
         var x = p.x - m.tx, y = p.y - m.ty;
         if (Math.abs(det) < 1e-12) return invalidPoint();
@@ -1673,10 +1760,20 @@
     this._children = [];
     this.mouseChildren = true;
   }
+  var indexedAuthoredChildren = new WeakMap();
+  function materializeIndexedAuthoredChildren(container) {
+    var materialize = indexedAuthoredChildren.get(container);
+    if (!materialize) return;
+    indexedAuthoredChildren.delete(container);
+    materialize();
+  }
   DisplayObjectContainer.prototype = Object.create(InteractiveObject.prototype);
   DisplayObjectContainer.prototype.constructor = DisplayObjectContainer;
   Object.defineProperty(DisplayObjectContainer.prototype, 'numChildren', {
-    get: function () { return this._children.length; },
+    get: function () {
+      materializeIndexedAuthoredChildren(this);
+      return this._children.length;
+    },
   });
   Object.defineProperty(DisplayObjectContainer.prototype, 'tabChildren', {
     get: function () { return this._tabChildren !== false; },
@@ -1716,7 +1813,7 @@
     var oldParent = c.parent;
     var oldIndex = oldParent === this ? this._children.indexOf(c) : -1;
     if (oldIndex >= 0) {
-      this.setChildIndex(c, Math.min(i, this._children.length - 1));
+      moveDisplayChildToIndex(this, c, oldIndex, Math.min(i, this._children.length - 1));
       return c;
     }
     if (oldParent && typeof oldParent.removeChild === 'function') oldParent.removeChild(c);
@@ -1724,6 +1821,7 @@
     if (c.parent && c.parent._children && c.parent._children.indexOf(c) >= 0) return c;
     if (isStageDescendant(c, this)) throw new Error('A display object cannot be added to its own subtree.');
     c.parent = this;
+    detachedAuthoredMaskBases.delete(c);
     this._children.splice(i, 0, c);
     try {
       if (typeof globalThis.__swoof_bindAs3SymbolInstance === 'function') globalThis.__swoof_bindAs3SymbolInstance(c);
@@ -1753,15 +1851,27 @@
     }
     i = this._children.indexOf(c);
     if (i >= 0) this._children.splice(i, 1);
-    if (c.parent === this) c.parent = null;
+    if (c.parent === this) {
+      // The assigned stencil can outlive its placement in the authored timeline.
+      if (c._swoofAs3TimelineAttached && displayMaskOwners.has(c)) {
+        var matrix = maskAncestorMatrix(this);
+        var determinant = matrix && matrix.a * matrix.d - matrix.b * matrix.c;
+        if (Number.isFinite(determinant) && determinant !== 0 && Number.isFinite(matrix.tx) && Number.isFinite(matrix.ty)) {
+          detachedAuthoredMaskBases.set(c, { matrix: matrix, inverse: matrix.clone().invert() });
+        }
+      }
+      c.parent = null;
+    }
     return c;
   };
   DisplayObjectContainer.prototype.removeChildAt = function (i) {
+    materializeIndexedAuthoredChildren(this);
     return this.removeChild(this._children[i | 0]);
   };
   DisplayObjectContainer.prototype.removeChildren = function (beginIndex, endIndex) {
     var begin = beginIndex | 0;
     var end = endIndex === undefined ? 0x7fffffff : endIndex | 0;
+    materializeIndexedAuthoredChildren(this);
     var length = this._children.length;
     if (begin > end || end !== 0x7fffffff && (begin < 0 || end >= length)) {
       throw new RangeError('Error #2006: The supplied index is out of bounds.');
@@ -1769,8 +1879,14 @@
     if (begin < 0 || begin >= length) return;
     for (var child of this._children.slice(begin, end + 1)) child.parent?.removeChild(child);
   };
-  DisplayObjectContainer.prototype.getChildAt = function (i) { return this._children[i | 0]; };
-  DisplayObjectContainer.prototype.getChildIndex = function (c) { return this._children.indexOf(c); };
+  DisplayObjectContainer.prototype.getChildAt = function (i) {
+    materializeIndexedAuthoredChildren(this);
+    return this._children[i | 0];
+  };
+  DisplayObjectContainer.prototype.getChildIndex = function (c) {
+    materializeIndexedAuthoredChildren(this);
+    return this._children.indexOf(c);
+  };
   DisplayObjectContainer.prototype.getChildByName = function (n) {
     for (var i = 0; i < this._children.length; i++) {
       if (this._children[i].name === n) return this._children[i];
@@ -1780,21 +1896,27 @@
   DisplayObjectContainer.prototype.contains = function (c) {
     return c instanceof DisplayObject && isStageDescendant(this, c);
   };
+  function moveDisplayChildToIndex(container, child, old, i) {
+    if (old === i) return;
+    container._children.splice(old, 1);
+    container._children.splice(i, 0, child);
+  }
   DisplayObjectContainer.prototype.setChildIndex = function (c, i) {
+    materializeIndexedAuthoredChildren(this);
     var old = this._children.indexOf(c);
     i = i | 0;
     if (old < 0) throw new Error('The supplied DisplayObject must be a child of the caller.');
     if (i < 0 || i >= this._children.length) throw new RangeError('The supplied index is out of bounds.');
-    if (old === i) return;
-    this._children.splice(old, 1);
-    this._children.splice(i, 0, c);
+    moveDisplayChildToIndex(this, c, old, i);
   };
   DisplayObjectContainer.prototype.swapChildren = function (a, b) {
+    materializeIndexedAuthoredChildren(this);
     var ai = this._children.indexOf(a), bi = this._children.indexOf(b);
     if (ai < 0 || bi < 0) throw new Error('Both DisplayObjects must be children of the caller.');
     this.swapChildrenAt(ai, bi);
   };
   DisplayObjectContainer.prototype.swapChildrenAt = function (a, b) {
+    materializeIndexedAuthoredChildren(this);
     a = a | 0; b = b | 0;
     if (a < 0 || b < 0 || a >= this._children.length || b >= this._children.length) {
       throw new RangeError('The supplied index is out of bounds.');
@@ -1865,7 +1987,7 @@
       if (node._scrollRect) return scrollViewportBounds(node);
       var bounds = localDisplayBounds(node, includeStrokes);
       if (!(bounds.width || bounds.height)) bounds = null;
-      var authored = authoredMaskSources.get(node)?.bounds?.(node);
+      var authored = !node._swoofAuthoredText && authoredMaskSources.get(node)?.bounds?.(node);
       if (authored) {
         var placed = new Rectangle(authored.x, authored.y, authored.w, authored.h);
         bounds = bounds ? bounds.union(placed) : placed;
@@ -1901,7 +2023,7 @@
       });
     }
     var bounds = globalBounds(object);
-    var authored = authoredMaskSources.get(object)?.bounds?.(object);
+    var authored = !object._swoofAuthoredText && authoredMaskSources.get(object)?.bounds?.(object);
     if (authored) {
       var placed = globalBounds(object, new Rectangle(authored.x, authored.y, authored.w, authored.h));
       if (placed) bounds = bounds ? bounds.union(placed) : placed;
@@ -1920,8 +2042,14 @@
     return new Rectangle(left, top, Math.max.apply(Math, xs) - left, Math.max.apply(Math, ys) - top);
   }
 
+  function authoredTextLocalBounds(field) {
+    return field._swoofAuthoredText && authoredMaskSources.get(field)?.bounds?.(field);
+  }
+
   function localDisplayBounds(object, includeStrokes) {
     if (object instanceof TextLine) return new Rectangle(0, -object.ascent, object.width, object.height);
+    var textBounds = authoredTextLocalBounds(object);
+    if (textBounds) return new Rectangle(textBounds.x, textBounds.y, textBounds.w, textBounds.h);
     var bounds = object.graphics && object.graphics.getBounds ? object.graphics.getBounds(includeStrokes) : null;
     if (authoredSpriteSizing.has(object)) return bounds || new Rectangle();
     var w = object.width || (bounds && bounds.width) || 0, h = object.height || (bounds && bounds.height) || 0;
@@ -1947,14 +2075,20 @@
     };
   }
 
-  function registerAuthoredSpriteSizing(node) {
+  function registerAuthoredSpriteSizing(node, bounds) {
     if (!(node instanceof Sprite) || authoredSpriteSizing.has(node)) return;
+    // Component constructors can read the linked artwork through super.width
+    // and super.height before initializing their own layout accessors.
+    var widthSlot = displayGeometrySlots.width, heightSlot = displayGeometrySlots.height;
+    if (bounds?.w > 0 && Object.hasOwn(node, widthSlot)) node[widthSlot] = bounds.w;
+    if (bounds?.h > 0 && Object.hasOwn(node, heightSlot)) node[heightSlot] = bounds.h;
     // Linked skins use the native size slots. Component subclasses can supply
     // their own layout dimensions and scales through inherited accessors.
     for (var name of ['width', 'height', 'scaleX', 'scaleY']) {
       var own = Object.getOwnPropertyDescriptor(node, name);
       if (!own?.writable || !own.configurable) return;
-      for (var prototype = Object.getPrototypeOf(node); prototype; prototype = Object.getPrototypeOf(prototype)) {
+      for (var prototype = Object.getPrototypeOf(node); prototype && prototype !== DisplayObject.prototype;
+          prototype = Object.getPrototypeOf(prototype)) {
         if (Object.prototype.hasOwnProperty.call(prototype, name)) return;
       }
     }
@@ -2048,8 +2182,8 @@
     this._fill = { color: cssColor(color, alpha), alpha: alpha == null ? 1 : +alpha };
     this._cmds.push({ op: 'fill', fill: this._fill });
   };
-  Graphics.prototype.beginBitmapFill = function (bitmap, matrix, repeat) {
-    this._fill = { bitmap: bitmap, matrix: matrix, repeat: repeat !== false };
+  Graphics.prototype.beginBitmapFill = function (bitmap, matrix, repeat, smooth) {
+    this._fill = { bitmap: bitmap, matrix: matrix, repeat: repeat !== false, smooth: !!smooth };
     this._cmds.push({ op: 'fill', fill: this._fill });
   };
   Graphics.prototype.beginGradientFill = function (type, colors, alphas, ratios, matrix, spreadMethod, interpolationMethod, focalPointRatio) {
@@ -2175,12 +2309,10 @@
     this.lineTo(x + w, y + h);
     this.lineTo(x, y + h);
     this._cmds.push({ op: 'Z' });
-    this.endFill();
   };
   Graphics.prototype.drawCircle = function (x, y, r) {
     x = +x || 0; y = +y || 0; r = +r || 0;
     this._cmds.push({ op: 'circle', x: x, y: y, r: Math.abs(r) });
-    this.endFill();
   };
   Graphics.prototype.drawEllipse = function (x, y, width, height) {
     x = +x || 0; y = +y || 0; width = +width || 0; height = +height || 0;
@@ -2195,7 +2327,6 @@
       { op: 'C', c1x: cx + rx * k, c1y: cy - ry, c2x: cx + rx, c2y: cy - ry * k, x: cx + rx, y: cy },
       { op: 'Z' }
     );
-    this.endFill();
   };
   Graphics.prototype.drawRoundRect = function (x, y, w, h, ellipseW, ellipseH) {
     x = +x || 0; y = +y || 0; w = +w || 0; h = +h || 0;
@@ -2228,7 +2359,6 @@
       { op: 'C', c1x: left, c1y: top + tly - tly * k, c2x: left + tlx - tlx * k, c2y: top, x: left + tlx, y: top },
       { op: 'Z' }
     );
-    this.endFill();
   };
   function appendGraphicsPath(path, command, anchor, control, offset) {
     var op = command.op;
@@ -2530,6 +2660,13 @@
     }
     function paintFill(path, rule) {
       ctx.fillStyle = fillStyle;
+      if (activeFill?.bitmap) {
+        var smoothing = ctx.imageSmoothingEnabled;
+        ctx.imageSmoothingEnabled = activeFill.smooth;
+        try { ctx.fill(path, rule); }
+        finally { ctx.imageSmoothingEnabled = smoothing; }
+        return;
+      }
       var m = activeFill?.gradientType && activeFill.matrix;
       if (m && typeof path.addPath === 'function' && typeof ctx.transform === 'function') {
         var determinant = m.a * m.d - m.b * m.c;
@@ -2580,6 +2717,7 @@
         var clip = new Path2D(); clip.moveTo(p[0][0], p[0][1]); clip.lineTo(p[1][0], p[1][1]); clip.lineTo(p[2][0], p[2][1]); clip.closePath();
         ctx.clip(clip);
         ctx.transform(a, b, c, d, e, f);
+        ctx.imageSmoothingEnabled = activeFill.smooth;
         ctx.drawImage(img, 0, 0);
         ctx.restore();
         return true;
@@ -3572,14 +3710,17 @@
     return new Rectangle(target === this ? 0 : this.x, (target === this ? 0 : this.y) - this.ascent, this.width, this.height);
   };
 
+  function flashDeviceFontAlias(name) {
+    if (name === '_serif') return 'serif';
+    if (name === '_sans') return 'sans-serif';
+    if (name === '_typewriter') return 'monospace';
+  }
+
   function fteFont(format, fontLookup) {
     var description = format?.fontDescription, size = format?.fontSize ?? 12;
     var fontNames = (description?.fontName || '_serif').split(',').map(function (name) { return name.trim(); });
     var names = fontNames.map(function (name) {
-      if (name === '_serif') return 'serif';
-      if (name === '_sans') return 'sans-serif';
-      if (name === '_typewriter') return 'monospace';
-      return JSON.stringify(name);
+      return flashDeviceFontAlias(name) || JSON.stringify(name);
     });
     if (description?.fontLookup === 'embeddedCFF' && fontLookup) {
       for (var name of fontNames) {
@@ -4003,14 +4144,21 @@
   }
 
   var fixedTextFieldSizes = new WeakMap();
+  function textFieldUsesCenteredAutoSize(field) {
+    return field._swoofAuthoredText && field.type === TextFieldType.DYNAMIC &&
+      !field.wordWrap && field.autoSize === TextFieldAutoSize.CENTER;
+  }
   function textFieldFitsContent(field) {
-    return field.type === TextFieldType.DYNAMIC && !field.wordWrap &&
-      (field.autoSize === 'left' || field.autoSize === true);
+    return textFieldUsesCenteredAutoSize(field) ||
+      (field.type === TextFieldType.DYNAMIC && (!field.wordWrap || field._swoofAuthoredText) &&
+        (field.autoSize === 'left' || field.autoSize === true));
   }
   var textFieldSizeProperties = {
     width: {
       enumerable: true, configurable: true,
-      get: function () { return textFieldFitsContent(this) ? layoutTextField(this).width : fixedTextFieldSizes.get(this).width; },
+      get: function () {
+        return !this.wordWrap && textFieldFitsContent(this) ? layoutTextField(this).width : fixedTextFieldSizes.get(this).width;
+      },
       set: function (value) { fixedTextFieldSizes.get(this).width = value; },
     },
     height: {
@@ -4093,6 +4241,35 @@
     avm1TextFieldEvents.set(field, { listeners: new Set(), invoke: invoke, scrollV: 1, scrollH: 0 });
     Object.defineProperties(field, avm1TextFieldScrollProperties);
   }
+  function applyCsmTextSettings(field, settings) {
+    if (!settings) return;
+    field.antiAliasType = settings.useFlashType === 1 ? AntiAliasType.ADVANCED : AntiAliasType.NORMAL;
+    field.gridFitType = csmGridFitTypes[settings.gridFit] ?? GridFitType.PIXEL;
+    field.thickness = settings.thickness;
+    field.sharpness = settings.sharpness;
+  }
+  var textFieldColorRanges = new WeakMap();
+  var avm1NewTextFormats = new WeakMap();
+  function copyAvm1NewTextFormat(format) {
+    var copy = Object.assign(new TextFormat(), format);
+    if (Array.isArray(copy.tabStops)) copy.tabStops = copy.tabStops.slice();
+    return copy;
+  }
+  function getAvm1NewTextFormat() {
+    return copyAvm1NewTextFormat(avm1NewTextFormats.get(this) || this.defaultTextFormat);
+  }
+  function setAvm1NewTextFormat(format) {
+    if (!(format instanceof TextFormat)) return;
+    var next = getAvm1NewTextFormat.call(this);
+    for (var key of Object.keys(next)) {
+      if (format[key] != null) next[key] = format[key];
+    }
+    avm1NewTextFormats.set(this, copyAvm1NewTextFormat(next));
+  }
+  function bindAvm1TextFieldFormat(field) {
+    field.getNewTextFormat = getAvm1NewTextFormat;
+    field.setNewTextFormat = setAvm1NewTextFormat;
+  }
   function TextField() {
     InteractiveObject.call(this);
     this.width = 100;
@@ -4111,6 +4288,10 @@
     this.wordWrap = false;
     this.multiline = false;
     this.embedFonts = false;
+    this.antiAliasType = AntiAliasType.NORMAL;
+    this.gridFitType = GridFitType.PIXEL;
+    this.thickness = 0;
+    this.sharpness = 0;
     this.displayAsPassword = false;
     this.autoSize = 'none';
     this._maxChars = 0;
@@ -4148,6 +4329,18 @@
     },
   });
   Object.defineProperties(TextField.prototype, {
+    autoSize: {
+      configurable: true, enumerable: true,
+      get: function () { return this._autoSize; },
+      set: function (value) {
+        this._autoSize = value;
+        if (value === TextFieldAutoSize.LEFT && !fixedTextFieldSizes.has(this)) bindTextFieldSize(this);
+      },
+    },
+    condenseWhite: {
+      get: function () { return !!this._condenseWhite; },
+      set: function (value) { this._condenseWhite = !!value; },
+    },
     styleSheet: {
       get: function () { return this._styleSheet || null; },
       set: function (value) {
@@ -4182,10 +4375,20 @@
       catch (_) { return match; }
     });
   }
-  function htmlTextToPlainText(markup) {
-    return parseHtmlTextLines(markup, {}).map(function (line) {
+  function htmlTextToPlainText(markup, condenseWhite) {
+    return plainTextFromHtmlLines(parseHtmlTextLines(markup, {}, null, condenseWhite));
+  }
+  function plainTextFromHtmlLines(lines) {
+    return lines.map(function (line) {
       return line.runs.map(function (run) { return run.text; }).join('');
     }).join('\n');
+  }
+  function uniformHtmlRunProperty(lines, name) {
+    var value = lines.find(function (line) { return line.runs.length; })?.runs[0].style[name];
+    if (value == null) return null;
+    return lines.every(function (line) {
+      return line.runs.every(function (run) { return run.style[name] === value; });
+    }) ? value : null;
   }
   Object.defineProperty(TextField.prototype, 'text', {
     enumerable: true, configurable: true,
@@ -4195,7 +4398,16 @@
       this._text = value == null ? '' : String(value);
       this._htmlText = this._text;
       this._htmlTextExplicit = false;
+      this._htmlCondenseWhite = false;
+      this._swoofHtmlLetterSpacing = null;
+      this._swoofHtmlKerning = null;
       this._swoofAppliedTextColor = null;
+      var next = avm1NewTextFormats.get(this);
+      if (next) {
+        this.defaultTextFormat = copyAvm1NewTextFormat(next);
+        if (next.color != null) this.textColor = next.color;
+      }
+      textFieldColorRanges.delete(this);
       this.length = this._text.length;
     },
   });
@@ -4205,8 +4417,13 @@
     set: function (value) {
       this._htmlText = value == null ? '' : String(value);
       this._htmlTextExplicit = true;
+      this._htmlCondenseWhite = this.condenseWhite;
       this._swoofAppliedTextColor = null;
-      this._text = htmlTextToPlainText(this._htmlText);
+      textFieldColorRanges.delete(this);
+      var lines = parseHtmlTextLines(this._htmlText, {}, null, this._htmlCondenseWhite);
+      this._text = plainTextFromHtmlLines(lines);
+      this._swoofHtmlLetterSpacing = uniformHtmlRunProperty(lines, 'letterSpacing');
+      this._swoofHtmlKerning = uniformHtmlRunProperty(lines, 'kerning');
       this.length = this._text.length;
     },
   });
@@ -4219,12 +4436,45 @@
     this.text = t.slice(0, begin | 0) + (text == null ? '' : String(text)) + t.slice(end | 0);
     this.length = this.text.length;
   };
+  function setTextColorRange(field, start, end, color) {
+    if (start >= end) return;
+    var ranges = [];
+    for (var range of textFieldColorRanges.get(field) || []) {
+      if (range.end <= start || range.start >= end) ranges.push(range);
+      else {
+        if (range.start < start) ranges.push({ start: range.start, end: start, color: range.color });
+        if (range.end > end) ranges.push({ start: end, end: range.end, color: range.color });
+      }
+    }
+    ranges.push({ start: start, end: end, color: color });
+    ranges.sort(function (a, b) { return a.start - b.start; });
+    textFieldColorRanges.set(field, ranges);
+  }
   TextField.prototype.setTextFormat = function (format, beginIndex, endIndex) {
     if (!format) return;
-    this.defaultTextFormat = format;
     var fromStart = beginIndex == null || beginIndex === -1 || beginIndex === 0;
     var throughEnd = endIndex == null || endIndex === -1 || endIndex === this.length;
-    if (fromStart && throughEnd && format.color != null) this._swoofAppliedTextColor = format.color;
+    var wholeField = fromStart && throughEnd;
+    if (!wholeField && !this._htmlTextExplicit && format instanceof TextFormat && format.color != null &&
+        Object.keys(format).every(function (key) { return key === 'color' || format[key] == null; })) {
+      var start = fromStart ? 0 : Math.max(0, beginIndex | 0);
+      var end = throughEnd ? this.length : Math.min(this.length, endIndex | 0);
+      setTextColorRange(this, start, end, format.color);
+      return;
+    }
+    var authored = this._swoofAuthoredText || (this._swoofAvm1TextField && this._swoofCharacterId != null);
+    if (wholeField && authored && format instanceof TextFormat) {
+      var previous = this.defaultTextFormat;
+      var merged = new TextFormat();
+      for (var property of Object.keys(merged)) {
+        merged[property] = format[property] ?? previous?.[property] ?? null;
+      }
+      this.defaultTextFormat = merged;
+    } else this.defaultTextFormat = format;
+    if (wholeField && format.color != null) {
+      this._swoofAppliedTextColor = format.color;
+      textFieldColorRanges.delete(this);
+    }
   };
   TextField.prototype.getTextFormat = function () {
     return this.defaultTextFormat ? this.defaultTextFormat.clone() : new TextFormat();
@@ -4263,7 +4513,8 @@
   TextField.prototype.getLineOffset = function (index) { return textLineAt(layoutTextField(this), index).start; };
   TextField.prototype.getLineMetrics = function (index) {
     var layout = layoutTextField(this), line = textLineAt(layout, index);
-    return new TextLineMetrics(line.x - textHorizontalScroll(this, layout), line.width, line.height,
+    var bounds = authoredTextLocalBounds(this);
+    return new TextLineMetrics((bounds?.x || 0) + line.x - textHorizontalScroll(this, layout), line.width, line.height,
       line.ascent, line.descent, line.leading);
   };
   TextField.prototype.getLineIndexOfChar = function (charIndex) {
@@ -4273,7 +4524,9 @@
   };
   TextField.prototype.getLineIndexAtPoint = function (x, y) {
     var layout = layoutTextField(this);
-    x = Number(x); y = Number(y);
+    var bounds = authoredTextLocalBounds(this);
+    x = Number(x) - (bounds?.x || 0);
+    y = Number(y) - (bounds?.y || 0);
     if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 ||
         x >= layout.width || y >= layout.height) return -1;
     var first = textFirstVisibleLine(this, layout);
@@ -4299,7 +4552,7 @@
     return lines[field.getLineIndexOfChar(index)];
   }
 
-  function textRunAdvance(run, index) {
+  function textRunAdvance(run, index, ctx) {
     if (index <= 0) return 0;
     if (index >= run.text.length) return run.width;
     var addedSpacing = (run.justifiedSpacing || 0) * index;
@@ -4308,7 +4561,7 @@
       var advance = glyphs.find(function (glyph) { return glyph.index === index; })?.x;
       return advance == null ? run.width : advance + addedSpacing;
     }
-    var ctx = getTextMeasurementContext();
+    ctx = ctx || getTextMeasurementContext();
     if (ctx) return measureTextRun(ctx, run.text.slice(0, index), run.style).width + addedSpacing;
     return run.width * Array.from(run.text.slice(0, index)).length / Array.from(run.text).length;
   }
@@ -4326,7 +4579,8 @@
         if (start > 0 && run.text.codePointAt(start - 1) > 0xffff) start--;
         var end = start + (run.text.codePointAt(start) > 0xffff ? 2 : 1);
         var advance = textRunAdvance(run, start);
-        return new Rectangle(x + advance, y + line.ascent - run.ascent,
+        var bounds = authoredTextLocalBounds(this);
+        return new Rectangle((bounds?.x || 0) + x + advance, (bounds?.y || 0) + y + line.ascent - run.ascent,
           textRunAdvance(run, end) - advance, run.ascent + run.descent);
       }
       x += run.width;
@@ -4340,7 +4594,9 @@
     if (lineIndex < 0) return -1;
     var layout = layoutTextField(this), first = textFirstVisibleLine(this, layout);
     var line = layout.lines[lineIndex], lineY = line.y - layout.lines[first].y;
-    x -= line.x - textHorizontalScroll(this, layout);
+    var bounds = authoredTextLocalBounds(this);
+    x -= (bounds?.x || 0) + line.x - textHorizontalScroll(this, layout);
+    y -= bounds?.y || 0;
     if (x < 0) return -1;
     for (var run of line.runs) {
       if (x < run.width) {
@@ -4590,6 +4846,7 @@
         tick: function () { advance(frameRate); },
       };
       clip.addEventListener(Event.ENTER_FRAME, function () {
+        if (!stageSingleton.contains(clip)) return;
         advance(clip.stage?.frameRate > 0 ? clip.stage.frameRate : frameRate);
       });
       paintUnavailableCompanion(ctx, canvas, 0);
@@ -4600,6 +4857,8 @@
   function stopLoadedMovie(content) {
     if (!content) return;
     if (content instanceof Loader) content.close();
+    if (content._listeners) delete content._listeners[Event.ENTER_FRAME];
+    unregisterEnterFrameReceiver(content);
     if (typeof content._swoofStopMovieTimers === 'function') content._swoofStopMovieTimers();
     if (typeof content._swoofStopTimelineAudio === 'function') content._swoofStopTimelineAudio();
     var children = content._children ? content._children.slice() : [];
@@ -4855,6 +5114,16 @@
     this._pendingEmbeddedStop = null;
     if (stop) stop();
   };
+
+  function FrameLabel(name, frame) {
+    EventDispatcher.call(this);
+    Object.defineProperties(this, {
+      name: { value: name == null ? null : String(name), enumerable: true },
+      frame: { value: frame | 0, enumerable: true },
+    });
+  }
+  FrameLabel.prototype = Object.create(EventDispatcher.prototype);
+  FrameLabel.prototype.constructor = FrameLabel;
 
   function MovieClip() {
     // AS3 cast: MovieClip(obj) → obj (not a construct)
@@ -7214,6 +7483,41 @@
   var mouseCursorCanvas = null;
   var mouseCursorStageWrap = null;
   var mouseCursorTarget = null;
+  var mouseCursorLegacyControl = false;
+  var registeredMouseCursors = new Map();
+  var mouseCursorAnimation = null;
+  function MouseCursorData() {
+    this.data = null;
+    this.frameRate = 0;
+    this.hotSpot = new Point();
+  }
+  function mouseCursorFrameStyle(bitmap, hotSpot) {
+    if (!(bitmap instanceof BitmapData) || bitmap._disposed || !bitmap.width || !bitmap.height) {
+      throw new TypeError('A mouse cursor frame requires a live BitmapData');
+    }
+    if (bitmap.width > 32 || bitmap.height > 32) throw new RangeError('Mouse cursor frames are limited to 32 by 32 pixels');
+    var image = bitmap._getDisplayImage();
+    var url = image?.toDataURL?.('image/png') || image?.currentSrc || image?.src;
+    if (!url || url === 'data:,') throw new TypeError('Mouse cursor frame has no browser image');
+    var x = Math.max(0, Math.min(bitmap.width - 1, Math.trunc(Number(hotSpot?.x) || 0)));
+    var y = Math.max(0, Math.min(bitmap.height - 1, Math.trunc(Number(hotSpot?.y) || 0)));
+    return 'url(' + JSON.stringify(url) + ') ' + x + ' ' + y + ', auto';
+  }
+  function syncMouseCursorAnimation(cursor) {
+    if (mouseCursorAnimation?.cursor === cursor) return;
+    if (mouseCursorAnimation) {
+      clearInterval(mouseCursorAnimation.timer);
+      mouseCursorAnimation = null;
+    }
+    if (!cursor || cursor.frames.length < 2 || !(cursor.frameRate > 0)) return;
+    var animation = { cursor: cursor, frame: 0 };
+    mouseCursorAnimation = animation;
+    animation.timer = setInterval(function () {
+      if (mouseCursorAnimation !== animation) return;
+      animation.frame = (animation.frame + 1) % cursor.frames.length;
+      updateMouseCursor();
+    }, Math.max(1, 1000 / cursor.frameRate));
+  }
   function cursorFlag(field, fallback) {
     return {
       get: function () { return this[field] ?? fallback; },
@@ -7225,6 +7529,8 @@
   }
   function cssMouseCursor() {
     if (Mouse._hidden) return 'none';
+    var custom = registeredMouseCursors.get(Mouse._cursor);
+    if (custom) return custom.frames[mouseCursorAnimation?.frame ?? 0];
     switch (Mouse._cursor) {
       case MouseCursor.ARROW: return 'default';
       case MouseCursor.BUTTON: return 'pointer';
@@ -7235,18 +7541,23 @@
   }
   function updateMouseCursor() {
     if (!mouseCursorCanvas?.style) return;
+    syncMouseCursorAnimation(Mouse._hidden ? null : registeredMouseCursors.get(Mouse._cursor));
     var cursor = cssMouseCursor();
     if (mouseCursorStageWrap?.style && mouseCursorStageWrap.style.cursor !== cursor) {
       mouseCursorStageWrap.style.cursor = cursor;
     }
-    if (cursor === 'auto' && mouseCursorTarget?.useHandCursor &&
-        (mouseCursorTarget instanceof SimpleButton ? mouseCursorTarget.enabled : mouseCursorTarget.buttonMode)) {
-      cursor = 'pointer';
+    if (cursor === 'auto') {
+      var usesHandCursor = mouseCursorLegacyControl
+        ? (!mouseCursorTarget || mouseCursorTarget.useHandCursor) && (mouseCursorTarget?.enabled ?? true)
+        : mouseCursorTarget?.useHandCursor &&
+          (mouseCursorTarget instanceof SimpleButton ? mouseCursorTarget.enabled : mouseCursorTarget.buttonMode);
+      if (usesHandCursor) cursor = 'pointer';
     }
     if (mouseCursorCanvas.style.cursor !== cursor) mouseCursorCanvas.style.cursor = cursor;
   }
-  function setMouseCursorTarget(target) {
+  function setMouseCursorTarget(target, legacyControl = false) {
     mouseCursorTarget = target;
+    mouseCursorLegacyControl = legacyControl;
     updateMouseCursor();
   }
   var Mouse = {
@@ -7256,6 +7567,28 @@
     get cursor() { return this._cursor; },
     set cursor(v) {
       this._cursor = v || 'auto';
+      updateMouseCursor();
+    },
+    get supportsCursor() {
+      return typeof document !== 'undefined' && (global.matchMedia?.('(any-hover: hover)').matches ?? true);
+    },
+    get supportsNativeCursor() {
+      return this.supportsCursor && !!global.CSS?.supports('cursor', 'url("data:image/png;base64,") 0 0, auto');
+    },
+    registerCursor: function (name, cursor) {
+      name = String(name ?? '');
+      if (!name || !(cursor instanceof MouseCursorData) || !Array.isArray(cursor.data) || !cursor.data.length) {
+        throw new TypeError('Expected a named MouseCursorData with at least one frame');
+      }
+      var frames = Array.from(cursor.data, function (bitmap) { return mouseCursorFrameStyle(bitmap, cursor.hotSpot); });
+      var frameRate = Number(cursor.frameRate);
+      registeredMouseCursors.set(name, { frames: frames, frameRate: Number.isFinite(frameRate) ? frameRate : 0 });
+      updateMouseCursor();
+    },
+    unregisterCursor: function (name) {
+      name = String(name ?? '');
+      if (!registeredMouseCursors.delete(name)) return;
+      if (this._cursor === name) this._cursor = MouseCursor.AUTO;
       updateMouseCursor();
     },
     hide: function () {
@@ -7295,10 +7628,11 @@
     isDown: function (code) { return !!keyboardDown[code | 0]; },
     isToggled: function (code) {
       code = code | 0;
-      return code === 20 && Keyboard.capsLock || code === 144 && Keyboard.numLock;
+      return !!((code === 20 && Keyboard.capsLock) || (code === 144 && Keyboard.numLock));
     },
     getCode: function () { return keyboardLastCode; },
     getAscii: function () { return keyboardLastChar; },
+    BACKSPACE: Keyboard.BACKSPACE, END: Keyboard.END, HOME: Keyboard.HOME,
     CAPSLOCK: 20, SPACE: 32, ENTER: 13, UP: 38, DOWN: 40, LEFT: 37, RIGHT: 39,
   };
   var namedKeyboardCodes = Object.assign(Object.create(null), {
@@ -7530,7 +7864,37 @@
     set: function (v) { this.stageHeight = Math.max(0, +v || 0); },
   });
 
+  var stageRenderPending = false, dispatchingStageRender = false;
+  StageClass.prototype.invalidate = function () { stageRenderPending = true; };
+  function dispatchPendingStageRender() {
+    if (!stageRenderPending || dispatchingStageRender) return;
+    stageRenderPending = false;
+    dispatchingStageRender = true;
+    try { stageSingleton.dispatchEvent(new Event(Event.RENDER)); }
+    finally { dispatchingStageRender = false; }
+  }
+
   var stageSingleton = new StageClass();
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    var stagePage = typeof document !== 'undefined' ? document : null;
+    var stageWindowFocused = stagePage?.hasFocus?.() ?? true;
+    var stageWindowActive = stageWindowFocused && !stagePage?.hidden;
+    function updateStageActivation() {
+      var active = stageWindowFocused && !stagePage?.hidden;
+      if (active === stageWindowActive) return;
+      stageWindowActive = active;
+      stageSingleton.dispatchEvent(new Event(active ? Event.ACTIVATE : Event.DEACTIVATE));
+    }
+    window.addEventListener('focus', function () {
+      stageWindowFocused = true;
+      updateStageActivation();
+    });
+    window.addEventListener('blur', function () {
+      stageWindowFocused = false;
+      updateStageActivation();
+    });
+    stagePage?.addEventListener?.('visibilitychange', updateStageActivation);
+  }
   function keyboardFocusTarget() {
     var active = typeof document !== 'undefined' ? document.activeElement : null;
     var overlayTarget = active && active._swoofTextField;
@@ -7732,12 +8096,31 @@
   var _buttonPointerId = null;
   var _hoveredButton = null;
   var canvasAuthoredTarget = null;
+  var stagePrimaryDispatches = new WeakSet();
+  var lastPrimaryClick = null;
   var canvasAuthoredTouchPick = null;
   var canvasTimelineOrder = null;
   var cancelLoadedPointerInput = null;
   var activeCanvasTouches = new Map();
   var activeTouchDrag = null;
   var activeMouseDrag = null;
+
+  function primaryClickType(button, e) {
+    var previous = lastPrimaryClick;
+    lastPrimaryClick = null;
+    if (e.pointerType === 'touch') return MouseEvent.CLICK;
+    var now = Number.isFinite(e.timeStamp) ? e.timeStamp : Date.now();
+    // Pointer Events usually have detail=0. Use native MouseEvent counts
+    // when provided, and a time and distance threshold for Pointer Events.
+    var inSequence = previous && previous.button === button &&
+      (e.detail > 0 ? e.detail % 2 === 0 : (
+        now >= previous.time && now - previous.time <= 500 &&
+        Math.abs(e.clientX - previous.x) <= 4 && Math.abs(e.clientY - previous.y) <= 4
+      ));
+    if (inSequence && button.doubleClickEnabled) return MouseEvent.DOUBLE_CLICK;
+    if (!inSequence) lastPrimaryClick = { button: button, time: now, x: e.clientX, y: e.clientY };
+    return MouseEvent.CLICK;
+  }
   function createSpriteDrag(sprite, x, y, lockCenter, bounds) {
     var parent = sprite.parent;
     if (!parent || !isStageDescendant(stageSingleton, sprite)) return null;
@@ -7802,8 +8185,14 @@
   }
 
   function pointerMaskContains(mask, x, y) {
-    if (!mask || mask.visible === false || typeof mask.globalToLocal !== 'function' ||
-        !pointPassesScrollRects(mask, x, y)) return false;
+    if (!mask || mask.visible === false || typeof mask.globalToLocal !== 'function') return false;
+    var detached = !mask.parent && detachedAuthoredMaskBases.get(mask);
+    if (detached) {
+      var parentPoint = detached.inverse.transformPoint(new Point(x, y));
+      x = parentPoint.x;
+      y = parentPoint.y;
+    }
+    if (!pointPassesScrollRects(mask, x, y)) return false;
     var authored = authoredMaskSources.get(mask);
     if (authored && authored.contains(mask, x, y)) return true;
     var graphics = mask.graphics, commands = graphics && graphics._cmds;
@@ -7832,6 +8221,18 @@
     }
     return true;
   }
+  function pointerHitsLinkedChildArtwork(control, x, y) {
+    if (!(control instanceof Sprite) || control.mouseEnabled === false || control.visible === false) return false;
+    for (var parent = control.parent; parent; parent = parent.parent) {
+      if (parent.mouseChildren === false || parent.visible === false) return false;
+    }
+    return control._children.some(function (child) {
+      return child.parent === control && child._swoofStandaloneArtworkId && !child._swoofAs3TimelineAttached &&
+        child.visible !== false && pointerPassesOwnMask(child, x, y) &&
+        (child._swoofTimelinePaintParent !== control || child._swoofTimelinePointerAllowed?.(x, y) !== false) &&
+        authoredMaskSources.get(child)?.hitArtwork?.(child, x, y);
+    });
+  }
   function timelineAuthoredAbove(authored, candidate, timeline) {
     if (!authored || !candidate) return false;
     for (var branch = candidate; branch?.parent; branch = branch.parent) {
@@ -7844,16 +8245,16 @@
     }
     return false;
   }
-  function canvasProgrammaticPointerAt(x, y, touch) {
-    var target = topmostPointerTarget(stageSingleton, x, y, false, touch);
-    return target && canvasTimelineOrder?.(x, y, touch, target) ? null : target;
+  function canvasProgrammaticPointerAt(x, y, touch, secondary) {
+    var target = topmostPointerTarget(stageSingleton, x, y, false, touch, null, secondary);
+    return target && canvasTimelineOrder?.(x, y, touch, target, secondary) ? null : target;
   }
   function canvasWheelTextAt(x, y, authoredTextContains) {
-    var wheelHit = { textContains: authoredTextContains, authoredButton: canvasAuthoredTouchPick?.(x, y, false)?.target };
-    var target = topmostPointerTarget(stageSingleton, x, y, false, false, wheelHit);
+    var wheelHit = { textContains: authoredTextContains, authoredButton: canvasAuthoredTouchPick?.(x, y, false, 'wheel')?.target };
+    var target = topmostPointerTarget(stageSingleton, x, y, false, false, wheelHit, 'wheel');
     return target instanceof TextField ? target : null;
   }
-  function topmostPointerTarget(node, x, y, contextMenu, touch, wheelHit) {
+  function topmostPointerTarget(node, x, y, contextMenu, touch, wheelHit, secondary) {
     if (!node || node.visible === false || !pointerPassesOwnMask(node, x, y)) return null;
     if (node._swoofTimelinePaintParent === node.parent && node._swoofTimelinePointerAllowed?.(x, y) === false) return null;
     var kids = node._children;
@@ -7861,16 +8262,20 @@
     var found = null;
     if (kids && node.mouseChildren !== false) {
       for (var i = kids.length - 1; i >= 0; i--) {
-        found = topmostPointerTarget(kids[i], x, y, contextMenu, touch, wheelHit);
+        found = topmostPointerTarget(kids[i], x, y, contextMenu, touch, wheelHit, secondary);
         if (found) break;
       }
     }
     if (embedded) {
       var stagePoint = new Point(x, y);
       var local = node.globalToLocal(stagePoint);
-      var authored = node._swoofTimeline?.pickAuthoredPointer?.(local.x, local.y, touch, stagePoint);
+      var authored = node._swoofTimeline?.pickAuthoredPointer?.(local.x, local.y, touch, stagePoint, secondary);
       if (authored && isStageDescendant(node, authored) &&
           (!found || timelineAuthoredAbove(authored, found, node._swoofTimeline))) return authored;
+    }
+    if (!contextMenu && node._swoofStandaloneArtworkId) {
+      var linked = authoredMaskSources.get(node)?.pickStandalonePointer?.(node, x, y, touch, secondary);
+      if (linked && (!found || timelineAuthoredAbove(linked.target, found, linked.timeline))) return linked.target;
     }
     if (found) return found;
     if (!node.mouseEnabled) return null;
@@ -7971,19 +8376,45 @@
         [MouseEvent.MIDDLE_MOUSE_DOWN, MouseEvent.MIDDLE_MOUSE_UP, MouseEvent.MIDDLE_CLICK],
         [MouseEvent.RIGHT_MOUSE_DOWN, MouseEvent.RIGHT_MOUSE_UP, MouseEvent.RIGHT_CLICK],
       ];
-      var lastPrimaryClick = null;
-      var update = function (e) {
+      var stagePrimaryPressed = false;
+      function sampleStageMousePosition(e) {
         var rect = canvas.getBoundingClientRect();
         var sx = canvas.width / Math.max(1, rect.width);
         var sy = canvas.height / Math.max(1, rect.height);
         stageSingleton._mouseX = (e.clientX - rect.left) * sx;
         stageSingleton._mouseY = (e.clientY - rect.top) * sy;
+      }
+      canvas._swoofStageTextPointerPosition = function (e, field) {
+        if (e.isPrimary === false || !mapsPointerToMouse(e)) return;
+        sampleStageMousePosition(e);
+        if ((e.type === 'pointermove' || e.type === 'mousemove') && field?.mouseEnabled !== false &&
+            isStageDescendant(stageSingleton, field) && field.willTrigger?.(MouseEvent.MOUSE_MOVE)) {
+          dispatchButtonEvent(field, MouseEvent.MOUSE_MOVE, stageSingleton.mouseX, stageSingleton.mouseY, e);
+        }
+      };
+      var update = function (e) {
+        sampleStageMousePosition(e);
         Mouse._isDown = !!(e.buttons & 1);
       };
-      var hitButton = function (x, y, touch) {
-        return x >= 0 && x < canvas.width && y >= 0 && y < canvas.height
-          ? canvasProgrammaticPointerAt(x, y, touch) : null;
+      var containsCanvasPoint = function (x, y) {
+        return x >= 0 && x < canvas.width && y >= 0 && y < canvas.height;
       };
+      var hitButton = function (x, y, touch, secondary) {
+        return containsCanvasPoint(x, y) ? canvasProgrammaticPointerAt(x, y, touch, secondary) : null;
+      };
+      function isBlankPrimaryPoint(x, y) {
+        return !canvas._swoofAvm1Pointer && containsCanvasPoint(x, y) && !canvasAuthoredTouchPick?.(x, y, false);
+      }
+      function dispatchBlankPrimary(type, x, y, e) {
+        stagePrimaryDispatches.add(e);
+        if (stageSingleton.hasEventListener(type)) dispatchButtonEvent(stageSingleton, type, x, y, e);
+      }
+      function secondaryPointerTarget(x, y, secondary) {
+        var hit = hitButton(x, y, false, secondary);
+        if (hit || canvas._swoofAvm1Pointer || !containsCanvasPoint(x, y)) return hit;
+        var authored = canvasAuthoredTouchPick?.(x, y, false, secondary)?.target;
+        return isStageDescendant(stageSingleton, authored) ? authored : stageSingleton;
+      }
       var touches = activeCanvasTouches;
       var gesture = null;
       var pendingGestureTap = null;
@@ -8265,29 +8696,14 @@
           try { canvas.releasePointerCapture?.(id); } catch (_) {}
         }
       };
-      function primaryClickType(button, e) {
-        var previous = lastPrimaryClick;
-        lastPrimaryClick = null;
-        if (e.pointerType === 'touch') return MouseEvent.CLICK;
-        var now = Number.isFinite(e.timeStamp) ? e.timeStamp : Date.now();
-        // Pointer Events usually have detail=0. Use native MouseEvent counts
-        // when provided, and a time and distance threshold for Pointer Events.
-        var inSequence = previous && previous.button === button &&
-          (e.detail > 0 ? e.detail % 2 === 0 : (
-            now >= previous.time && now - previous.time <= 500 &&
-            Math.abs(e.clientX - previous.x) <= 4 && Math.abs(e.clientY - previous.y) <= 4
-          ));
-        if (inSequence && button.doubleClickEnabled) return MouseEvent.DOUBLE_CLICK;
-        if (!inSequence) lastPrimaryClick = { button: button, time: now, x: e.clientX, y: e.clientY };
-        return MouseEvent.CLICK;
-      }
       function secondaryButton(e, isDown) {
         var types = secondaryEvents[e.button];
         if (!types || e.sourceCapabilities && e.sourceCapabilities.firesTouchEvents) return;
         if (isDown) lastPrimaryClick = null;
         update(e);
         var x = stageSingleton.mouseX, y = stageSingleton.mouseY;
-        var hit = hitButton(x, y);
+        var secondary = e.button === 1 ? 'middle' : 'right';
+        var hit = secondaryPointerTarget(x, y, secondary);
         if (isDown) {
           secondaryCaptures[e.button] = hit;
           dispatchButtonEvent(hit, types[0], x, y, e);
@@ -8296,7 +8712,7 @@
         var pressed = secondaryCaptures[e.button];
         secondaryCaptures[e.button] = null;
         dispatchButtonEvent(hit, types[1], x, y, e);
-        if (pressed && pressed === hit && hitButton(x, y) === pressed) dispatchButtonEvent(pressed, types[2], x, y, e);
+        if (pressed && pressed === hit && secondaryPointerTarget(x, y, secondary) === pressed) dispatchButtonEvent(pressed, types[2], x, y, e);
       }
       var unrelatedPointer = function (e) {
         return e.isPrimary === false || (_buttonPointerId != null && e.pointerId != null && e.pointerId !== _buttonPointerId);
@@ -8308,12 +8724,16 @@
         update(e);
         var x = stageSingleton.mouseX, y = stageSingleton.mouseY;
         if (activeMouseDrag && !advanceSpriteDrag(activeMouseDrag, x, y)) activeMouseDrag = null;
-        updateButtonHover(hitButton(x, y), x, y, e, true);
+        var hit = hitButton(x, y);
+        updateButtonHover(hit, x, y, e, true);
+        if (!hit && stageSingleton.hasEventListener(MouseEvent.MOUSE_MOVE) && isBlankPrimaryPoint(x, y)) {
+          dispatchBlankPrimary(MouseEvent.MOUSE_MOVE, x, y, e);
+        }
       };
       var onDown = function (e) {
         routeTouch(e, TouchEvent.TOUCH_BEGIN, false);
         if (!mapsPointerToMouse(e)) return;
-        if (unrelatedPointer(e) || e.button !== 0 || _buttonCapture || _textLinkCapture) return;
+        if (unrelatedPointer(e) || e.button !== 0 || _buttonCapture || _textLinkCapture || stagePrimaryPressed) return;
         update(e);
         var x = stageSingleton.mouseX, y = stageSingleton.mouseY;
         var textLink = topmostTextLinkAt(stageSingleton, x, y);
@@ -8327,9 +8747,10 @@
           return;
         }
         var button = updateButtonHover(hitButton(x, y), x, y, e);
-        if (!button || (lastPrimaryClick && lastPrimaryClick.button !== button)) lastPrimaryClick = null;
+        var authoredTarget = !button && canvasAuthoredTouchPick?.(x, y, false)?.target;
+        if (lastPrimaryClick && lastPrimaryClick.button !== (button || authoredTarget || stageSingleton)) lastPrimaryClick = null;
         // The timeline listener handles its own authored hit after this listener.
-        if (!button && !canvasAuthoredTouchPick?.(x, y, false)?.target) focusCanvasPointerTarget(null);
+        if (!button && !authoredTarget) focusCanvasPointerTarget(null);
         if (button) {
           _buttonCapture = button;
           if (e.pointerId != null) _buttonPointerId = e.pointerId;
@@ -8339,6 +8760,10 @@
           dispatchButtonEvent(button, MouseEvent.MOUSE_DOWN, x, y, e);
           if (e.pointerType === 'touch' && e.preventDefault) e.preventDefault();
           try { if (_buttonCapture === button && e.pointerId != null) canvas.setPointerCapture?.(e.pointerId); } catch (_) {}
+        } else if (isBlankPrimaryPoint(x, y)) {
+          stagePrimaryPressed = true;
+          if (e.pointerId != null) _buttonPointerId = e.pointerId;
+          dispatchBlankPrimary(MouseEvent.MOUSE_DOWN, x, y, e);
         }
       };
       var onUp = function (e, cancelled) {
@@ -8352,6 +8777,8 @@
         var x = stageSingleton.mouseX, y = stageSingleton.mouseY;
         var pressedLink = _textLinkCapture;
         var pressed = _buttonCapture;
+        var pressedStage = stagePrimaryPressed;
+        stagePrimaryPressed = false;
         _textLinkCapture = null;
         _buttonCapture = null;
         _buttonPointerId = null;
@@ -8370,12 +8797,19 @@
           return;
         }
         var hit = updateButtonHover(hitButton(x, y), x, y, e);
+        var canvasRelease = !e.target || e.target === canvas;
+        var blankRelease = !hit && (pressed || canvasRelease) && isBlankPrimaryPoint(x, y);
         setMovieClipButtonState(pressed, pressed === hit ? '_over' : '_up');
-        dispatchButtonEvent(hit, MouseEvent.MOUSE_UP, x, y, e);
+        if (hit) dispatchButtonEvent(hit, MouseEvent.MOUSE_UP, x, y, e);
+        else if (blankRelease) dispatchBlankPrimary(MouseEvent.MOUSE_UP, x, y, e);
+        if (pressedStage && blankRelease && !hitButton(x, y) &&
+            isBlankPrimaryPoint(x, y) && !topmostTextLinkAt(stageSingleton, x, y)) {
+          dispatchBlankPrimary(primaryClickType(stageSingleton, e), x, y, e);
+        } else if (pressedStage) lastPrimaryClick = null;
         if (pressed && pressed !== hit) dispatchButtonEvent(pressed, MouseEvent.RELEASE_OUTSIDE, x, y, e);
         if (pressed && pressed === hit && hitButton(x, y) === pressed) {
           dispatchButtonEvent(pressed, primaryClickType(pressed, e), x, y, e);
-        } else lastPrimaryClick = null;
+        } else if (pressed || hit) lastPrimaryClick = null;
         if (e.pointerType === 'touch') updateButtonHover(null, x, y, e);
       };
       var onLeave = function (e) {
@@ -8424,7 +8858,7 @@
           if (owner.contextMenu instanceof ContextMenu && openContextMenu(canvas, e, owner.contextMenu, owner, target, false)) return;
         }
         if (e.button !== 2) return;
-        var hit = hitButton(stageSingleton.mouseX, stageSingleton.mouseY);
+        var hit = secondaryPointerTarget(stageSingleton.mouseX, stageSingleton.mouseY, 'right');
         if (hit && (hit.willTrigger(MouseEvent.RIGHT_CLICK) || hit.willTrigger(MouseEvent.RIGHT_MOUSE_DOWN) ||
             hit.willTrigger(MouseEvent.RIGHT_MOUSE_UP))) e.preventDefault();
       }, true);
@@ -8433,7 +8867,7 @@
         update(e);
         var x = stageSingleton.mouseX, y = stageSingleton.mouseY;
         var delta = normalizeFlashWheelDelta(e, e.deltaMode === 2 ? canvas.getBoundingClientRect().height : 0);
-        dispatchButtonEvent(hitButton(x, y), MouseEvent.MOUSE_WHEEL, x, y, e, null, delta);
+        dispatchButtonEvent(secondaryPointerTarget(x, y, 'wheel'), MouseEvent.MOUSE_WHEEL, x, y, e, null, delta);
         canvas._swoofAs3CanvasWheel?.(e, delta, x, y);
         canvas._swoofAvm1Wheel?.(e, delta);
       }, true);
@@ -8779,18 +9213,20 @@
     ctx.setTransform(matrix.a, matrix.b, matrix.c, matrix.d, matrix.tx, matrix.ty);
   }
 
-  function maskCanvasMatrix(mask, target, canvasMatrix) {
-    if (!mask.parent || mask.parent === target.parent) return canvasMatrix;
-    function ancestorMatrix(parent) {
-      var matrix = new Matrix();
-      for (var current = parent; current; current = current.parent) {
-        if (displayMatrix3DInfo(current)) return null;
-        matrix.concat(displayObjectMatrix(current));
-      }
-      return matrix;
+  function maskAncestorMatrix(parent) {
+    var matrix = new Matrix();
+    for (var current = parent; current; current = current.parent) {
+      if (displayMatrix3DInfo(current)) return null;
+      matrix.concat(displayObjectMatrix(current));
     }
-    var maskParent = ancestorMatrix(mask.parent);
-    var targetParent = ancestorMatrix(target.parent);
+    return matrix;
+  }
+
+  function maskCanvasMatrix(mask, target, canvasMatrix) {
+    var detached = !mask.parent && detachedAuthoredMaskBases.get(mask);
+    if (!detached && (!mask.parent || mask.parent === target.parent)) return canvasMatrix;
+    var maskParent = detached ? detached.matrix.clone() : maskAncestorMatrix(mask.parent);
+    var targetParent = maskAncestorMatrix(target.parent);
     if (!maskParent || !targetParent || !(targetParent.a * targetParent.d - targetParent.b * targetParent.c)) {
       return canvasMatrix;
     }
@@ -9078,8 +9514,8 @@
     }
     var x = +node.x || 0;
     var y = +node.y || 0;
-    var sx = node.scaleX == null ? 1 : +node.scaleX;
-    var sy = node.scaleY == null ? 1 : +node.scaleY;
+    var sx = readDisplayScale(node, 'scaleX');
+    var sy = readDisplayScale(node, 'scaleY');
     var rot = ((+node.rotation || 0) * Math.PI) / 180;
     var tm = node.transform && node.transform.matrix;
     var tm3d = node.transform && node.transform.matrix3D;
@@ -9285,7 +9721,9 @@
       var image = ctx.getImageData(left, top, right - left, bottom - top);
       colorMatrixPixels(image.data, matrix, false);
       ctx.putImageData(image, left, top);
-    } catch (_) {}
+    } catch (error) {
+      return error?.name === 'SecurityError';
+    }
   }
 
   function convolvePixels(data, width, filter, region) {
@@ -9749,16 +10187,17 @@
 
   function applyDisplayEffects(ctx, ct, filters, colorBounds) {
     if (!ctx || !ctx.canvas) return;
+    var colorReadbackBlocked = false;
     if (ct && (ct.redMultiplier !== 1 || ct.greenMultiplier !== 1 || ct.blueMultiplier !== 1 ||
         ct.alphaMultiplier !== 1 || ct.redOffset || ct.greenOffset || ct.blueOffset || ct.alphaOffset)) {
-      applyPixelColorMatrix(ctx, [
+      colorReadbackBlocked = applyPixelColorMatrix(ctx, [
         ct.redMultiplier, 0, 0, 0, ct.redOffset,
         0, ct.greenMultiplier, 0, 0, ct.greenOffset,
         0, 0, ct.blueMultiplier, 0, ct.blueOffset,
         0, 0, 0, ct.alphaMultiplier, ct.alphaOffset,
-      ], colorBounds);
+      ], colorBounds) === true;
     }
-    if (!Array.isArray(filters)) return;
+    if (!Array.isArray(filters)) return colorReadbackBlocked;
     for (var i = 0; i < filters.length; i++) {
       var filter = filters[i];
       if (!filter) continue;
@@ -9775,6 +10214,7 @@
         applyPixelColorMatrix(ctx, filter.matrix);
       }
     }
+    return colorReadbackBlocked;
   }
 
   function blendModeToCanvas(mode) {
@@ -9815,32 +10255,53 @@
     if (paragraphFormat) style.paragraphFormat = paragraphFormat;
   }
 
-  function parseHtmlTextLines(markup, baseStyle, sheet) {
+  function parseHtmlTextLines(markup, baseStyle, sheet, condenseWhite) {
     var align, listStyle, lines = [{ runs: [] }], style = Object.assign({}, baseStyle), stack = [], trailingParagraph = false;
-    var paragraphStart, lastContentLine = -1, hasEmptyParagraphs = false;
+    var paragraphStart, lastContentLine = -1, hasEmptyParagraphs = false, pendingWhite;
     function newLine(continuation) {
+      pendingWhite = null;
       lines.push({ runs: [], align: align, listStyle: listStyle, format: style.paragraphFormat, continuation: continuation });
     }
     function syncEmptyLineFormat() {
       var line = lines[lines.length - 1];
       if (!line.runs.length) line.format = style.paragraphFormat;
     }
+    function addRun(text, style) {
+      trailingParagraph = false;
+      lastContentLine = lines.length - 1;
+      var runs = lines[lines.length - 1].runs, last = runs[runs.length - 1];
+      if (last && !last.tab && last.style.bold === style.bold && last.style.italic === style.italic &&
+          last.style.underline === style.underline && last.style.font === style.font &&
+          last.style.explicitFace === style.explicitFace &&
+          last.style.size === style.size && last.style.color === style.color &&
+          last.style.letterSpacing === style.letterSpacing && last.style.kerning === style.kerning &&
+          last.style.href === style.href && last.style.target === style.target) last.text += text;
+      else runs.push({ text: text, style: Object.assign({}, style) });
+    }
+    function flushWhite() {
+      if (pendingWhite) addRun(' ', pendingWhite);
+      pendingWhite = null;
+    }
     function addText(value) {
       value = decodeTextEntities(value);
+      if (condenseWhite) {
+        value = value.replace(/[ \t\f\r\n]+/g, ' ');
+        if (value.startsWith(' ')) {
+          if (!pendingWhite && lines[lines.length - 1].runs.length) pendingWhite = style;
+          value = value.slice(1);
+        }
+        if (!value) return;
+        flushWhite();
+        if (value.endsWith(' ')) {
+          pendingWhite = style;
+          value = value.slice(0, -1);
+        }
+        addRun(value, style);
+        return;
+      }
       var parts = value.split(/\r\n|\r|\n/);
       for (var i = 0; i < parts.length; i++) {
-        if (parts[i]) {
-          trailingParagraph = false;
-          lastContentLine = lines.length - 1;
-          var runs = lines[lines.length - 1].runs, last = runs[runs.length - 1];
-          if (last && !last.tab && last.style.bold === style.bold && last.style.italic === style.italic &&
-              last.style.underline === style.underline && last.style.font === style.font &&
-              last.style.explicitFace === style.explicitFace &&
-              last.style.size === style.size && last.style.color === style.color &&
-              last.style.letterSpacing === style.letterSpacing && last.style.kerning === style.kerning &&
-              last.style.href === style.href && last.style.target === style.target) last.text += parts[i];
-          else runs.push({ text: parts[i], style: Object.assign({}, style) });
-        }
+        if (parts[i]) addRun(parts[i], style);
         if (i < parts.length - 1) { newLine(true); trailingParagraph = false; }
       }
     }
@@ -9859,6 +10320,7 @@
       if (tag === 'br' || tag === 'sbr') { newLine(true); trailingParagraph = false; continue; }
       if (tag === 'tab') {
         if (!closing) {
+          flushWhite();
           lines[lines.length - 1].runs.push({ text: '\t', tab: true, style: Object.assign({}, style) });
           trailingParagraph = false;
           lastContentLine = lines.length - 1;
@@ -9902,7 +10364,10 @@
       else if (tag === 'i' || tag === 'em') next.italic = true;
       else if (tag === 'u') next.underline = true;
       else if (tag === 'font') {
-        if (attrs.color) next.color = attrs.color;
+        if (attrs.color) {
+          next.color = attrs.color;
+          next.explicitFontColor = true;
+        }
         if (attrs.face) {
           next.font = attrs.face;
           next.explicitFace = true;
@@ -9917,7 +10382,10 @@
       } else if (tag === 'a') {
         next.href = attrs.href || '';
         next.target = attrs.target || '';
-        if (next.href) { next.color = '#0000ee'; next.underline = true; }
+        if (next.href) {
+          if (!next.explicitFontColor) next.color = '#0000ee';
+          next.underline = true;
+        }
       } else if (tag === 'textformat') {
         next.paragraphFormat = Object.assign({}, style.paragraphFormat);
         for (var key of ['leftMargin', 'rightMargin', 'indent', 'blockIndent', 'leading']) {
@@ -9955,9 +10423,11 @@
   }
 
   function setTextRunFont(ctx, style) {
-    var family = String(style.font || 'Arial').replace(/["\\]/g, '\\$&');
-    ctx.font = (style.italic ? 'italic ' : '') + (style.bold ? 'bold ' : '') + style.size + 'px "' + family + '"';
+    var name = String(style.font || 'Arial');
+    var family = flashDeviceFontAlias(name) || '"' + name.replace(/["\\]/g, '\\$&') + '"';
+    ctx.font = (style.italic ? 'italic ' : '') + (style.bold ? 'bold ' : '') + style.size + 'px ' + family;
     if ('letterSpacing' in ctx) ctx.letterSpacing = style.letterSpacing + 'px';
+    if ('fontKerning' in ctx) ctx.fontKerning = style.kerning == null ? 'auto' : style.kerning ? 'normal' : 'none';
   }
 
   var embeddedFontLookups = new WeakMap();
@@ -10022,7 +10492,7 @@
       descent: font.layout.descent * scale, embeddedGlyphs: glyphs, embeddedScale: scale };
   }
 
-  function paintEmbeddedTextRun(ctx, run, x, baseline) {
+  function paintEmbeddedTextRun(ctx, run, x, baseline, colorRanges, color) {
     if (!run.embeddedGlyphs || typeof Path2D === 'undefined') return false;
     for (var glyph of run.embeddedGlyphs) {
       if (!glyph.outline?.path?.length) continue;
@@ -10038,6 +10508,7 @@
         embeddedGlyphPaths.set(glyph.outline, path);
       }
       ctx.save();
+      if (colorRanges) ctx.fillStyle = textPaintColor(colorRanges, run.start + glyph.index, color);
       ctx.translate(x + glyph.x, baseline);
       ctx.scale(run.embeddedScale, run.embeddedScale);
       ctx.fill(path, 'nonzero');
@@ -10090,9 +10561,10 @@
 
   function styledTextParagraphs(field, baseStyle) {
     if (field._htmlTextExplicit) {
-      return parseHtmlTextLines(field.htmlText, baseStyle, field.styleSheet).map(function (line, index, lines) {
-        return Object.assign({}, line, { terminator: index + 1 < lines.length ? '\n' : '' });
-      });
+      return parseHtmlTextLines(field.htmlText, baseStyle, field.styleSheet, field._htmlCondenseWhite)
+        .map(function (line, index, lines) {
+          return Object.assign({}, line, { terminator: index + 1 < lines.length ? '\n' : '' });
+        });
     }
     var parts = String(field.text || '').split(/(\r\n|\r|\n)/), paragraphs = [];
     for (var i = 0; i < parts.length; i += 2) {
@@ -10215,14 +10687,16 @@
   function layoutTextField(field, ctx, fitAuthoredField = false) {
     var fixedSize = fixedTextFieldSizes.get(field), baseSize = fixedSize || field;
     var width = Math.max(0, +baseSize.width || 0), height = Math.max(0, +baseSize.height || 0);
-    var fitToContent = fitAuthoredField || (!!fixedSize && textFieldFitsContent(field));
+    var fitHeight = fitAuthoredField || (!!fixedSize && textFieldFitsContent(field));
+    var fitWidth = fitHeight && !field.wordWrap;
     var format = field.defaultTextFormat || {};
     var letterSpacing = +format.letterSpacing;
     var baseStyle = {
       size: +format.size > 0 ? +format.size : 12,
       font: String(format.font || 'Arial'),
       bold: !!format.bold, italic: !!format.italic, underline: !!format.underline,
-      kerning: !!format.kerning, embeddedFont: field.embedFonts ? field._swoofEmbeddedFont : null,
+      kerning: format.kerning == null ? null : !!format.kerning,
+      embeddedFont: field.embedFonts ? field._swoofEmbeddedFont : null,
       embeddedFontDefinitions: field.embedFonts ? field._swoofEmbeddedFontDefinitions : null,
       embeddedFontAliases: field.embedFonts ? field._swoofEmbeddedFontAliases : null,
       letterSpacing: Number.isFinite(letterSpacing) ? letterSpacing : 0,
@@ -10232,7 +10706,7 @@
     var align = String(format.align || 'left').toLowerCase();
     var margin = Math.max(0, +format.leftMargin || 0), right = Math.max(0, +format.rightMargin || 0);
     var indent = +format.indent || 0, leading = +format.leading || 0;
-    var state = [field.text, field._htmlTextExplicit && field.htmlText, field.wordWrap, width, height, fitToContent,
+    var state = [field.text, field._htmlTextExplicit && field.htmlText, field._htmlCondenseWhite, field.wordWrap, width, height, fitHeight,
       baseStyle.size, baseStyle.font, baseStyle.bold, baseStyle.italic, baseStyle.underline, baseStyle.color,
       baseStyle.kerning, baseStyle.embeddedFont, baseStyle.embeddedFontDefinitions, baseStyle.embeddedFontAliases, baseStyle.letterSpacing,
       align, margin, right, indent, leading, baseStyle.password, field.styleSheet, field.styleSheet?._revision];
@@ -10252,7 +10726,7 @@
       var rightMargin = Math.max(0, paragraphFormat.rightMargin ?? right);
       var firstIndent = paragraph.continuation ? 0 : (paragraphFormat.indent ?? indent);
       var lineLeading = paragraphFormat.leading ?? leading;
-      var lineAlign = width > 0 || fitToContent ? paragraph.align || paragraphFormat.align || align : 'left';
+      var lineAlign = width > 0 || fitWidth ? paragraph.align || paragraphFormat.align || align : 'left';
       var availableWidth = function (index) {
         return width > 0 ? Math.max(0, width - leftMargin - rightMargin - (index === 0 ? firstIndent : 0)) : Infinity;
       };
@@ -10291,7 +10765,7 @@
           marker: marker, markerAdvance: bulletAdvance, x: x, y: y, width: lineWidth,
           height: lineHeight, ascent: ascent, descent: descent, leading: lineLeading };
         lines.push(line);
-        if (fitToContent) {
+        if (fitWidth) {
           fittedWidth = Math.max(fittedWidth, x + lineWidth + rightMargin);
           if (lineAlign !== 'left') fittedAlignments.push({ line: line, align: lineAlign, rightMargin: rightMargin });
         } else alignTextRow(line, lineAlign, width, rightMargin);
@@ -10301,17 +10775,17 @@
       }
       position += source.length;
     }
-    if (fitToContent) {
+    if (fitWidth) {
       width = fittedWidth;
-      height = y;
       for (var entry of fittedAlignments) alignTextRow(entry.line, entry.align, width, entry.rightMargin);
     }
+    if (fitHeight) height = y;
     var firstAtEnd = height > 0 ? lines.length - 1 : 0;
     while (firstAtEnd > 0 && lines[lines.length - 1].y - lines[firstAtEnd - 1].y < height) firstAtEnd--;
     return field._swoofTextLayout = {
       state: state, lines: lines, width: width, height: height,
       textWidth: widestLine, textHeight: y, maxScrollV: firstAtEnd + 1,
-      maxScrollH: fitToContent || field.wordWrap ? 0 : Math.max(0, Math.ceil(horizontalOverflow)),
+      maxScrollH: fitWidth || field.wordWrap ? 0 : Math.max(0, Math.ceil(horizontalOverflow)),
     };
   }
 
@@ -10353,18 +10827,52 @@
     return true;
   }
 
-  function paintTextGlyphRun(ctx, run, x, baseline, appliedColor) {
+  function textPaintColor(ranges, index, color) {
+    var low = 0, high = ranges?.length || 0;
+    while (low < high) {
+      var middle = (low + high) >>> 1, range = ranges[middle];
+      if (index < range.start) high = middle;
+      else if (index >= range.end) low = middle + 1;
+      else { color = range.color; break; }
+    }
+    return typeof color === 'string' ? color : cssColor(color, 1);
+  }
+
+  function paintRangedDeviceText(ctx, run, x, y, ranges, color) {
+    var start = 0, index = 0, segment = '', segmentColor = textPaintColor(ranges, run.start, color);
+    for (var character of run.text) {
+      var characterColor = textPaintColor(ranges, run.start + index, color);
+      if (characterColor !== segmentColor) {
+        ctx.fillStyle = segmentColor;
+        ctx.fillText(segment, x + textRunAdvance(run, start, ctx), y);
+        start = index;
+        segment = '';
+        segmentColor = characterColor;
+      }
+      segment += run.style.password ? '*' : character;
+      index += character.length;
+    }
+    ctx.fillStyle = segmentColor;
+    ctx.fillText(segment, x + textRunAdvance(run, start, ctx), y);
+  }
+
+  function paintTextGlyphRun(ctx, run, x, baseline, appliedColor, colorRanges) {
     var color = appliedColor ?? run.style.color;
-    ctx.fillStyle = typeof color === 'string' ? color : cssColor(color, 1);
-    if (run.tab || paintEmbeddedTextRun(ctx, run, x, baseline)) return;
+    ctx.fillStyle = textPaintColor(null, 0, color);
+    if (run.tab || paintEmbeddedTextRun(ctx, run, x, baseline, colorRanges, color)) return;
     setTextRunFont(ctx, run.style);
     if (run.spacedGlyphs) {
-      for (var glyph of run.spacedGlyphs) ctx.fillText(glyph.text, x + glyph.x, baseline - run.ascent);
+      for (var glyph of run.spacedGlyphs) {
+        if (colorRanges) ctx.fillStyle = textPaintColor(colorRanges, run.start + glyph.index, color);
+        ctx.fillText(glyph.text, x + glyph.x, baseline - run.ascent);
+      }
+    } else if (colorRanges && run.text.length) {
+      paintRangedDeviceText(ctx, run, x, baseline - run.ascent, colorRanges, color);
     } else ctx.fillText(run.displayText ?? run.text, x, baseline - run.ascent);
   }
 
   /** Paint plain or a small supported htmlText subset into the Canvas display tree. */
-  function paintTextField(ctx, field, fitAuthoredField, appliedColor) {
+  function paintTextField(ctx, field, fitAuthoredField, appliedColor, colorRanges = textFieldColorRanges.get(field)) {
     field._swoofLinkRegions = [];
     ctx.save();
     var layout = layoutTextField(field, ctx, fitAuthoredField);
@@ -10385,7 +10893,7 @@
       if (line.marker) paintTextGlyphRun(ctx, line.marker, x - line.markerAdvance, baseline, appliedColor);
       for (var run of line.runs) {
         var runY = baseline - run.ascent;
-        paintTextGlyphRun(ctx, run, x, baseline, appliedColor);
+        paintTextGlyphRun(ctx, run, x, baseline, appliedColor, colorRanges);
         if (run.style.underline && ctx.fillRect) ctx.fillRect(x, runY + run.style.size + 1, run.width, Math.max(1, run.style.size / 16));
         if (!run.style.password && run.style.href && run.width > 0) {
           var linkX = Math.max(0, x), linkY = Math.max(0, y);
@@ -10404,9 +10912,36 @@
 
   var authoredTextFields = new WeakMap();
   var authoredCanvasTextViewports = new WeakMap();
-  function paintAuthoredText(ctx, info, matrix, clip, content, html, font, fontDefinitions) {
-    var bounds = info.bounds;
+  function authoredTextFormatNumber(value, fallback = 0) {
+    var number = +(value ?? fallback);
+    return Number.isFinite(number) ? number : fallback;
+  }
+  function authoredTextBounds(bounds, clip) {
+    if (!bounds || !(clip?._swoofAuthoredText || clip?._swoofAvm1TextField)) return bounds;
+    var width = +clip.width, height = +clip.height;
+    width = Number.isFinite(width) ? Math.max(0, width) : bounds.w;
+    height = Number.isFinite(height) ? Math.max(0, height) : bounds.h;
+    var x = bounds.x;
+    if (textFieldUsesCenteredAutoSize(clip)) {
+      var fixedWidth = +(fixedTextFieldSizes.get(clip)?.width ?? bounds.w);
+      if (Number.isFinite(fixedWidth)) x = (x || 0) + (Math.max(0, fixedWidth) - width) / 2;
+    }
+    return x === bounds.x && width === bounds.w && height === bounds.h ? bounds : { x: x, y: bounds.y, w: width, h: height };
+  }
+
+  function paintAuthoredText(ctx, info, matrix, clip, content, html, font, fontDefinitions,
+    bounds = authoredTextBounds(info.bounds, clip)) {
     if (!bounds) return false;
+    var liveTextField = clip?._swoofAuthoredText || clip?._swoofAvm1TextField;
+    var wordWrap = liveTextField ? clip.wordWrap : info.wordWrap;
+    var fitAuthoredField = (liveTextField && textFieldFitsContent(clip)) ||
+      (info.autoSize === true && info.readOnly && !wordWrap && clip?.type !== TextFieldType.INPUT);
+    var canPaintWidth = bounds.w > 0 || (fitAuthoredField && !wordWrap);
+    var canPaintHeight = bounds.h > 0 || fitAuthoredField;
+    if (bounds !== info.bounds && !(canPaintWidth && canPaintHeight)) {
+      authoredCanvasTextViewports.delete(clip);
+      return true;
+    }
     var field = authoredTextFields.get(info);
     if (!field) {
       field = new TextField();
@@ -10414,41 +10949,48 @@
     }
     field.width = bounds.w;
     field.height = bounds.h;
-    field.border = info.border;
+    field.background = liveTextField ? clip.background : false;
+    field.backgroundColor = liveTextField ? clip.backgroundColor : 0xffffff;
+    field.border = liveTextField ? clip.border : info.border;
+    field.borderColor = liveTextField ? clip.borderColor : 0;
     field.multiline = info.multiline;
-    var liveTextField = clip?._swoofAuthoredText || clip?._swoofAvm1TextField;
-    field.wordWrap = liveTextField ? clip.wordWrap : info.wordWrap;
+    field.wordWrap = wordWrap;
     field.styleSheet = clip?.styleSheet;
     field.displayAsPassword = !!(clip?.password ?? clip?.displayAsPassword ?? info.password);
     field._swoofEmbeddedFont = font;
     field._swoofEmbeddedFontDefinitions = fontDefinitions;
     field.embedFonts = !!font && clip?.embedFonts !== false;
     var format = field.defaultTextFormat;
-    format.font = info.font || 'Arial';
+    var deviceFont = !field.embedFonts && clip?.defaultTextFormat?.font;
+    format.font = deviceFont || info.font || 'Arial';
     var liveFontSize = +clip?.defaultTextFormat?.size;
     format.size = Number.isFinite(liveFontSize) && liveFontSize > 0 ? liveFontSize : (info.fontSize || 12);
     format.color = clip?.textColor ?? info.color;
     format.bold = field.embedFonts ? null : (clip?.defaultTextFormat?.bold ?? info.bold);
     format.italic = field.embedFonts ? null : (clip?.defaultTextFormat?.italic ?? info.italic);
-    format.align = info.align;
-    format.leftMargin = info.leftMargin || 0;
-    format.rightMargin = info.rightMargin || 0;
-    format.indent = info.indent || 0;
-    format.leading = info.leading || 0;
+    format.align = clip?.defaultTextFormat?.align || info.align;
+    format.leftMargin = authoredTextFormatNumber(clip?.defaultTextFormat?.leftMargin, info.leftMargin);
+    format.rightMargin = authoredTextFormatNumber(clip?.defaultTextFormat?.rightMargin, info.rightMargin);
+    format.indent = authoredTextFormatNumber(clip?.defaultTextFormat?.indent, info.indent);
+    var leading = +(clip?.defaultTextFormat?.leading ?? info.leading ?? 0);
+    format.leading = Number.isFinite(leading) ? leading : (info.leading || 0);
     format.kerning = clip?.defaultTextFormat?.kerning;
     format.letterSpacing = clip?.defaultTextFormat?.letterSpacing;
     var requestedH = clip?.scrollH, requestedV = clip?.scrollV;
     field.scrollH = requestedH ?? clip?.hscroll ?? 0;
     field.scrollV = requestedV ?? clip?.scroll ?? 1;
     if (html) {
-      if (!field._htmlTextExplicit || field.htmlText !== content) field.htmlText = content;
+      field.condenseWhite = !!clip?._htmlCondenseWhite;
+      if (!field._htmlTextExplicit || field.htmlText !== content || field._htmlCondenseWhite !== field.condenseWhite) {
+        field.htmlText = content;
+      }
     } else if (field._htmlTextExplicit || field.text !== content) field.text = content;
     ctx.save();
     try {
       ctx.setTransform(matrix.a, matrix.b, matrix.c, matrix.d, matrix.tx / 20, matrix.ty / 20);
       ctx.translate(bounds.x || 0, bounds.y || 0);
-      var fitAuthoredField = info.autoSize === true && info.readOnly && !field.wordWrap && clip?.type !== TextFieldType.INPUT;
-      paintTextField(ctx, field, fitAuthoredField, clip?._swoofAppliedTextColor);
+      var colorRanges = !html && content === clip?.text ? textFieldColorRanges.get(clip) : undefined;
+      paintTextField(ctx, field, fitAuthoredField, clip?._swoofAppliedTextColor, colorRanges);
       if (clip instanceof TextField) authoredCanvasTextViewports.set(clip, {
         requestedV: requestedV, requestedH: requestedH, scrollV: field.scrollV, scrollH: field.scrollH,
         maxScrollV: field._swoofTextLayout.maxScrollV,
@@ -10958,6 +11500,54 @@
   Avm1LocalConnection.prototype.close = function () {
     if (localConnectionStates.get(this).registration) LocalConnection.prototype.close.call(this);
   };
+
+  var pendingSocketFailures = new WeakMap();
+  function Socket(host, port) {
+    EventDispatcher.call(this);
+    this.endian = Endian.BIG_ENDIAN;
+    this.objectEncoding = ByteArray.defaultObjectEncoding;
+    this.timeout = 20000;
+    if (host != null || (port | 0) !== 0) this.connect(host, port);
+  }
+  Socket.prototype = Object.create(EventDispatcher.prototype, { constructor: { value: Socket } });
+  Object.defineProperties(Socket.prototype, {
+    connected: { get: function () { return false; } },
+    bytesAvailable: { get: function () { return 0; } },
+    bytesPending: { get: function () { return 0; } },
+  });
+  function socketNotOpen() { throw new Error('Socket is not open'); }
+  Socket.prototype.connect = function (host, port) {
+    port |= 0;
+    if (port < 0 || port > 65535) {
+      var error = new Error('Socket port is outside the TCP range');
+      error.name = 'SecurityError';
+      throw error;
+    }
+    var previous = pendingSocketFailures.get(this);
+    if (previous != null) clearTimeout(previous);
+    // The browser host has no raw TCP transport. Deliver the ordinary
+    // failure event so ActionScript can continue through its offline path.
+    var socket = this;
+    var failure = setTimeout(function () {
+      if (pendingSocketFailures.get(socket) !== failure) return;
+      pendingSocketFailures.delete(socket);
+      socket.dispatchEvent(new IOErrorEvent(IOErrorEvent.IO_ERROR, false, false,
+        'Raw TCP sockets are unavailable in this browser.'));
+    }, 0);
+    pendingSocketFailures.set(socket, failure);
+  };
+  Socket.prototype.close = function () {
+    var failure = pendingSocketFailures.get(this);
+    if (failure == null) socketNotOpen();
+    pendingSocketFailures.delete(this);
+    clearTimeout(failure);
+  };
+  for (var socketOperation of [
+    'flush', 'readBoolean', 'readByte', 'readBytes', 'readDouble', 'readFloat', 'readInt', 'readMultiByte',
+    'readObject', 'readShort', 'readUnsignedByte', 'readUnsignedInt', 'readUnsignedShort', 'readUTF', 'readUTFBytes',
+    'writeBoolean', 'writeByte', 'writeBytes', 'writeDouble', 'writeFloat', 'writeInt', 'writeMultiByte',
+    'writeObject', 'writeShort', 'writeUnsignedInt', 'writeUTF', 'writeUTFBytes',
+  ]) Socket.prototype[socketOperation] = socketNotOpen;
 
   var URLLoaderDataFormat = { TEXT: 'text', BINARY: 'binary', VARIABLES: 'variables' };
 
@@ -12928,6 +13518,8 @@
     StageQuality: StageQuality,
     TextFieldType: TextFieldType,
     TextFieldAutoSize: TextFieldAutoSize,
+    AntiAliasType: AntiAliasType,
+    GridFitType: GridFitType,
     BlendMode: BlendMode,
     DisplayObject: DisplayObject,
     InteractiveObject: InteractiveObject,
@@ -12938,6 +13530,7 @@
     Sprite: Sprite,
     Shape: Shape,
     MovieClip: MovieClip,
+    FrameLabel: FrameLabel,
     SimpleButton: SimpleButton,
     BitmapData: BitmapData,
     BitmapDataChannel: BitmapDataChannel,
@@ -12969,6 +13562,7 @@
     GlowFilter: GlowFilter,
     Mouse: Mouse,
     MouseCursor: MouseCursor,
+    MouseCursorData: MouseCursorData,
     Multitouch: Multitouch,
     MultitouchInputMode: MultitouchInputMode,
     Key: Key,
@@ -12983,6 +13577,7 @@
     Capabilities: Capabilities,
     URLLoader: URLLoader,
     URLLoaderDataFormat: URLLoaderDataFormat,
+    Socket: Socket,
     LocalConnection: LocalConnection,
     URLRequest: URLRequest,
     URLRequestHeader: URLRequestHeader,
@@ -13070,6 +13665,7 @@
   asPackages.display.Sprite = Sprite;
   asPackages.display.Shape = Shape;
   asPackages.display.MovieClip = MovieClip;
+  asPackages.display.FrameLabel = FrameLabel;
   asPackages.display.SimpleButton = SimpleButton;
   asPackages.display.BitmapData = BitmapData;
   asPackages.display.BitmapDataChannel = BitmapDataChannel;
@@ -13083,6 +13679,8 @@
   asPackages.text.TextLineMetrics = TextLineMetrics;
   asPackages.text.TextFieldType = TextFieldType;
   asPackages.text.TextFieldAutoSize = TextFieldAutoSize;
+  asPackages.text.AntiAliasType = AntiAliasType;
+  asPackages.text.GridFitType = GridFitType;
   asPackages.text.engine = textEngine;
   Object.assign(builtins, textEngine);
   asPackages.media.Sound = Sound;
@@ -13106,6 +13704,7 @@
   asPackages.filters.GlowFilter = GlowFilter;
   asPackages.ui.Mouse = Mouse;
   asPackages.ui.MouseCursor = MouseCursor;
+  asPackages.ui.MouseCursorData = MouseCursorData;
   asPackages.ui.Multitouch = Multitouch;
   asPackages.ui.MultitouchInputMode = MultitouchInputMode;
   asPackages.ui.Keyboard = Keyboard;
@@ -13121,6 +13720,7 @@
   asPackages.net.SharedObject = SharedObject;
   asPackages.net.URLLoader = URLLoader;
   asPackages.net.URLLoaderDataFormat = URLLoaderDataFormat;
+  asPackages.net.Socket = Socket;
   asPackages.net.LocalConnection = LocalConnection;
   asPackages.net.URLRequest = URLRequest;
   asPackages.net.URLRequestHeader = URLRequestHeader;
@@ -13339,17 +13939,30 @@
     createMovieFontLookup: createMovieFontLookup,
     createMovieTextBlock: createMovieTextBlock,
     createMovieTextField: createMovieTextField,
+    flashDeviceFontAlias: flashDeviceFontAlias,
+    applyCsmTextSettings: applyCsmTextSettings,
+    bindTextFieldSize: bindTextFieldSize,
     bindAvm1TextFieldSize: bindTextFieldSize,
     bindAvm1TextFieldScroll: bindAvm1TextFieldScroll,
+    bindAvm1TextFieldFormat: bindAvm1TextFieldFormat,
     broadcastAvm1TextField: broadcastAvm1TextField,
     commitAvm1TextFieldScroll: commitAvm1TextFieldScroll,
     Avm1LocalConnection: Avm1LocalConnection,
     createMovieLoader: createMovieLoader,
     registerCompiledSwf: registerCompiledSwf,
     stage: stageSingleton,
+    registerIndexedAuthoredChildren: function (container, materialize) {
+      if (container instanceof DisplayObjectContainer) indexedAuthoredChildren.set(container, materialize);
+    },
+    dispatchPendingStageRender: dispatchPendingStageRender,
     allowStageMouseFocusChange: allowStageMouseFocusChange,
     enterFrameBeacon: enterFrameBeacon,
     setCanvasHoverRouting: function (isAuthoredTarget) { canvasAuthoredTarget = isAuthoredTarget; },
+    hasStagePrimaryDispatch: function (event) { return stagePrimaryDispatches.has(event); },
+    primaryClickType: primaryClickType,
+    cancelPrimaryClickSequence: function (target) {
+      if (lastPrimaryClick?.button === target) lastPrimaryClick = null;
+    },
     setCanvasTouchRouting: function (pick) { canvasAuthoredTouchPick = pick; },
     setCanvasTimelineOrder: function (compare) { canvasTimelineOrder = compare; },
     canvasPointerTargetAt: canvasProgrammaticPointerAt,
@@ -13359,6 +13972,7 @@
     normalizeFlashWheelDelta: normalizeFlashWheelDelta,
     openContextMenu: openContextMenu,
     pointerPassesDisplayMasks: pointerPassesDisplayMasks,
+    pointerHitsLinkedChildArtwork: pointerHitsLinkedChildArtwork,
     pointerMaskContains: pointerMaskContains,
     isDisplayMask: function (node) { return displayMaskOwners.has(node); },
     assignedDisplayMask: function (node) { return displayMasks.get(node); },
@@ -13366,14 +13980,16 @@
     registerAuthoredSpriteSizing: registerAuthoredSpriteSizing,
     paintStageMask: paintStageMask,
     bitmapStencilHasPixel: bitmapStencilHasPixel,
-    setCanvasHoveredButton: function (button, cursorTarget) {
+    setCanvasHoveredButton: function (button, cursorTarget, legacyControl) {
       _hoveredButton = button;
-      setMouseCursorTarget(cursorTarget === undefined ? button : cursorTarget);
+      setMouseCursorTarget(cursorTarget === undefined ? button : cursorTarget, legacyControl);
     },
     focusCanvasPointerTarget: focusCanvasPointerTarget,
     setMovieClipButtonState: setMovieClipButtonState,
     renderDisplayTree: renderDisplayTree,
     renderTimelineStage: renderTimelineStage,
+    authoredTextBounds: authoredTextBounds,
+    authoredTextFormatNumber: authoredTextFormatNumber,
     paintAuthoredText: paintAuthoredText,
     commitAvm1CanvasTextViewport: commitAvm1CanvasTextViewport,
     scrollCanvasText: scrollCanvasText,
@@ -13385,12 +14001,22 @@
     effectRasterCache: effectRasterCache,
     hitTestTextLink: topmostTextLinkAt,
     activateTextLink: activateTextLink,
+    dispatchOffstageFrameConstructed: function (target) {
+      if (hasDirectFrameListener(target, Event.FRAME_CONSTRUCTED)) dispatchDirectFrameEvent(target, Event.FRAME_CONSTRUCTED);
+    },
     /** Dispatch frame pulse for Animator* / enterFrameBeacon / stage listeners. */
     pulseFrameEvents: function () {
+      var registered = Array.from(enterFrameReceivers);
+      var notified = new Set();
+      function enterFrame(node) {
+        if (notified.has(node)) return;
+        notified.add(node);
+        dispatchDirectFrameEvent(node, Event.ENTER_FRAME);
+      }
       function pulse(node) {
         if (!node || typeof node.dispatchEvent !== 'function') return;
+        if (hasDirectFrameListener(node, Event.ENTER_FRAME)) enterFrame(node);
         try {
-          node.dispatchEvent(new Event(Event.ENTER_FRAME));
           node.dispatchEvent(new Event(Event.FRAME_CONSTRUCTED));
           node.dispatchEvent(new Event(Event.EXIT_FRAME));
         } catch (_) {}
@@ -13405,6 +14031,13 @@
         enterFrameBeacon.dispatchEvent(new Event(Event.EXIT_FRAME));
       } catch (_) {}
       try { pulse(stageSingleton); } catch (_) {}
+      for (var receiver of registered) {
+        if (!enterFrameReceivers.has(receiver)) continue;
+        var target = weakFrameReceivers ? receiver.deref() : receiver;
+        if (!target) enterFrameReceivers.delete(receiver);
+        else if (!hasDirectFrameListener(target, Event.ENTER_FRAME)) unregisterEnterFrameReceiver(target);
+        else enterFrame(target);
+      }
     },
     createTimelineAudio: createTimelineAudio,
     createMovieSoundScope: createMovieSoundScope,

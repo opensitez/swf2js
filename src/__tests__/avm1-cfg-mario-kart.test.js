@@ -29,14 +29,13 @@ it('runs Mario Kart Flash’s authored preloader using the adjacent action data'
     root._swoofSourceBytes = ${doc.header.fileLength};
     root.movLoader = { gotoAndStop(frame) { this.currentFrame = frame; } };
     var navigation = [];
-    root.gotoAndStop = label => navigation.push(label);
-    root.play = () => navigation.push('play');
+    root.gotoAndPlay = label => navigation.push(label);
     for (const action of FRAME_SCRIPTS[0]) action.call(root);
     ({ loaded: root.nBytesLoaded, total: root.nBytesTotal, progress: root.nPercentLoaded,
       meter: root.movLoader.currentFrame, navigation });
   `);
   expect(result).toEqual({ loaded: doc.header.fileLength, total: doc.header.fileLength,
-    progress: 100, meter: 100, navigation: ['LOADED', 'play'] });
+    progress: 100, meter: 100, navigation: ['LOADED'] });
 });
 
 function movieCanvas(listeners = {}) {

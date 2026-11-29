@@ -3,6 +3,7 @@ import { readFileSync } from 'fs';
 import * as acorn from 'acorn';
 import { parse } from '../parser/swf-parser.js';
 import { decode, decodeTag } from '../decoder/tag-decoder.js';
+import { TAG } from '../decoder/tag-types.js';
 import { buildDisplayList, buildFramesFromTags } from '../transpiler/timeline/display-list.js';
 import { generateTimelineEngine, hitTestButtonGeometry, normalizeSceneGotoArguments, resolveTimelineFrame, sceneNavigationFrame, timelineEngineFactorySource, timelineHelpersSource } from '../transpiler/timeline/timeline-codegen.js';
 import { AVM1_RUNTIME_STUB, transpileAvm1 } from '../transpiler/avm1/avm1-transpiler.js';
@@ -46,6 +47,25 @@ function makeTimeline(fixtureFrames = frames, characters = {}, fixtureScript = '
 }
 
 describe('root timeline scenes', () => {
+  it('uses live Stage frame rates while keeping catch-up paints bounded', () => {
+    const { timeline, main } = makeTimeline([{ places: [] }], {}, `
+      main.animationFrames = [];
+      requestAnimationFrame = callback => main.animationFrames.push(callback);
+    `);
+    const paints = [];
+    timeline.render = () => paints.push(timeline._ticks);
+    main.stage.frameRate = 50;
+    timeline.start();
+    function pump(time) {
+      main.animationFrames.shift()(time);
+      return timeline._ticks;
+    }
+    expect([pump(0), pump(20)]).toEqual([0, 1]);
+    main.stage.frameRate = 25;
+    expect([pump(40), pump(60), pump(1060)]).toEqual([1, 2, 5]);
+    expect(paints).toEqual([1, 2, 5]);
+  });
+
   it('keeps movie playheads and scene callbacks independent in the shared factory', () => {
     const factory = runInNewContext(`
       var __swoof_swflib = { timelineHelpers: ${timelineHelpersSource()} };
@@ -86,6 +106,59 @@ describe('root timeline scenes', () => {
     expect(first.movieGlobal.__swoof_bindAs3SymbolInstance).not.toBe(second.movieGlobal.__swoof_bindAs3SymbolInstance);
   });
 
+  it('steps an imported Age of War 2 unit with its own symbol data under the host clock', async () => {
+    const { doc } = await parse(readFileSync('Swf/age-of-war-2.swf'));
+    const payload = doc.tags.find(tag => tag.code === TAG.DefineBinaryData && (tag.data[0] | (tag.data[1] << 8)) === 80);
+    const { doc: units, diagnostics } = await parse(payload.data.subarray(6));
+    const unit = units.tags.find(tag => tag.code === TAG.DefineSprite && (tag.data[0] | (tag.data[1] << 8)) === 133);
+    const symbols = new SymbolTable();
+    symbols.set(133, decodeTag(unit, units, diagnostics));
+    const { characters } = buildDisplayList([], symbols, diagnostics, { swfVersion: units.header.version });
+    const state = runInNewContext(`
+      ${SWFLIB_SOURCE}
+      __swoof_swflib.timelineHelpers = ${timelineHelpersSource()};
+      var factory = ${timelineEngineFactorySource()};
+      function makeOwner(characters, symbolClasses) {
+        const main = __swoof_swflib.stage.addChild(new MovieClip());
+        const namespace = { __swoof: { main } };
+        const engine = factory({
+          characters, frames: [{ places: [] }], frameCount: 1,
+          scenes: [{ name: 'Scene 1', offset: 0, numFrames: 1 }],
+        }, { symbolClasses, frameRate: 30, assets: [] }, {
+          global: namespace, window: namespace, runtime: __swoof_swflib, loaded: {},
+        }, {});
+        main._swoofHostTimeline = true;
+        main._swoofTimeline = engine.timeline;
+        engine.timeline.render = function () {};
+        engine.timeline.enter();
+        return { main, namespace, timeline: engine.timeline };
+      }
+      const host = makeOwner({}, []);
+      const assets = makeOwner(${JSON.stringify(characters)}, [{ id: 133, name: 'UnitFixture' }]);
+      host.main.addChild(assets.main);
+      class UnitFixture extends MovieClip {
+        constructor() {
+          super();
+          assets.namespace.__swoof_bindAs3SymbolInstance(this);
+          this.visit = [];
+          this.addFrameScript(210, function () { this.visit.push(this.currentFrame); });
+        }
+      }
+      UnitFixture.__swoofQualifiedName = 'UnitFixture';
+      const units = [host.main, host.main, assets.main].map(owner => {
+        const clip = owner.addChild(new UnitFixture());
+        clip.gotoAndPlay('walkCycle');
+        return clip;
+      });
+      host.timeline.tick();
+      const afterHost = units.map(clip => [clip.currentFrame, clip.visit.slice()]);
+      assets.timeline.tick();
+      ({ afterHost, afterChild: units.map(clip => [clip.currentFrame, clip.visit]) });
+    `);
+    expect(state.afterHost).toEqual([[211, [211]], [211, [211]], [210, []]]);
+    expect(state.afterChild).toEqual([[211, [211]], [211, [211]], [211, [211]]]);
+  });
+
   it('resolves scene-local numbers, qualified labels, and AVM1 scene bias distinctly', () => {
     expect(resolveTimelineFrame(2, 'Game', null, scenes, 7, 0, frames)).toBe(4);
     expect(resolveTimelineFrame('Game:start', null, null, scenes, 7, 0, frames)).toBe(3);
@@ -93,6 +166,19 @@ describe('root timeline scenes', () => {
     expect(resolveTimelineFrame(2, null, 3, scenes, 7, 0, frames)).toBe(4);
     expect(resolveTimelineFrame('missing', null, null, scenes, 7, 5, frames)).toBe(5);
     expect(resolveTimelineFrame(2, 'missing', null, scenes, 7, 5, frames)).toBe(5);
+  });
+
+  it('accepts an AVM1 case mismatch only when the destination is unambiguous', () => {
+    const labelled = [...frames];
+    labelled[0] = { label: 'Start' };
+    labelled[4] = { label: 'dialogue', labels: ['dialogue', 'Talk'] };
+    const seek = (label, allowCaseFallback) =>
+      resolveTimelineFrame(label, null, null, scenes, 7, 5, labelled, allowCaseFallback);
+    expect(seek('START', true)).toBe(5);
+    expect(seek('start', true)).toBe(3);
+    expect(seek('Game:START', true)).toBe(3);
+    expect(seek('TALK', true)).toBe(4);
+    expect(seek('TALK', false)).toBe(5);
   });
 
   it('supports AS2 scene-first and AS3 frame-first goto argument orders', () => {
@@ -123,6 +209,430 @@ describe('root timeline scenes', () => {
     const displayList = buildDisplayList(tags, new SymbolTable());
     expect(displayList.scenes).toEqual(scenes);
     expect(displayList.frames[3].label).toBe('start');
+  });
+
+  it('resolves earlier root FrameLabel records alongside a scene-table label', () => {
+    const tags = [
+      { type: 'ShowFrame' },
+      { type: 'FrameLabel', name: 'ready' },
+      { type: 'FrameLabel', name: 'start' },
+      { type: 'ShowFrame' },
+      { type: 'SceneAndFrameLabels', labels: [{ frame: 1, name: 'play' }] },
+    ];
+    const { frames: rootFrames, scenes: rootScenes } = buildDisplayList(tags, new SymbolTable());
+    for (const name of ['ready', 'start', 'play']) {
+      expect(resolveTimelineFrame(name, null, null, rootScenes, 2, 0, rootFrames)).toBe(1);
+    }
+  });
+
+  it('resolves the original Knightmare Tower scene by its UTF-8 name', async () => {
+    const { doc } = await parse(readFileSync('Swf/knightmare-tower.swf'));
+    const tags = doc.tags.filter(raw => raw.code === TAG.DefineSceneAndFrameLabelData || raw.code === TAG.ShowFrame)
+      .map(raw => decodeTag(raw, doc));
+    const { frames, scenes } = buildDisplayList(tags, new SymbolTable());
+    expect(scenes[0].name).toBe('Séquence 1');
+    expect(resolveTimelineFrame(2, 'Séquence 1', null, scenes, frames.length, 0, frames)).toBe(1);
+  });
+
+  it('exposes typed root and nested frame labels before authored scripts read them', async () => {
+    const { doc, diagnostics } = await parse(readFileSync('Swf/knightmare-tower.swf'));
+    const raw = doc.tags.find(raw => raw.code === TAG.DefineSprite && (raw.data[0] | (raw.data[1] << 8)) === 46);
+    const symbols = new SymbolTable();
+    symbols.set(46, decodeTag(raw, doc, diagnostics));
+    const { characters } = buildDisplayList([], symbols, diagnostics, { swfVersion: doc.header.version });
+    const { timeline, main } = makeTimeline([{ label: 'intro', labels: ['intro', 'opening'] }], characters, `
+      var SYMBOL_CLASSES = [{ id: 46, name: 'CreditsFixture' }];
+      class CreditsFixture extends MovieClip {
+        constructor() {
+          super();
+          bindAs3SymbolInstance(this);
+          this.constructedLabels = this.currentLabels;
+        }
+      }
+      CreditsFixture.__swoofQualifiedName = 'CreditsFixture';
+      main.credits = new CreditsFixture();
+      main.frameLabelType = __swoof_swflib.packages.display.FrameLabel;
+    `);
+    const pairs = labels => Array.from(labels, label => [label.name, label.frame]);
+    const typed = labels => labels.every(label => label instanceof main.frameLabelType);
+    const { credits } = main;
+    expect(pairs(credits.constructedLabels)).toEqual([['rollover', 2], ['rollout', 11]]);
+    expect(typed(credits.constructedLabels)).toBe(true);
+    credits.gotoAndStop('rollover');
+    expect(credits.currentFrameLabel).toBe('rollover');
+    expect(pairs(credits.currentLabels)).toEqual([['rollover', 2], ['rollout', 11]]);
+    timeline.enter();
+    expect(pairs(main.currentLabels)).toEqual([['intro', 1], ['opening', 1]]);
+    expect(typed(main.currentLabels)).toBe(true);
+  });
+
+  it('constructs original Strike Force Heroes settings controls before an offstage frame script', async () => {
+    const { doc, diagnostics } = await parse(readFileSync('Swf/strike-force-heroes-1.swf'));
+    const raw = doc.tags.find(tag => tag.code === TAG.DefineSprite && (tag.data[0] | (tag.data[1] << 8)) === 1132);
+    const symbols = new SymbolTable();
+    symbols.set(1132, decodeTag(raw, doc, diagnostics));
+    const { characters } = buildDisplayList([], symbols, diagnostics, { swfVersion: doc.header.version });
+    const { main, timeline } = makeTimeline([{ places: [] }], characters, `
+      var SYMBOL_CLASSES = [{ id: 1132, name: 'SettingsFixture' }];
+      class SettingsFixture extends MovieClip {
+        constructor() {
+          super();
+          bindAs3SymbolInstance(this);
+        }
+      }
+      SettingsFixture.__swoofQualifiedName = 'SettingsFixture';
+      main.menu = new Sprite();
+      main.settings = main.menu.addChild(new SettingsFixture());
+      main.visits = [];
+      main.menu.addEventListener(Event.FRAME_CONSTRUCTED, () => main.visits.push(['capture']), true);
+      main.settings.addEventListener(Event.FRAME_CONSTRUCTED, function (event) {
+        main.visits.push(['frameConstructed', this.currentFrame, event.target === this]);
+        if (this.rd_qualH) this.rd_qualH.groupName = 'qualGroup';
+      });
+      main.settings.addFrameScript(39, function () {
+        main.visits.push(['script', this.currentFrame, this.rd_qualH.groupName]);
+      });
+    `);
+    timeline.enter();
+    expect(main.settings.stage).toBeNull();
+    main.settings.gotoAndStop(40);
+    expect(main.settings.rd_qualH.parent).toBe(main.settings);
+    expect(main.visits).toEqual([['frameConstructed', 40, true], ['script', 40, 'qualGroup']]);
+    main.settings.gotoAndStop(40);
+    timeline.tick(true);
+    expect(main.visits).toHaveLength(2);
+    main.addChild(main.menu);
+    timeline.tick(true);
+    expect(main.visits.filter(visit => visit[0] === 'frameConstructed')).toHaveLength(2);
+  });
+
+  it('seeks to the original UTF-8 frame label in Grow Tower sprite 1382', async () => {
+    const { doc, diagnostics } = await parse(readFileSync('Swf/grow-tower.swf'));
+    const raw = doc.tags.find(raw => raw.code === TAG.DefineSprite && (raw.data[0] | (raw.data[1] << 8)) === 1382);
+    const symbols = new SymbolTable();
+    symbols.set(1382, decodeTag(raw, doc, diagnostics));
+    const { characters } = buildDisplayList([], symbols, diagnostics, { swfVersion: doc.header.version });
+    expect(characters[1382].frames[45].label).toBe('ｌｖｌ２');
+
+    const engine = generateTimelineEngine({
+      characters, frames: [{ places: [{ depth: 1, characterId: 1382, name: 'tower' }] }],
+    }, { frameCount: 1 });
+    const context = { ctx: null, loaded: {}, requestAnimationFrame: () => 1, SWF_VERSION: doc.header.version };
+    context.window = context;
+    const tower = runInNewContext(`
+      ${SWFLIB_SOURCE}
+      ${engine}
+      ${AVM1_RUNTIME_STUB}
+      var __swoof_root = timeline;
+      window.__swoof = { root, timeline };
+      timeline.enter();
+      root.tower;
+    `, context);
+    expect(tower.currentFrame).toBe(1);
+    tower.gotoAndStop('ｌｖｌ２');
+    expect(tower.currentFrame).toBe(46);
+    tower.gotoAndStop(1);
+    tower.gotoAndStop('ＬＶＬ２');
+    expect(tower.currentFrame).toBe(46);
+  });
+
+  it('honors both authored labels when the Rubiks Cube controller positions its pieces', async () => {
+    const { doc, diagnostics } = await parse(readFileSync('flasharchive/Rubiks Cube.swf'));
+    const symbols = new SymbolTable();
+    for (const raw of doc.tags) {
+      const id = raw.data[0] | (raw.data[1] << 8);
+      if (raw.code === TAG.DefineSprite && [984, 1951].includes(id)) symbols.set(id, decodeTag(raw, doc, diagnostics));
+    }
+    const { characters } = buildDisplayList([], symbols, diagnostics, { swfVersion: doc.header.version });
+    const controller = symbols.get(1951).tags.find(raw => raw.code === TAG.DoAction);
+    const actions = transpileAvm1(controller.data, diagnostics);
+    const engine = generateTimelineEngine({
+      characters, frames: [{ places: [{ depth: 4, characterId: 1951, name: 'qb3' }] }],
+    }, { frameCount: 1 });
+    const context = { ctx: null, loaded: {}, requestAnimationFrame: () => 1, SWF_VERSION: doc.header.version };
+    context.window = context;
+    const cube = runInNewContext(`
+      ${SWFLIB_SOURCE}
+      ${engine}
+      ${AVM1_RUNTIME_STUB}
+      var __swoof_root = timeline;
+      window.__swoof = { root, timeline };
+      timeline.enter();
+      (function () { ${actions} }).call(root.qb3);
+      root.qb3;
+    `, context);
+    expect([cube['59'].currentFrame, cube['49'].currentFrame, cube['23'].currentFrame]).toEqual([7, 20, 33]);
+    cube['59'].gotoAndStop(200);
+    cube['59'].gotoAndStop('59to11');
+    expect(cube['59'].currentFrame).toBe(7);
+  });
+
+  it('keeps repeated anonymous Blocks placements and their named children independent', async () => {
+    const { doc, diagnostics } = await parse(readFileSync('Swf/blocks.swf'));
+    const symbols = new SymbolTable();
+    for (const raw of doc.tags) {
+      const id = raw.data[0] | (raw.data[1] << 8);
+      if (raw.code === TAG.DefineSprite && [67, 11, 10, 20, 19].includes(id)) symbols.set(id, decodeTag(raw, doc, diagnostics));
+    }
+    const { characters } = buildDisplayList([], symbols, diagnostics);
+    const engine = generateTimelineEngine({
+      characters, frames: [{ places: [{ depth: 1, characterId: 67, name: 'board' }] }],
+    }, { frameCount: 1 });
+    const context = { ctx: null, loaded: {}, requestAnimationFrame: () => 1 };
+    context.window = context;
+    const board = runInNewContext(`
+      ${SWFLIB_SOURCE}
+      ${engine}
+      var root = __swoof_swflib.stage.addChild(new MovieClip());
+      root._swoofHostTimeline = true;
+      window.__swoof = { root, main: root, timeline };
+      timeline.enter();
+      root.board;
+    `, context);
+    const repeated = board._children.filter(clip => clip._swoofCharacterId === 11);
+    expect(repeated).toHaveLength(2);
+    const [left, right] = repeated;
+    expect(left.name).toBe('');
+    expect(right.name).toBe('');
+    expect(board.glaza).toBeUndefined();
+    expect(left.glaza.parent).toBe(left);
+    expect(right.glaza.parent).toBe(right);
+    expect(left.glaza).not.toBe(right.glaza);
+    expect(left.glaza.localToGlobal({ x: 0, y: 0 })).toMatchObject({ x: -224.975, y: 272.375 });
+    expect(right.glaza.localToGlobal({ x: 0, y: 0 })).toMatchObject({ x: 26.025, y: 272.375 });
+
+    const events = [];
+    left.glaza.addEventListener('removedFromStage', () => events.push('left eyes'));
+    right.glaza.addEventListener('removedFromStage', () => events.push('right eyes'));
+    board.gotoAndStop(11);
+    expect(events).toEqual(['left eyes']);
+    expect(left.parent).toBeNull();
+    expect(left.glaza.stage).toBeNull();
+    expect(right.parent).toBe(board);
+    expect(right.glaza.stage).toBe(board.stage);
+    expect(board._children.filter(clip => clip._swoofCharacterId === 11)).toEqual([right]);
+  });
+
+  it('paints new visual-only Raze 3 sprite placements from their own first frame', async () => {
+    const { doc, diagnostics } = await parse(readFileSync('Swf/raze-3.swf'));
+    const symbols = new SymbolTable();
+    for (const raw of doc.tags) {
+      const id = raw.data[0] | (raw.data[1] << 8);
+      if ((raw.code === TAG.DefineSprite && [1330, 1306].includes(id)) ||
+          ([TAG.DefineShape, TAG.DefineShape2, TAG.DefineShape3, TAG.DefineShape4].includes(raw.code) && [1304, 1305].includes(id))) {
+        symbols.set(id, decodeTag(raw, doc, diagnostics));
+      }
+    }
+    const { characters } = buildDisplayList([], symbols, diagnostics);
+    const engine = generateTimelineEngine({
+      characters, frames: [{ places: [{ depth: 1, characterId: 1330, name: 'sequence' }] }],
+    }, { frameCount: 1 });
+    const fills = [];
+    let translation;
+    const ctx = new Proxy({
+      canvas: { width: 800, height: 600 }, globalAlpha: 1,
+      setTransform(_a, _b, _c, _d, x, y) { translation = [x, y]; },
+      fill(path) { fills.push({ translation, start: path.start }); },
+    }, { get: (target, key) => target[key] ?? (() => {}) });
+    class Path2D {
+      moveTo(x, y) { this.start ??= [x, y]; }
+      lineTo() {} quadraticCurveTo() {} closePath() {}
+    }
+    const context = { ctx, Path2D, loaded: {}, STAGE_WIDTH: 800, STAGE_HEIGHT: 600, BACKGROUND: '#fff', requestAnimationFrame: () => 1 };
+    context.window = context;
+    const { sequence, timeline } = runInNewContext(`
+      ${SWFLIB_SOURCE}
+      ${engine}
+      var root = __swoof_swflib.stage.addChild(new MovieClip());
+      root._swoofHostTimeline = true;
+      window.__swoof = { root, main: root, timeline };
+      timeline.enter();
+      ({ sequence: root.sequence, timeline });
+    `, context);
+    sequence.gotoAndStop(54);
+    timeline.render();
+    timeline.tick();
+    sequence.gotoAndPlay(62);
+    fills.length = 0;
+    timeline.tick();
+
+    expect(sequence.currentFrame).toBe(63);
+    const firstPaintAt = (x, y) => fills.find(fill => fill.translation[0] === x && fill.translation[1] === y)?.start;
+    expect(firstPaintAt(542 / 20, 97 / 20)).toEqual([1.45, 0.6]); // older depth 3 uses shape 1305
+    expect(firstPaintAt(241 / 20, 156 / 20)).toEqual([-3.65, 0.65]); // fresh depth 1 uses shape 1304
+    const older = sequence._swoofSpriteChildren['1330:3'];
+    const fresh = sequence._swoofSpriteChildren['1330:1'];
+    expect([older.currentFrame, fresh.currentFrame]).toEqual([3, 1]);
+    expect(sequence.getChildIndex(fresh)).toBeLessThan(sequence.getChildIndex(older));
+    timeline.tick();
+    expect([older.currentFrame, fresh.currentFrame]).toEqual([4, 2]);
+  });
+
+  it('inserts a newly placed lower depth beneath the existing root children before added fires', () => {
+    const { timeline, main } = makeTimeline([
+      { places: [{ depth: 3, characterId: 7, name: 'upper' }] },
+      { places: [{ depth: 1, characterId: 7, name: 'lower' }] },
+    ], { 7: { type: 'sprite', frames: [{ places: [] }] } });
+    timeline.enter();
+    const overlay = main.addChild(new main.constructor());
+    const added = [];
+    main.addEventListener('added', event => {
+      if (event.target === main.lower) added.push(main.getChildIndex(main.lower));
+    });
+    main.gotoAndStop(2);
+
+    expect(main.getChildAt(0)).toBe(main.lower);
+    expect(main.getChildAt(1)).toBe(main.upper);
+    expect(main.getChildAt(2)).toBe(overlay);
+    expect(added).toEqual([0]);
+  });
+
+  it('exposes direct unnamed root sprites to indexed access and later frame mutations', () => {
+    const { timeline, main } = makeTimeline([
+      { places: [
+        { depth: 1, characterId: 7, name: 'first' },
+        { depth: 2, characterId: 8 },
+        { depth: 4, characterId: 9, name: 'last' },
+      ] },
+      { removes: [2], places: [{ depth: 3, characterId: 8 }] },
+    ], {
+      7: { type: 'sprite', frames: [{ places: [] }] },
+      8: { type: 'sprite', frames: [{ places: [] }] },
+      9: { type: 'sprite', frames: [{ places: [] }] },
+    });
+    timeline.enter();
+    const overlay = main.addChild(new main.constructor());
+    const { first, last } = main;
+    expect([...main._children]).toEqual([first, last, overlay]);
+    const additions = [];
+    main.addEventListener('added', event => additions.push(event.target));
+
+    expect(main.getChildIndex(last)).toBe(2);
+    const indexed = main.getChildAt(1);
+    expect(indexed?._swoofCharacterId).toBe(8);
+    expect(main.numChildren).toBe(4);
+    expect([...main._children]).toEqual([first, indexed, last, overlay]);
+    expect(additions).toEqual([]);
+    expect(main.removeChildAt(1)).toBe(indexed);
+
+    main.gotoAndStop(2);
+    const replacement = main.getChildAt(1);
+    expect(indexed.parent).toBeNull();
+    expect(replacement?._swoofCharacterId).toBe(8);
+    expect(replacement).not.toBe(indexed);
+    expect([...main._children]).toEqual([first, replacement, last, overlay]);
+    expect(additions).toEqual([replacement]);
+  });
+
+  it.each(['setChildIndex', 'swapChildrenAt', 'swapChildren'])('uses the authored indices for %s before any indexed read', method => {
+    const { timeline, main } = makeTimeline([{ places: [
+      { depth: 1, characterId: 7, name: 'first' },
+      { depth: 2, characterId: 8 },
+      { depth: 3, characterId: 7, name: 'third' },
+    ] }], {
+      7: { type: 'sprite', frames: [{ places: [] }] },
+      8: { type: 'sprite', frames: [{ places: [] }] },
+    });
+    timeline.enter();
+    const { first, third } = main;
+    expect([...main._children]).toEqual([first, third]);
+    const added = [];
+    main.addEventListener('added', event => added.push(event.target));
+
+    if (method === 'setChildIndex') {
+      main.setChildIndex(first, 2);
+      expect(main.getChildAt(0)._swoofCharacterId).toBe(8);
+      expect([main.getChildAt(1), main.getChildAt(2)]).toEqual([third, first]);
+    } else {
+      if (method === 'swapChildrenAt') main.swapChildrenAt(0, 2);
+      else main.swapChildren(first, third);
+      expect(main.getChildAt(1)._swoofCharacterId).toBe(8);
+      expect([main.getChildAt(0), main.getChildAt(2)]).toEqual([third, first]);
+    }
+    expect(added).toEqual([]);
+  });
+
+  it('inserts specified indices among unnamed authored sprites before added fires', () => {
+    const { timeline, main } = makeTimeline([{ places: [
+      { depth: 1, characterId: 7, name: 'first' },
+      { depth: 2, characterId: 8 },
+      { depth: 3, characterId: 7, name: 'third' },
+    ] }], {
+      7: { type: 'sprite', frames: [{ places: [] }] },
+      8: { type: 'sprite', frames: [{ places: [] }] },
+    });
+    timeline.enter();
+    const { first, third } = main;
+    expect([...main._children]).toEqual([first, third]);
+    const inserted = new main.constructor();
+    const added = [];
+    main.addEventListener('added', event => added.push([event.target, main.getChildIndex(event.target)]));
+
+    expect(main.addChildAt(inserted, 2)).toBe(inserted);
+    expect(main.getChildAt(1)._swoofCharacterId).toBe(8);
+    expect([main.getChildAt(0), main.getChildAt(2), main.getChildAt(3)]).toEqual([first, inserted, third]);
+    expect(added).toEqual([[inserted, 2]]);
+    expect(main.addChildAt(first, 3)).toBe(first);
+    expect(main.getChildAt(3)).toBe(first);
+    expect(added).toEqual([[inserted, 2]]);
+  });
+
+  it('keeps repeated root placements separate and rebinds their alias on removal', () => {
+    const { timeline, main } = makeTimeline([
+      { places: [
+        { depth: 4, characterId: 7, name: 'errtxt', matrix: { a: 1, b: 0, c: 0, d: 1, tx: 640, ty: 1100 } },
+        { depth: 162, characterId: 8, name: 'errtxt', matrix: { a: 1, b: 0, c: 0, d: 1, tx: 640, ty: 3520 } },
+      ] },
+      { places: [], removes: [162] },
+      { places: [], removes: [4] },
+    ], {
+      7: { type: 'sprite', frames: [{ places: [] }] },
+      8: { type: 'sprite', frames: [{ places: [] }] },
+    });
+    timeline.enter();
+
+    const children = [main.getChildAt(0), main.getChildAt(1)];
+    expect(children.map(child => [child?.name, child?._swoofCharacterId, child?.y]))
+      .toEqual([['errtxt', 7, 55], ['errtxt', 8, 176]]);
+    expect(main.getChildByName('errtxt')).toBe(children[0]);
+    expect(main.errtxt).toBe(children[1]);
+
+    const frameAliases = [];
+    main.addFrameScript(1, function () { frameAliases.push(this.errtxt); });
+    main.addFrameScript(2, function () { frameAliases.push(this.errtxt); });
+    main.gotoAndStop(2);
+    expect(children[1].parent).toBeNull();
+    expect(main.getChildAt(0)).toBe(children[0]);
+    expect(main.errtxt).toBe(children[0]);
+    main.gotoAndStop(3);
+    expect(children[0].parent).toBeNull();
+    expect(main.errtxt).toBeNull();
+    expect(frameAliases).toEqual([children[0], null]);
+  });
+
+  it('rebinds retained gun-menu children after the original higher copies are removed', async () => {
+    const { doc, diagnostics } = await parse(readFileSync('Swf/strike-force-heroes-2.swf'));
+    const symbols = new SymbolTable();
+    for (const raw of doc.tags) {
+      const id = raw.data[0] | (raw.data[1] << 8);
+      if (raw.code === TAG.DefineSprite && [491, 1577].includes(id)) symbols.set(id, decodeTag(raw, doc, diagnostics));
+    }
+    const { characters } = buildDisplayList([], symbols, diagnostics, { swfVersion: doc.header.version });
+    const { timeline, main } = makeTimeline([{ places: [{ depth: 1, characterId: 1577, name: 'guns' }] }], characters);
+    timeline.enter();
+    const { guns } = main;
+    guns.gotoAndStop(34);
+    const side = guns.getChildByName('side');
+    const top = guns.getChildByName('top');
+    expect([side?._swoofDepth, guns.side?._swoofDepth, top?._swoofDepth, guns.top?._swoofDepth])
+      .toEqual([39, 69, 30, 60]);
+    const aliasesOnFrame42 = [];
+    guns.addFrameScript(41, function () { aliasesOnFrame42.push(this.side, this.top); });
+    guns.gotoAndStop(42);
+    expect([guns.side, guns.top].map(child => child?._swoofDepth)).toEqual([39, 30]);
+    expect(guns.side).toBe(side);
+    expect(guns.top).toBe(top);
+    expect(aliasesOnFrame42).toEqual([side, top]);
   });
 
   it('emits distinct scene navigation and ordinary frame resolution into valid engine code', () => {

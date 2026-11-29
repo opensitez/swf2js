@@ -177,7 +177,7 @@ export function createEmbeddedMovieRuntime(hostRuntime, hostGlobal, environment,
       main._swoofStopMovieTimers = timers.stopAll;
       var elapsed = 0;
       main.addEventListener(builtins.Event.ENTER_FRAME, function () {
-        if (stopped) return;
+        if (stopped || !hostRuntime.stage?.contains(main)) return;
         var parentRate = main.stage && main.stage.frameRate || metadata.frameRate;
         elapsed += metadata.frameRate / parentRate;
         var steps = Math.min(3, Math.floor(elapsed));

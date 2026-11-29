@@ -1,4 +1,4 @@
-import { avm1KeyPressCode, buttonRecordsFor, compareDisplayDepthPaths, hasAvm1ButtonHandlers, morphDrawsFor as getMorphDraws, pixelHintPath, pointInStrokePlan as mapStrokePoint, pointOnStroke as strokeContainsPoint, prepareStrokeOutput as planStrokeOutput, transformFillToOutputPixels, transformPathToOutputPixels } from '../transpiler/timeline/timeline-codegen.js';
+import { avm1KeyPressCode, buttonRecordsFor, compareDisplayDepthPaths, drawPathBounds, findTimelineLabel, frameHasLabel, hasAvm1ButtonHandlers, morphBoundsFor, morphDrawsFor as getMorphDraws, pixelHintPath, pointInStrokePlan as mapStrokePoint, pointOnStroke as strokeContainsPoint, prepareStrokeOutput as planStrokeOutput, transformFillToOutputPixels, transformPathToOutputPixels } from '../transpiler/timeline/timeline-codegen.js';
 
 // Keep these local names stable when the hit-test functions are emitted as source.
 const pointOnStroke = strokeContainsPoint;
@@ -87,9 +87,9 @@ function avm1HitPointInLocal(matrix, point) {
   return { x: (matrix.d * x - matrix.c * y) / det, y: (-matrix.b * x + matrix.a * y) / det };
 }
 
-export function hitTestAvm1ShapeGeometry(characters, characterId, point, dynamicDraws, spritePlay, instance, depth = 0, matrix, fillsOnly = false, stagePoint, morphRatio, draggedClip) {
+export function hitTestAvm1ShapeGeometry(characters, characterId, point, dynamicDraws, spritePlay, instance, depth = 0, matrix, fillsOnly = false, stagePoint, morphRatio, draggedClip, visibleOnly = !!draggedClip) {
   if (!point || depth > 24) return null;
-  if (instance && (instance._swoofMovieUnloaded || draggedClip && (instance === draggedClip || instance.visible === false))) return false;
+  if (instance && (instance._swoofMovieUnloaded || instance === draggedClip || (visibleOnly && instance.visible === false))) return false;
   if (depth && instance && stagePoint && typeof _avm1IsMask === 'function' &&
       (_avm1IsMask(instance) || (instance._swoofMask && !_avm1MaskContains(instance._swoofMask, stagePoint.x, stagePoint.y)))) return false;
   var info = characters && characters[String(characterId)];
@@ -200,7 +200,7 @@ export function hitTestAvm1ShapeGeometry(characters, characterId, point, dynamic
       if (!dynamicPoint) continue;
       var dynamicChildHit = hitTestAvm1ShapeGeometry(characters, dynamicChild._swoofCharacterId ?? dynamicChild._swoofSpriteId,
         dynamicPoint, dynamicChild._swoofDraws, spritePlay, dynamicChild, depth + 1,
-        composeAvm1HitMatrix(matrix, childMatrix), false, stagePoint, undefined, draggedClip);
+        composeAvm1HitMatrix(matrix, childMatrix), false, stagePoint, undefined, draggedClip, visibleOnly);
       if (dynamicChildHit === true) return true;
       if (dynamicChildHit == null) unknownDynamicGeometry = true;
       else hasDynamicChildren = true;
@@ -290,7 +290,7 @@ export function hitTestAvm1ShapeGeometry(characters, characterId, point, dynamic
       if (!childPoint) continue;
       var childDraws = child && child._swoofDraws;
       var childHit = hitTestAvm1ShapeGeometry(characters, entry.characterId, childPoint, childDraws, spritePlay, child, depth + 1,
-        composeAvm1HitMatrix(matrix, localMatrix), fillsOnly, stagePoint, entry.ratio, draggedClip);
+        composeAvm1HitMatrix(matrix, localMatrix), fillsOnly, stagePoint, entry.ratio, draggedClip, visibleOnly);
       if (childHit === true) return true;
       if (childHit == null) hasUnsupportedGeometry = true;
       else hasGeometry = true;
@@ -302,7 +302,7 @@ export function hitTestAvm1ShapeGeometry(characters, characterId, point, dynamic
   return null;
 }
 
-export function hitTestAvm1ClipGeometry(characters, clip, x, y, spritePlay, draggedClip) {
+export function hitTestAvm1ClipGeometry(characters, clip, x, y, spritePlay, draggedClip, visibleOnly) {
   if (!clip) return null;
   if (!Number.isFinite(+x) || !Number.isFinite(+y) || clip._swoofDetached) return false;
   var stagePoint = { x: +x, y: +y };
@@ -312,7 +312,7 @@ export function hitTestAvm1ClipGeometry(characters, clip, x, y, spritePlay, drag
   else {
     matrix = avm1HitLocalMatrix(clip);
     var seen = new Set([clip]);
-    for (var owner = clip.parent; owner?.parent && !seen.has(owner); owner = owner.parent) {
+    for (var owner = clip.parent; owner && !seen.has(owner); owner = owner.parent) {
       seen.add(owner);
       matrix = composeAvm1HitMatrix(avm1HitLocalMatrix(owner), matrix);
     }
@@ -321,17 +321,16 @@ export function hitTestAvm1ClipGeometry(characters, clip, x, y, spritePlay, drag
   if (!point) return false;
   var id = clip._swoofCharacterId != null ? clip._swoofCharacterId : clip._swoofSpriteId;
   return hitTestAvm1ShapeGeometry(characters, id, point, clip._swoofDraws,
-    spritePlay, clip, 0, matrix, false, stagePoint, undefined, draggedClip);
+    spritePlay, clip, 0, matrix, false, stagePoint, undefined, draggedClip, visibleOnly);
 }
 
 export function dispatchAvm1ClipKeyEvent(rootClip, clips, eventName, keyCode, onKeyPress, reportError,
-  invoke = (clip, handler) => handler.call(clip)) {
+  invoke = (clip, handler) => handler.call(clip), seen = new Set()) {
   if (!rootClip || !clips || (eventName !== 'onKeyDown' && eventName !== 'onKeyUp')) return 0;
-  var seen = [];
   var delivered = 0;
   function visit(clip) {
-    if (!clip || (typeof clip !== 'object' && typeof clip !== 'function') || clip._swoofDetached || seen.indexOf(clip) >= 0) return;
-    seen.push(clip);
+    if (!clip || (typeof clip !== 'object' && typeof clip !== 'function') || clip._swoofDetached || seen.has(clip)) return;
+    seen.add(clip);
     var handler = clip[eventName];
     if (typeof handler === 'function') {
       try { invoke(clip, handler); delivered++; }
@@ -368,7 +367,7 @@ export function dispatchAvm1ClipKeyEvent(rootClip, clips, eventName, keyCode, on
 }
 
 const standaloneTimelineHelpers = {
-  buttonRecordsFor, compareDisplayDepthPaths, morphDrawsFor, pixelHintPath, pointOnStroke, pointInStrokePlan, prepareStrokeOutput,
+  buttonRecordsFor, compareDisplayDepthPaths, drawPathBounds, frameHasLabel, findTimelineLabel, morphBoundsFor, morphDrawsFor, pixelHintPath, pointOnStroke, pointInStrokePlan, prepareStrokeOutput,
   transformFillToOutputPixels, transformPathToOutputPixels,
 };
 const standaloneTimelineHelperSource = Object.entries(standaloneTimelineHelpers)
@@ -445,7 +444,7 @@ var _KeyImpl = (typeof Key !== 'undefined' && Key && typeof Key.isDown === 'func
       isToggled: function (code) { return !!this._toggled[code | 0]; },
       getCode: function () { return this._last; },
       getAscii: function () { return this._last; },
-      CAPSLOCK: 20, SPACE: 32, ENTER: 13, UP: 38, DOWN: 40, LEFT: 37, RIGHT: 39
+      BACKSPACE: 8, END: 35, HOME: 36, CAPSLOCK: 20, SPACE: 32, ENTER: 13, UP: 38, DOWN: 40, LEFT: 37, RIGHT: 39
     };
 if (typeof window !== 'undefined' && typeof window.addEventListener === 'function' && !_KeyImpl._swoofBound) {
   _KeyImpl._swoofBound = true;
@@ -460,6 +459,9 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
   }
   window.addEventListener('keydown', function (e) { recordKey(e, true); }, true);
   window.addEventListener('keyup', function (e) { recordKey(e, false); }, true);
+  window.addEventListener('blur', function () {
+    for (var code of Object.keys(_KeyImpl._down)) delete _KeyImpl._down[code];
+  }, true);
 }
 try { if (typeof globalThis !== 'undefined') globalThis.Key = _KeyImpl; } catch (_) {}
 
@@ -468,8 +470,18 @@ try { if (typeof globalThis !== 'undefined') globalThis.Key = _KeyImpl; } catch 
 var _avm1MovieClips = new WeakSet();
 var _avm1ClipRaw = new WeakMap();
 var avm1AutoClipDimension = Symbol('authored clip dimension');
+var avm1AttachedClipSizes = new WeakMap();
+var avm1AttachedClipDimensions = {
+  width: avm1AttachedClipDimension('width'),
+  height: avm1AttachedClipDimension('height'),
+};
 var _avm1ScriptX = Symbol('x');
 var _avm1ScriptY = Symbol('y');
+var avm1NameMember = Symbol('name');
+function _avm1InstanceName(clip) {
+  var raw = _avm1ClipRaw.get(clip);
+  return raw ? raw.name : clip?.name;
+}
 function Avm1MovieClip() {
   _avm1MovieClips.add(this);
   if (this.parent && this._swoofChildren) return;
@@ -492,16 +504,14 @@ function _avm1ObjectAddProperty(name, getter, setter) {
     // Component properties such as scaleX can delegate to the native _xscale.
     key = _avm1DisplayMemberSlot(n) ?? key;
   }
-  // Backing store so getters that still read this[n] during install cannot recurse.
-  var backing = '__' + n;
-  if (!Object.prototype.hasOwnProperty.call(this, backing)) {
-    try {
-      Object.defineProperty(this, backing, {
-        configurable: true, enumerable: false, writable: true,
-        value: Object.prototype.hasOwnProperty.call(this, key) ? this[key] : undefined
-      });
-    } catch (_) { this[backing] = this[key]; }
-  }
+  // Keep fallback values separate from ActionScript fields such as __dataProvider.
+  var backing = Symbol(n);
+  try {
+    Object.defineProperty(this, backing, {
+      configurable: true, writable: true,
+      value: Object.getOwnPropertyDescriptor(this, key)?.value,
+    });
+  } catch (_) {}
   try {
     Object.defineProperty(this, key, {
       configurable: true,
@@ -525,6 +535,10 @@ function _avm1ObjectAddProperty(name, getter, setter) {
   return true;
 }
 Avm1MovieClip.prototype.addProperty = _avm1ObjectAddProperty;
+var avm1HandCursorProperty = {
+  configurable: true, writable: true, value: true,
+};
+Object.defineProperty(Avm1MovieClip.prototype, 'useHandCursor', avm1HandCursorProperty);
 Avm1MovieClip.prototype.createEmptyMovieClip = function (a, b) {
   return _mcCreateEmptyMovieClip.call(this, a, b);
 };
@@ -577,6 +591,12 @@ Avm1MovieClip.prototype.createObject = function (linkage, instanceName, depth, i
 Avm1MovieClip.prototype.attachMovie = function (id, newName, depth, initObj) {
   return _attachMovieImpl(this, id, newName, depth, initObj);
 };
+Avm1MovieClip.prototype.gotoAndPlay = _mcGotoAndPlay;
+Avm1MovieClip.prototype.gotoAndStop = _mcGotoAndStop;
+Avm1MovieClip.prototype.play = _mcPlay;
+Avm1MovieClip.prototype.stop = _mcStop;
+Avm1MovieClip.prototype.nextFrame = _mcNextFrame;
+Avm1MovieClip.prototype.prevFrame = _mcPrevFrame;
 Avm1MovieClip.prototype.loadMovie = _mcLoadMovie;
 Avm1MovieClip.prototype.loadVariables = _mcLoadVariables;
 Avm1MovieClip.prototype.unloadMovie = _mcUnloadMovie;
@@ -904,26 +924,71 @@ Object.defineProperty(avm1Math, 'round', {
 });
 var avm1HostMouse = typeof Mouse !== 'undefined' ? Mouse : null;
 var avm1MouseListeners = new Map();
+var avm1KeyListeners = new Map();
+var avm1BlurKey = null;
+function _addAvm1Listener(listeners, listener) {
+  if (listener && (typeof listener === 'object' || typeof listener === 'function') && !listeners.has(listener)) {
+    listeners.set(listener, avm1ScriptClip || root);
+  }
+}
+var avm1Key = Object.assign(Object.create(_KeyImpl), {
+  isDown: function (code) { return (code | 0) === 1 ? !!avm1HostMouse?._isDown : _KeyImpl.isDown.call(this, code); },
+  getCode: function () { return avm1BlurKey?.code ?? _KeyImpl.getCode.call(this); },
+  getAscii: function () { return avm1BlurKey?.ascii ?? _KeyImpl.getAscii.call(this); },
+  addListener: function (listener) { _addAvm1Listener(avm1KeyListeners, listener); },
+  removeListener: function (listener) { return avm1KeyListeners.delete(listener); },
+});
 var avm1Mouse = {
   get cursor() { return avm1HostMouse?.cursor; },
   set cursor(value) { if (avm1HostMouse) avm1HostMouse.cursor = value; },
   hide: function () { return avm1HostMouse?.hide?.(); },
   show: function () { return avm1HostMouse?.show?.(); },
-  addListener: function (listener) {
-    if (listener && (typeof listener === 'object' || typeof listener === 'function') && !avm1MouseListeners.has(listener)) {
-      avm1MouseListeners.set(listener, avm1ScriptClip || root);
-    }
-  },
+  addListener: function (listener) { _addAvm1Listener(avm1MouseListeners, listener); },
   removeListener: function (listener) { return avm1MouseListeners.delete(listener); },
 };
 var avm1Stage = typeof Stage !== 'undefined' ? Stage : {};
 if (typeof STAGE_WIDTH === 'number' && typeof STAGE_HEIGHT === 'number') {
-  // The AVM1 singleton uses the movie's pixel dimensions, independently of the AS3 Stage class.
+  // Embedded movies have no native stage of their own.
+  var avm1NativeStage = typeof __swoof_swflib !== 'undefined' ? __swoof_swflib.stage : null;
   var avm1HostStage = avm1Stage && typeof avm1Stage === 'object' ? avm1Stage : Object.prototype;
+  var avm1StageListeners = new Map();
   avm1Stage = Object.create(avm1HostStage, {
-    width: { value: STAGE_WIDTH, enumerable: true },
-    height: { value: STAGE_HEIGHT, enumerable: true },
+    width: { get: function () { return avm1NativeStage?.scaleMode === 'noScale' ? avm1NativeStage.stageWidth : STAGE_WIDTH; }, enumerable: true },
+    height: { get: function () { return avm1NativeStage?.scaleMode === 'noScale' ? avm1NativeStage.stageHeight : STAGE_HEIGHT; }, enumerable: true },
   });
+  avm1Stage.addListener = function (listener) { _addAvm1Listener(avm1StageListeners, listener); };
+  avm1Stage.removeListener = function (listener) { return avm1StageListeners.delete(listener); };
+  if (avm1NativeStage) {
+    var avm1StageWidth = avm1NativeStage.stageWidth, avm1StageHeight = avm1NativeStage.stageHeight;
+    Object.defineProperties(avm1Stage, {
+      scaleMode: {
+        get: function () { return avm1NativeStage.scaleMode; },
+        set: function (mode) {
+          avm1NativeStage.scaleMode = mode;
+          avm1StageWidth = avm1NativeStage.stageWidth;
+          avm1StageHeight = avm1NativeStage.stageHeight;
+        },
+        enumerable: true,
+      },
+      align: {
+        get: function () { return avm1NativeStage.align; },
+        set: function (value) { avm1NativeStage.align = value; },
+        enumerable: true,
+      },
+    });
+    if (typeof window !== 'undefined' && window.addEventListener) {
+      // The shared stage layout has already applied the browser's new size.
+      window.addEventListener('resize', function () {
+        var width = avm1NativeStage.stageWidth, height = avm1NativeStage.stageHeight;
+        var resized = width !== avm1StageWidth || height !== avm1StageHeight;
+        avm1StageWidth = width;
+        avm1StageHeight = height;
+        if (resized && avm1NativeStage.scaleMode === 'noScale') {
+          _broadcastAvm1Listeners(avm1StageListeners, 'onResize', []);
+        }
+      });
+    }
+  }
 }
 var globals = {
   Math: avm1Math, String: String, Array: Array, Object: Avm1Object, Number: Avm1Number, Boolean: Boolean, Date: Date,
@@ -931,7 +996,7 @@ var globals = {
     return Number.isNaN(_avm1Version && arguments.length ? _avm1ObjectToNumber(value) : Number(value));
   },
   Mouse: avm1Mouse,
-  Key: _KeyImpl,
+  Key: avm1Key,
   Stage: avm1Stage,
   SharedObject: typeof SharedObject !== 'undefined' ? SharedObject : { getLocal: function () { return { data: {}, flush: function () {} }; } },
   LocalConnection: typeof __swoof_swflib !== 'undefined' ? __swoof_swflib.Avm1LocalConnection : undefined,
@@ -1008,8 +1073,15 @@ function _normProp(prop) {
 
 var _avm1Version = typeof SWF_VERSION === 'number' ? SWF_VERSION : 0;
 var _legacyAvm1Names = _avm1Version > 0 && _avm1Version < 7;
+var avm1HasMovieClipEnabled = _avm1Version === 0 || _avm1Version >= 6;
+if (avm1HasMovieClipEnabled) {
+  Object.defineProperty(Avm1MovieClip.prototype, 'enabled', {
+    configurable: true, writable: true, value: true
+  });
+}
 var _avm1DisplayMemberSlots = new Map(Object.values(FLASH_PROP_ALIAS).map(function (name) {
-  var slot = name === 'x' ? _avm1ScriptX : name === 'y' ? _avm1ScriptY : Symbol(name);
+  var slot = name === 'x' ? _avm1ScriptX : name === 'y' ? _avm1ScriptY :
+    name === 'name' ? avm1NameMember : Symbol(name);
   return [_legacyAvm1Names ? name.toLowerCase() : name, slot];
 }));
 function _avm1DisplayMemberSlot(name) {
@@ -1210,11 +1282,16 @@ function _avm1PropertyKey(object, key, own) {
 }
 
 function _avm1MemberKey(object, name, own) {
-  // A MovieClip's authored x/y variables are independent of _x/_y transforms.
-  // Symbols leave the host and renderer's existing x/y fields available.
+  if (_avm1ClipRaw.has(object) && _avm1NamesMatch(name, '_name')) return '_name';
+  // Script variables use separate slots from the host display fields.
   var slot = _avm1DisplayMemberSlot(name);
-  if (slot && (object != null && slot in Object(object) ||
-      (slot === _avm1ScriptX || slot === _avm1ScriptY) && _avm1MovieClips.has(object))) return slot;
+  if (slot && object != null) {
+    if (slot in Object(object)) return slot;
+    if ((slot === _avm1ScriptX || slot === _avm1ScriptY) && _avm1MovieClips.has(object)) return slot;
+    if (slot === avm1NameMember && _avm1MovieClips.has(object)) return slot;
+    if ((slot === _avm1DisplayMemberSlots.get('width') || slot === _avm1DisplayMemberSlots.get('height')) &&
+        _avm1HasDrawingSize(_avm1ClipRaw.get(object))) return slot;
+  }
   return _avm1PropertyKey(object, _normProp(name), own);
 }
 
@@ -1253,9 +1330,11 @@ function _avm1Enumerate(object, stack) {
   stack = stack || [];
   stack.push(null);
   var clip = _avm1MovieClips.has(object);
+  var drawingSize = _avm1HasDrawingSize(_avm1ClipRaw.get(object));
   for (var key in (object || {})) {
     if (clip && key === 'x' && !(_avm1ScriptX in object)) continue;
     if (clip && key === 'y' && !(_avm1ScriptY in object)) continue;
+    if (drawingSize && (key === 'width' || key === 'height') && !(_avm1DisplayMemberSlot(key) in object)) continue;
     stack.push(key);
   }
   return stack;
@@ -1744,7 +1823,7 @@ function _avm1ReplaceMovie(clip, image, url) {
   if (clip === root && typeof clip.stop === 'function') clip.stop();
   if (!image || clip === root || clip._swoofCharacterId != null || clip._swoofSpriteId != null || _avm1DisplayEntry(clip)) return;
   if (clip.parent?._swoofChildren?.[clip._swoofDepth] === clip) {
-    _registerAvm1DisplayEntry(clip, { name: clip.name, _clip: clip, matrix: _clipWorldMatrix(clip) });
+    _registerAvm1DisplayEntry(clip, { name: _avm1InstanceName(clip), _clip: clip, matrix: _clipWorldMatrix(clip) });
   }
 }
 
@@ -1956,6 +2035,7 @@ function _avm1Extend(subclass, superclass) {
 }
 
 var avm1SuperReceivers = new WeakMap();
+var avm1ConstructedBy = new WeakMap();
 function _avm1Super(receiver, method) {
   if (receiver == null) return undefined;
   // The constructor's own prototype takes precedence over descendant
@@ -1973,7 +2053,9 @@ function _avm1Super(receiver, method) {
   var base = owner && Object.getPrototypeOf(owner);
   if (!base) return undefined;
   var reference = Object.create(base);
-  var constructor = Object.getOwnPropertyDescriptor(owner, '__constructor__')?.value ?? base.constructor;
+  // Older bytecode can set Subclass.prototype to an instance of Superclass.
+  var constructor = Object.getOwnPropertyDescriptor(owner, '__constructor__')?.value ??
+    avm1ConstructedBy.get(owner) ?? base.constructor;
   avm1SuperReceivers.set(reference, { receiver: receiver, base: base, constructor: constructor });
   return reference;
 }
@@ -2005,16 +2087,19 @@ function _avm1Cast(ctor, value) {
   return _avm1InstanceOf(value, ctor) ? value : null;
 }
 
-var avm1BytecodeFunctions = new WeakSet();
+var avm1BytecodeFunctions = new WeakMap();
+var avm1CallbackWriteScope = null;
 var avm1ConstructorWarnings = 0;
 function _avm1MarkBytecodeFunction(fn) {
-  avm1BytecodeFunctions.add(fn);
+  var definingClip = avm1CallbackWriteScope?.receiver === avm1ScriptClip ? avm1CallbackWriteScope.clip : avm1ScriptClip;
+  avm1BytecodeFunctions.set(fn, _avm1MovieClips.has(definingClip) ? definingClip : null);
   return fn;
 }
 function _avm1Construct(ctor, args) {
   if (typeof ctor !== 'function') return undefined;
   if (!avm1BytecodeFunctions.has(ctor)) return Reflect.construct(ctor, args);
   var instance = Object.create(_avm1Prototype(ctor) || Object.prototype);
+  avm1ConstructedBy.set(instance, ctor);
   Reflect.apply(ctor, instance, args);
   return instance;
 }
@@ -2088,9 +2173,10 @@ function _avm1TargetParts(clip) {
   if (!clip || !(clip === root || clip instanceof Avm1MovieClip || clip._swoofAvm1TextField || typeof clip.gotoAndStop === 'function')) return null;
   var names = [], seen = new Set();
   while (clip !== root) {
-    if (!clip || clip._swoofDetached || !clip.parent || !clip.name || seen.has(clip)) return null;
+    var name = _avm1InstanceName(clip);
+    if (!clip || clip._swoofDetached || !clip.parent || !name || seen.has(clip)) return null;
     seen.add(clip);
-    names.push(clip.name);
+    names.push(name);
     clip = clip.parent;
   }
   return names.reverse();
@@ -2112,11 +2198,11 @@ Object.defineProperty(Avm1MovieClip.prototype, '_target', avm1TargetProperty);
 function _avm1PathMember(object, name, slash) {
   var member = _member(object, name);
   if (member != null && !member._swoofDetached &&
-      (!slash || member.parent !== object || _avm1NamesMatch(member.name, name))) return member;
+      (!slash || member.parent !== object || _avm1NamesMatch(_avm1InstanceName(member), name))) return member;
   // Some display implementations only expose renamed children in their placement registry.
   for (var children of [object._swoofChildren, object._swoofSpriteChildren, object._swoofRootChildren]) {
     for (var child of Object.values(children || {})) {
-      if (child.parent === object && !child._swoofDetached && _avm1NamesMatch(child.name, name)) return child;
+      if (child.parent === object && !child._swoofDetached && _avm1NamesMatch(_avm1InstanceName(child), name)) return child;
     }
   }
   return null;
@@ -2213,8 +2299,23 @@ function _avm1SetVariable(locals, name, value, clip, base, receiverOnly) {
     var separator = _avm1VariableSeparator(name);
     var receiver = _avm1PathVariableOwner(clip, name, separator, base);
     if (receiver != null) _setMember(receiver, name.slice(separator + 1), value);
-  } else if (receiverOnly) _setMember(clip || root, name, value);
-  else _setScope.call(clip, name, value);
+  } else if (receiverOnly) {
+    var owner = clip || root;
+    var scope = avm1CallbackWriteScope;
+    if (!(_avm1MemberKey(owner, name) in owner)) {
+      if (owner === scope?.receiver && (!scope.existingOnly || _avm1MemberKey(scope.clip, name) in scope.clip)) {
+        owner = scope.clip;
+      } else if (owner !== root && Object.prototype.hasOwnProperty.call(root, _avm1MemberKey(root, name))) {
+        for (var activation = locals; activation; activation = Object.getPrototypeOf(activation)) {
+          if (_avm1SpriteFrameOwners.get(activation) === root) {
+            owner = root;
+            break;
+          }
+        }
+      }
+    }
+    _setMember(owner, name, value);
+  } else _setScope.call(clip, name, value);
   return value;
 }
 
@@ -2358,15 +2459,14 @@ function _spriteHead(mc) {
 function _resolveClipFrame(mc, f) {
   var len = Math.max(1, mc.totalFrames | 0);
   if (typeof f === 'string') {
-    // Frame labels live on the sprite's timeline (CHARACTERS[id].frames[i].label).
+    // Frame labels live on the sprite's timeline.
     var sid = mc && mc._swoofSpriteId;
     var info = (sid != null && typeof CHARACTERS !== 'undefined')
       ? CHARACTERS[String(sid)] : null;
     var frames = info && info.frames;
     if (frames && frames.length) {
-      for (var i = 0; i < frames.length; i++) {
-        if (frames[i] && frames[i].label === f) return i;
-      }
+      var index = findTimelineLabel(frames, f, true);
+      if (index >= 0) return index;
     }
     // Unknown label — stay put (do not snap to 0; that re-enters frame-0 scripts forever).
     var cur = mc && mc.currentFrame != null ? (mc.currentFrame | 0) - 1 : 0;
@@ -2388,11 +2488,11 @@ function _mcGotoFrame(clip, frame, playing) {
   // A placement's sibling can seek it before the regular sprite advance boots
   // it. Land its initial frame so the destination keeps its initial state.
   if (instance && !head.booted && canRunScripts) {
-    var classConstructed = _avm1ConstructAuthoredClass(clip);
+    _avm1ConstructAuthoredClass(clip);
     if (clip._swoofDetached) return;
     if (!head.booted) runSpriteFrameScripts(clip._swoofSpriteId, head.frame | 0, clip);
     if (clip._swoofDetached) return;
-    if (classConstructed) _avm1LoadAuthoredClass(clip);
+    _avm1LoadAuthoredClass(clip);
     if (clip._swoofDetached) return;
   }
 
@@ -2405,10 +2505,45 @@ function _mcGotoFrame(clip, frame, playing) {
   try { runSpriteFrameScripts(clip._swoofSpriteId, head.frame | 0, instance); } catch (_) {}
 }
 
-var avm1ClipRegistrations = new WeakSet();
+function _mcGotoAndPlay(frame) { _mcGotoFrame(this, frame, true); }
+function _mcGotoAndStop(frame) { _mcGotoFrame(this, frame, false); }
+
+function _mcPlay() {
+  var head = _spriteHead(this);
+  if (head) head.playing = true;
+}
+
+function _mcStop() {
+  var head = _spriteHead(this);
+  if (head) head.playing = false;
+}
+
+function _mcNextFrame() {
+  var head = _spriteHead(this);
+  if (!head) return;
+  if (this._swoofTimelinePlayhead || this._swoofClonePlayhead) {
+    this.gotoAndStop(Math.min(head.frame + 2, head.len));
+    return;
+  }
+  head.frame = Math.min((head.frame | 0) + 1, head.len - 1);
+  this.currentFrame = (head.frame | 0) + 1;
+}
+
+function _mcPrevFrame() {
+  var head = _spriteHead(this);
+  if (!head) return;
+  if (this._swoofTimelinePlayhead || this._swoofClonePlayhead) {
+    this.gotoAndStop(Math.max(1, head.frame));
+    return;
+  }
+  head.frame = Math.max((head.frame | 0) - 1, 0);
+  this.currentFrame = (head.frame | 0) + 1;
+}
+
+var avm1ClipRegistrations = new WeakMap();
 var avm1FrameCallDepth = 0;
-function _avm1MarkClipRegistration(script) {
-  avm1ClipRegistrations.add(script);
+function _avm1MarkClipRegistration(script, flags, depth) {
+  avm1ClipRegistrations.set(script, { flags: flags, depth: depth });
   return script;
 }
 
@@ -2434,10 +2569,13 @@ function _avm1CallFrame(clip, operand) {
     scripts = typeof SPRITE_FRAME_SCRIPTS === 'undefined' ? null : SPRITE_FRAME_SCRIPTS[id];
   }
   if (!scripts) return;
-  var number = Number(operand);
-  var index = Number.isFinite(number)
-    ? (number >>> 0) - 1
-    : frames ? frames.findIndex(function (frame) { return frame?.label === operand; }) : -1;
+  var index = typeof operand === 'string' && frames
+    ? frames.findIndex(function (frame) { return frameHasLabel(frame, operand); })
+    : -1;
+  if (index < 0) {
+    var number = Number(operand);
+    if (Number.isFinite(number)) index = (number >>> 0) - 1;
+  }
   if (index < 0 || index >= (frames ? frames.length : scripts.length) || !scripts[index]) return;
   if (avm1FrameCallDepth >= 128) throw new Error('AVM1 frame call recursion limit exceeded');
   avm1FrameCallDepth++;
@@ -2453,13 +2591,44 @@ function _avm1CallFrame(clip, operand) {
 
 function _clipStoredDimension(mc, key) {
   var raw = _avm1ClipRaw.get(mc);
-  var value = raw ? Reflect.get(raw, key, mc) : mc[key];
+  var value;
+  if (raw) value = Reflect.get(raw, key, mc);
+  else {
+    var size = avm1AttachedClipSizes.get(mc);
+    var native = size && Object.getOwnPropertyDescriptor(mc, key)?.get === avm1AttachedClipDimensions[key].get;
+    value = native ? size[key] : mc[key];
+  }
   return value === avm1AutoClipDimension ? undefined : value;
+}
+
+function avm1AttachedClipDimension(key) {
+  return {
+    configurable: true, enumerable: true,
+    get: function () {
+      var size = avm1AttachedClipSizes.get(this);
+      if (!size) return 0;
+      if (key in size) return size[key];
+      if (!this.parent) return 0;
+      var bounds = _avm1GeometryBounds(this, _clipMatrix(this));
+      if (!bounds) return 0;
+      return key === 'width' ? bounds.xMax - bounds.xMin : bounds.yMax - bounds.yMin;
+    },
+    set: function (value) {
+      var size = avm1AttachedClipSizes.get(this);
+      if (!size) avm1AttachedClipSizes.set(this, size = Object.create(null));
+      size[key] = value;
+    },
+  };
 }
 
 function _avm1HasSpriteArtwork(clip) {
   return clip._swoofCharacterId != null && !clip._swoofLoadedImage && !clip._swoofMovieUnloaded &&
     typeof CHARACTERS !== 'undefined' && CHARACTERS[clip._swoofCharacterId]?.type === 'sprite';
+}
+
+function _avm1HasDrawingSize(clip) {
+  return clip?.parent != null && Array.isArray(clip._swoofDraws) && clip._swoofCharacterId == null &&
+    !clip._swoofLoadedImage && !clip._swoofMovieUnloaded && !clip._swoofAttachedBitmap;
 }
 
 function _clipBounds(mc, includeBitmapChildren = true) {
@@ -2470,7 +2639,8 @@ function _clipBounds(mc, includeBitmapChildren = true) {
   if ((!w || !h) && mc._swoofCharacterId != null && typeof CHARACTERS !== 'undefined') {
     var id = mc._swoofCharacterId;
     var info = CHARACTERS[String(id)];
-    var bounds = info?.bounds || (typeof authoredSpriteBounds === 'function' && authoredSpriteBounds(id, mc));
+    var bounds = info?.morph ? morphBoundsFor(info, mc._swoofMaskRatio) :
+      info?.bounds || (typeof authoredSpriteBounds === 'function' && authoredSpriteBounds(id, mc));
     if (bounds) {
       if (!w) w = bounds.w;
       if (!h) h = bounds.h;
@@ -2490,40 +2660,6 @@ function _clipBounds(mc, includeBitmapChildren = true) {
   return { x: x, y: y, w: w, h: h };
 }
 
-function _avm1DrawBounds(draw) {
-  if (!draw.fill && !draw.stroke) return null;
-  var min = [Infinity, Infinity], max = [-Infinity, -Infinity];
-  var start = [0, 0];
-  for (var command of draw.path) {
-    var type = command[0];
-    if (type === 'Z') continue;
-    var end = command.slice(-2);
-    if (type !== 'M') {
-      for (var axis = 0; axis < 2; axis++) {
-        var a = start[axis], b = end[axis];
-        min[axis] = Math.min(min[axis], a, b);
-        max[axis] = Math.max(max[axis], a, b);
-        if (type !== 'Q') continue;
-        var c = command[axis + 1];
-        var t = (a - c) / (a - 2 * c + b);
-        if (t > 0 && t < 1) {
-          var extremum = (1 - t) * ((1 - t) * a + 2 * t * c) + t * t * b;
-          min[axis] = Math.min(min[axis], extremum);
-          max[axis] = Math.max(max[axis], extremum);
-        }
-      }
-    }
-    start = end;
-  }
-  if (!Number.isFinite(min[0]) || !Number.isFinite(min[1])) return null;
-  var stroke = draw.stroke;
-  var padding = stroke ? (stroke.width || 1) / 2 * Math.max(
-    stroke.startCap === 2 || stroke.endCap === 2 ? Math.SQRT2 : 1,
-    stroke.joinStyle === 2 ? stroke.miterLimit || 3 : 1) : 0;
-  return { x: min[0] - padding, y: min[1] - padding,
-    w: max[0] - min[0] + 2 * padding, h: max[1] - min[1] + 2 * padding };
-}
-
 function _mcGetBounds(coordinateSpace) {
   var target = coordinateSpace == null ? this : _avm1ResolveTarget(this, coordinateSpace);
   if (!target) return undefined;
@@ -2535,7 +2671,10 @@ function _mcGetBounds(coordinateSpace) {
     matrix = composeAvm1HitMatrix({ a: m.d / det, b: -m.b / det, c: -m.c / det, d: m.a / det,
       tx: (m.c * m.ty - m.d * m.tx) / det, ty: (m.b * m.tx - m.a * m.ty) / det }, _clipWorldMatrix(this));
   }
+  return _avm1GeometryBounds(this, matrix) || { xMin: 0, yMin: 0, xMax: 0, yMax: 0 };
+}
 
+function _avm1GeometryBounds(clip, matrix) {
   var xMin = Infinity, yMin = Infinity, xMax = -Infinity, yMax = -Infinity;
   function include(bounds, transform) {
     if (!bounds || !(bounds.w || bounds.h)) return;
@@ -2546,7 +2685,7 @@ function _mcGetBounds(coordinateSpace) {
   function visit(clip, transform, includeSymbol, depth) {
     if (depth > 24) return;
     if (includeSymbol) include(_clipBounds(clip, false), transform);
-    for (var draw of clip._swoofDraws || []) include(_avm1DrawBounds(draw), transform);
+    for (var draw of clip._swoofDraws || []) include(drawPathBounds(draw), transform);
     for (var child of Object.values(clip._swoofChildren || {})) {
       if (child?.parent === clip && !child._swoofDetached) visit(child, composeAvm1HitMatrix(transform, _clipMatrix(child)), true, depth + 1);
     }
@@ -2555,45 +2694,46 @@ function _mcGetBounds(coordinateSpace) {
       if (child?.parent === clip && !child._swoofDetached) visit(child, composeAvm1HitMatrix(transform, _clipMatrix(child)), clip === root, depth + 1);
     }
   }
-  visit(this, matrix, true, 0);
-  if (!Number.isFinite(xMin)) return { xMin: 0, yMin: 0, xMax: 0, yMax: 0 };
-  return { xMin: xMin, yMin: yMin, xMax: xMax, yMax: yMax };
+  visit(clip, matrix, true, 0);
+  return Number.isFinite(xMin) ? { xMin: xMin, yMin: yMin, xMax: xMax, yMax: yMax } : null;
 }
 
 function _localToGlobalImpl(mc, pt) {
   var x = pt && pt.x != null ? +pt.x : 0;
   var y = pt && pt.y != null ? +pt.y : 0;
-  var cur = mc;
-  while (cur) {
-    var rot = ((+cur.rotation || 0) * Math.PI) / 180;
-    var sx = (+cur.scaleX || 100) / 100;
-    var sy = (+cur.scaleY || 100) / 100;
-    var lx = x * sx, ly = y * sy;
-    var cos = Math.cos(rot), sin = Math.sin(rot);
-    x = lx * cos - ly * sin + (+cur.x || 0);
-    y = lx * sin + ly * cos + (+cur.y || 0);
-    cur = cur.parent;
+  if (mc) {
+    var matrix = _clipWorldMatrix(mc);
+    var stageX = matrix.a * x + matrix.c * y + matrix.tx / 20;
+    y = matrix.b * x + matrix.d * y + matrix.ty / 20;
+    x = stageX;
   }
   if (pt && typeof pt === 'object') { pt.x = x; pt.y = y; return pt; }
   return { x: x, y: y };
 }
 
 function _globalToLocalImpl(mc, pt) {
-  var chain = [];
-  var cur = mc;
-  while (cur) { chain.push(cur); cur = cur.parent; }
   var x = pt && pt.x != null ? +pt.x : 0;
   var y = pt && pt.y != null ? +pt.y : 0;
-  for (var i = chain.length - 1; i >= 0; i--) {
-    var c = chain[i];
-    x -= +c.x || 0;
-    y -= +c.y || 0;
-    var rot = ((-(+c.rotation || 0)) * Math.PI) / 180;
-    var cos = Math.cos(rot), sin = Math.sin(rot);
-    var rx = x * cos - y * sin, ry = x * sin + y * cos;
-    var sx = (+c.scaleX || 100) / 100, sy = (+c.scaleY || 100) / 100;
-    x = sx ? rx / sx : 0;
-    y = sy ? ry / sy : 0;
+  var local = avm1HitPointInLocal(mc && _clipWorldMatrix(mc), { x: x, y: y });
+  if (local) {
+    x = local.x;
+    y = local.y;
+  } else {
+    // Keep the previous scalar fallback for matrices without an inverse.
+    var chain = [];
+    var cur = mc;
+    while (cur) { chain.push(cur); cur = cur.parent; }
+    for (var i = chain.length - 1; i >= 0; i--) {
+      var c = chain[i];
+      x -= +c.x || 0;
+      y -= +c.y || 0;
+      var rot = ((-(+c.rotation || 0)) * Math.PI) / 180;
+      var cos = Math.cos(rot), sin = Math.sin(rot);
+      var rx = x * cos - y * sin, ry = x * sin + y * cos;
+      var sx = (+c.scaleX || 100) / 100, sy = (+c.scaleY || 100) / 100;
+      x = sx ? rx / sx : 0;
+      y = sy ? ry / sy : 0;
+    }
   }
   if (pt && typeof pt === 'object') { pt.x = x; pt.y = y; return pt; }
   return { x: x, y: y };
@@ -2606,7 +2746,7 @@ function _hitTestImpl(mc, a, b, c) {
   // Some call sites arrive as (shapeFlag, y, x) when args were historically reversed —
   // detect boolean-first and swap.
   if (a != null && typeof a === 'object' && b == null && c == null) {
-    var A = _clipWorldBounds(mc), B = _clipWorldBounds(a);
+    var A = _clipHitBounds(mc), B = _clipHitBounds(a);
     return A.right >= B.left && B.right >= A.left && A.bottom >= B.top && B.bottom >= A.top;
   }
   var x = a, y = b, shapeFlag = c;
@@ -2621,9 +2761,16 @@ function _hitTestImpl(mc, a, b, c) {
     );
     if (shapeHit != null) return shapeHit;
   }
-  var bounds = _clipWorldBounds(mc);
+  var bounds = _clipHitBounds(mc);
   return bounds.right > bounds.left && bounds.bottom > bounds.top &&
     x >= bounds.left && x <= bounds.right && y >= bounds.top && y <= bounds.bottom;
+}
+
+function _clipHitBounds(clip) {
+  var matrix = _clipWorldMatrix(clip);
+  var bounds = _avm1GeometryBounds(clip, matrix);
+  return bounds ? { left: bounds.xMin, top: bounds.yMin, right: bounds.xMax, bottom: bounds.yMax } :
+    _avm1TransformBounds(_clipBounds(clip), matrix);
 }
 
 function _clipWorldBounds(mc) {
@@ -2670,8 +2817,21 @@ function _avm1RunLoadAction(clip, handler, reportErrors) {
   }
 }
 
-function _avm1InstallClipAction(clip, flags, handlerKey, handler) {
+var avm1InitializeEvent = 0x0200;
+function _avm1InstallClipAction(clip, flags, handlerKey, handler, initializeOnly) {
   var actions = avm1AuthoredClipActions.get(clip);
+  if (flags & avm1InitializeEvent) {
+    var initializeKey = handlerKey + ':initialize';
+    if (initializeOnly) {
+      if (!avm1PendingAuthoredClasses.has(clip) || actions?.has(initializeKey)) return;
+      flags = avm1InitializeEvent;
+      handlerKey = initializeKey;
+    } else if (actions?.has(initializeKey)) {
+      flags &= ~avm1InitializeEvent;
+      handler = actions.get(initializeKey).handler;
+    }
+  }
+  if (!flags) return;
   if (!actions) avm1AuthoredClipActions.set(clip, actions = new Map());
   actions.set(handlerKey, { flags: flags, handler: handler });
   for (var entry of avm1ClipEventHandlers) {
@@ -2690,10 +2850,24 @@ function _avm1InstallClipAction(clip, flags, handlerKey, handler) {
 
 function _inheritAvm1ClipActions(source, child) {
   var actions = avm1AuthoredClipActions.get(source);
-  if (!actions) return;
-  for (var [key, action] of actions) {
+  if (actions) {
+    for (var [key, action] of actions) {
+      if (child._swoofDetached) break;
+      _avm1InstallClipAction(child, action.flags, key, action.handler);
+    }
+    return;
+  }
+  // A parent's onLoad can clone a placed child before the parent's first
+  // frame installs that child's ClipActions. Bind those records to the clone.
+  var owner = source.parent;
+  var head = owner?._swoofTimelinePlayhead || owner?._swoofClonePlayhead;
+  if (!source._swoofLastAuthoredPlacement || !head || head.booted ||
+      source._swoofPlacementBirthFrame !== head.frame || typeof SPRITE_FRAME_SCRIPTS === 'undefined') return;
+  for (var script of SPRITE_FRAME_SCRIPTS[owner._swoofSpriteId]?.[head.frame] || []) {
     if (child._swoofDetached) break;
-    _avm1InstallClipAction(child, action.flags, key, action.handler);
+    if (avm1ClipRegistrations.get(script)?.depth === source._swoofDepth) {
+      script.call(owner, false, source, child);
+    }
   }
 }
 
@@ -2709,6 +2883,17 @@ function avm1ClipInitializer(ctor) {
 }
 
 var avm1PendingAuthoredClasses = new WeakMap();
+var avm1PendingAuthoredLoads = new WeakSet();
+var avm1PendingDynamicLoads = new Set();
+function _avm1ConstructRootClasses(frameScripts) {
+  for (var script of frameScripts || []) {
+    if (avm1ClipRegistrations.get(script)?.flags & avm1InitializeEvent) script.call(root, true);
+  }
+  for (var clip of Object.values(root._swoofRootChildren || {})) {
+    if (clip.parent === root && !clip._swoofDetached) _avm1ConstructAuthoredClass(clip);
+  }
+}
+
 function _avm1PrepareAuthoredClass(clip, characterId) {
   if (!_linkageById[characterId]) return;
   for (var exported of EXPORT_ASSETS || []) {
@@ -2722,13 +2907,17 @@ function _avm1PrepareAuthoredClass(clip, characterId) {
 }
 function _avm1ConstructAuthoredClass(clip) {
   var ctor = avm1PendingAuthoredClasses.get(clip);
-  if (!ctor) return false;
+  if (!ctor) return;
   avm1PendingAuthoredClasses.delete(clip);
   runClipScript(clip, ctor);
-  return true;
+  avm1PendingAuthoredLoads.add(clip);
 }
 
 function _avm1LoadAuthoredClass(clip) {
+  if (avm1PendingAuthoredLoads.delete(clip)) _avm1RunClassLoad(clip);
+}
+
+function _avm1RunClassLoad(clip) {
   var onLoad = _member(clip, 'onLoad');
   if (typeof onLoad !== 'function') return;
   var actions = avm1AuthoredClipActions.get(clip);
@@ -2761,7 +2950,13 @@ function _attachMovieImpl(parent, id, newName, depth, initObj, cloneSource) {
   var child;
   if (initialize) {
     child = Object.create(Ctor.prototype);
-    if (child instanceof Avm1MovieClip) Avm1MovieClip.call(child);
+    if (child instanceof Avm1MovieClip) {
+      Avm1MovieClip.call(child);
+      if (symbol?.type === 'sprite' && !symbol.frames?.some(function (frame) { return frame.places?.length; })) {
+        avm1AttachedClipSizes.set(child, Object.create(null));
+        Object.defineProperties(child, avm1AttachedClipDimensions);
+      }
+    }
   }
   else if (Ctor) {
     try { child = new Ctor(); } catch (_) { child = null; }
@@ -2794,13 +2989,13 @@ function _attachMovieImpl(parent, id, newName, depth, initObj, cloneSource) {
   }
   if (!parent._swoofChildren) parent._swoofChildren = Object.create(null);
   parent._swoofChildren[childDepth] = child;
-  parent[child.name] = child;
+  parent[_avm1InstanceName(child)] = child;
 
   if (charId != null) {
     _registerAvm1DisplayEntry(child, {
       characterId: charId | 0,
       matrix: _clipWorldMatrix(child),
-      name: child.name,
+      name: _avm1InstanceName(child),
       _clip: child,
     });
     if (symbol?.type === 'sprite' && _avm1DisplayEntry(child)) {
@@ -2817,6 +3012,9 @@ function _attachMovieImpl(parent, id, newName, depth, initObj, cloneSource) {
   if (cloneSource && !child._swoofDetached) _inheritAvm1ClipActions(cloneSource, child);
   if (symbol?.type === 'sprite' && _avm1DisplayEntry(child) && typeof runSpriteFrameScripts === 'function') {
     runSpriteFrameScripts(charId, 0, child);
+  }
+  if (initialize && symbol?.type === 'sprite' && !child._swoofDetached && typeof _member(child, 'onLoad') === 'function') {
+    avm1PendingDynamicLoads.add(child);
   }
   return child;
 }
@@ -2905,7 +3103,8 @@ function _removeMovieClipImpl(mc) {
     if (parent._swoofChildren && parent._swoofChildren[clip._swoofDepth] === clip) {
       delete parent._swoofChildren[clip._swoofDepth];
     }
-    if (clip.name && parent[clip.name] === clip) delete parent[clip.name];
+    var name = _avm1InstanceName(clip);
+    if (name && parent[name] === clip) delete parent[name];
     if (_avm1DisplayEntry(clip)?._avm1Dynamic) delete displayList[clip._swoofDisplayDepth];
     _setClipMask(clip, null);
     var masked = avm1MaskOwners.get(clip);
@@ -2934,22 +3133,14 @@ function _clipMatrix(mc) {
 
 function _clipWorldMatrix(mc) {
   var world = _clipMatrix(mc);
+  if (mc === root) return world;
   var parent = mc && mc.parent;
   var seen = new Set([mc]);
   while (parent && !seen.has(parent)) {
+    if (parent.parent == null && parent !== root) break;
     seen.add(parent);
-    // The root clip is the render coordinate system, not another nested
-    // instance transform. Avoid walking its synthetic child properties too.
-    if (parent.parent == null) break;
-    var p = _clipMatrix(parent);
-    world = {
-      a: p.a * world.a + p.c * world.b,
-      b: p.b * world.a + p.d * world.b,
-      c: p.a * world.c + p.c * world.d,
-      d: p.b * world.c + p.d * world.d,
-      tx: p.a * world.tx + p.c * world.ty + p.tx,
-      ty: p.b * world.tx + p.d * world.ty + p.ty,
-    };
+    world = composeAvm1HitMatrix(_clipMatrix(parent), world);
+    if (parent === root) break;
     parent = parent.parent;
   }
   return world;
@@ -2958,8 +3149,7 @@ function _clipWorldMatrix(mc) {
 var avm1Drag = null, avm1MouseX = 0, avm1MouseY = 0;
 
 function _avm1ClipMouse(clip, axis) {
-  var point = { x: avm1MouseX, y: avm1MouseY };
-  if (clip !== root) point = avm1HitPointInLocal(_clipWorldMatrix(clip), point);
+  var point = avm1HitPointInLocal(_clipWorldMatrix(clip), { x: avm1MouseX, y: avm1MouseY });
   return point?.[axis] ?? 0;
 }
 
@@ -3011,7 +3201,7 @@ function _updateAvm1Drag() {
   if (!drag) return;
   var clip = drag.clip;
   if (!clip.parent || clip._swoofDetached) { avm1Drag = null; return; }
-  var parent = clip.parent === root ? { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 } : _clipWorldMatrix(clip.parent);
+  var parent = _clipWorldMatrix(clip.parent);
   var determinant = parent.a * parent.d - parent.b * parent.c;
   if (!determinant) return;
   var x = avm1MouseX - (drag.lock ? parent.tx / 20 : drag.x);
@@ -3036,11 +3226,12 @@ function _clipDepthPath(mc) {
   for (; mc && mc.parent && !seen.has(mc); mc = mc.parent) {
     seen.add(mc);
     var depth = _mcGetDepth.call(mc);
+    var name = _avm1InstanceName(mc);
     if (!mc._swoofAuthoredAttached && mc.parent === root && root._swoofChildren[depth] !== mc &&
-        mc.name && typeof displayList !== 'undefined' && displayList) {
+        name && typeof displayList !== 'undefined' && displayList) {
       for (var key in displayList) {
         var entry = displayList[key];
-        if (entry && !entry._avm1Dynamic && entry.name === mc.name) {
+        if (entry && !entry._avm1Dynamic && entry.name === name) {
           depth = Number(key) - 16384;
           break;
         }
@@ -3055,7 +3246,7 @@ function _syncDynamicMovieClip(mc) {
   if (!mc || !mc._swoofDraws || typeof displayList === 'undefined' || !displayList) return;
   var entry = _avm1DisplayEntry(mc);
   if (!entry) {
-    entry = { name: mc.name, _clip: mc };
+    entry = { name: _avm1InstanceName(mc), _clip: mc };
     _registerAvm1DisplayEntry(mc, entry);
   }
   entry.matrix = _clipWorldMatrix(mc);
@@ -3359,7 +3550,9 @@ function _setClipMask(mc, mask) {
 function _avm1IsMask(clip) { return avm1MaskOwners.has(clip); }
 
 function _avm1MaskContains(mask, x, y, depth, authoredPainted) {
-  if (!mask || mask._swoofDetached || mask.visible === false || (depth | 0) > 24) return false;
+  var nest = depth | 0;
+  if (!mask || mask._swoofDetached || nest > 24) return false;
+  if (mask.visible === false && (nest || !_avm1IsMask(mask))) return false;
   var matrix = _clipWorldMatrix(mask);
   var det = matrix.a * matrix.d - matrix.b * matrix.c;
   if (!det) return false;
@@ -3371,7 +3564,7 @@ function _avm1MaskContains(mask, x, y, depth, authoredPainted) {
   if ((!authoredPainted && hitTestAvm1ShapeGeometry(chars, id, point, null, heads, mask, 0, matrix, true)) ||
       (mask._swoofDraws?.length && hitTestAvm1ShapeGeometry(chars, id, point, mask._swoofDraws, heads, mask, 0, matrix, true))) return true;
   if (mask._swoofLoadedImage || mask._swoofMovieUnloaded) return false;
-  var nextDepth = (depth | 0) + 1;
+  var nextDepth = nest + 1;
   return Object.values(mask._swoofChildren || {}).some(function (child) {
     return child.parent === mask && _avm1MaskContains(child, x, y, nextDepth, false);
   }) || Object.values(mask._swoofSpriteChildren || {}).some(function (child) {
@@ -3384,6 +3577,16 @@ function _avm1PassesMasks(clip, x, y) {
     if (_avm1IsMask(current) || (current._swoofMask && !_avm1MaskContains(current._swoofMask, x, y))) return false;
   }
   return true;
+}
+
+function _avm1HitAreaContains(clip, x, y) {
+  if ((_avm1Version && _avm1Version < 6) || !_avm1MovieClips.has(clip) || _avm1AuthoredButton(clip)) return null;
+  var area = clip.hitArea;
+  if (area === clip || !_avm1MovieClips.has(area)) return null;
+  return hitTestAvm1ClipGeometry(
+    typeof CHARACTERS !== 'undefined' ? CHARACTERS : null,
+    area, x, y, typeof spritePlay !== 'undefined' ? spritePlay : null
+  ) === true;
 }
 
 function _mcGetDepth() {
@@ -3434,7 +3637,7 @@ function _avm1RetainSwappedClip(clip, placement) {
   clip._swoofAuthoredAttached = false;
   clip._swoofClipDepth = null;
   children[depth] = clip;
-  var entry = Object.assign({}, placement, { _clip: clip, name: clip.name, clipDepth: null });
+  var entry = Object.assign({}, placement, { _clip: clip, name: _avm1InstanceName(clip), clipDepth: null });
   _registerAvm1DisplayEntry(clip, entry);
   return true;
 }
@@ -3499,6 +3702,22 @@ function invokeAvm1TextFieldListener(field, listener, event) {
   runClipScript(owner, function () { _callMethod(listener, event, [field]); }, false);
 }
 
+var avm1TextFieldDisplayProperties = {
+  _target: avm1TargetProperty,
+  html: { configurable: true, writable: true, value: false },
+  password: {
+    configurable: true,
+    get: function () { return Boolean(this.displayAsPassword); },
+    set: function (value) { this.displayAsPassword = _avm1ToBoolean(value); },
+  },
+  _swoofAvm1LocalMatrix: { value: function (clip) {
+    if (!_avm1MovieClips.has(clip) &&
+        !(clip._swoofAvm1TextField && clip._swoofAuthoredMatrix && !clip.transform?._matrixExplicit)) return;
+    var matrix = _clipMatrix(clip);
+    return { a: matrix.a, b: matrix.b, c: matrix.c, d: matrix.d, tx: matrix.tx / 20, ty: matrix.ty / 20 };
+  } },
+};
+
 function _mcCreateTextField(name, depth, x, y, width, height) {
   var TextFieldClass = typeof __swoof_swflib !== 'undefined' && __swoof_swflib.builtins && __swoof_swflib.builtins.TextField;
   if (typeof TextFieldClass !== 'function' || arguments.length < 6) return;
@@ -3521,12 +3740,11 @@ function _mcCreateTextField(name, depth, x, y, width, height) {
   __swoof_swflib.bindAvm1TextFieldScroll?.(field, invokeAvm1TextFieldListener);
   field.defaultTextFormat.font = 'Times New Roman';
   field._swoofAvm1TextField = true;
-  Object.defineProperty(field, '_target', avm1TargetProperty);
+  Object.defineProperties(field, avm1TextFieldDisplayProperties);
   field._swoofDepth = depth;
   field.getDepth = _mcGetDepth;
   field.removeTextField = _mcRemoveMovieClip;
-  field.getNewTextFormat = field.getTextFormat;
-  field.setNewTextFormat = field.setTextFormat;
+  __swoof_swflib.bindAvm1TextFieldFormat?.(field);
   children[depth] = field;
   this[field.name] = field;
   _registerAvm1DisplayEntry(field, { _clip: field, _avm1TextField: true, name: field.name });
@@ -3535,6 +3753,7 @@ function _mcCreateTextField(name, depth, x, y, width, height) {
 
 function createMovieClip(name) {
   var raw = {
+    __proto__: Avm1MovieClip.prototype,
     name: name || '',
     x: 0, y: 0, scaleX: 100, scaleY: 100,
     width: avm1AutoClipDimension, height: avm1AutoClipDimension,
@@ -3559,30 +3778,12 @@ function createMovieClip(name) {
     curveTo: _mcCurveTo,
     endFill: _mcEndFill,
     clear: _mcClear,
-    gotoAndPlay: function (f) { _mcGotoFrame(this, f, true); },
-    gotoAndStop: function (f) { _mcGotoFrame(this, f, false); },
-    play: function () {
-      var s = _spriteHead(this);
-      if (s) s.playing = true;
-    },
-    stop: function () {
-      var s = _spriteHead(this);
-      if (s) s.playing = false;
-    },
-    nextFrame: function () {
-      var s = _spriteHead(this);
-      if (!s) return;
-      if (this._swoofTimelinePlayhead || this._swoofClonePlayhead) { this.gotoAndStop(Math.min(s.frame + 2, s.len)); return; }
-      s.frame = Math.min((s.frame | 0) + 1, s.len - 1);
-      this.currentFrame = (s.frame | 0) + 1;
-    },
-    prevFrame: function () {
-      var s = _spriteHead(this);
-      if (!s) return;
-      if (this._swoofTimelinePlayhead || this._swoofClonePlayhead) { this.gotoAndStop(Math.max(1, s.frame)); return; }
-      s.frame = Math.max((s.frame | 0) - 1, 0);
-      this.currentFrame = (s.frame | 0) + 1;
-    },
+    gotoAndPlay: _mcGotoAndPlay,
+    gotoAndStop: _mcGotoAndStop,
+    play: _mcPlay,
+    stop: _mcStop,
+    nextFrame: _mcNextFrame,
+    prevFrame: _mcPrevFrame,
     removeMovieClip: _mcRemoveMovieClip,
     swapDepths: function (other) {
       _swapClipDepths(this, other);
@@ -3603,18 +3804,16 @@ function createMovieClip(name) {
     createTextField: _mcCreateTextField,
     attachBitmap: _mcAttachBitmap,
     addProperty: Avm1MovieClip.prototype.addProperty,
-    createClassObject: Avm1MovieClip.prototype.createClassObject,
-    createObject: Avm1MovieClip.prototype.createObject,
     localToGlobal: function (pt) { return _localToGlobalImpl(this, pt); },
     globalToLocal: function (pt) { return _globalToLocalImpl(this, pt); },
     toString: function () {
-      try { return '[movieclip ' + String(this.name || '') + ']'; }
+      try { return '[movieclip ' + String(_avm1InstanceName(this) || '') + ']'; }
       catch (_) { return '[movieclip]'; }
     },
     valueOf: function () { return 0; },
     [Symbol.toPrimitive]: function (hint) {
       if (hint === 'number') return 0;
-      try { return '[movieclip ' + String(this.name || '') + ']'; }
+      try { return '[movieclip ' + String(_avm1InstanceName(this) || '') + ']'; }
       catch (_) { return '[movieclip]'; }
     },
     attachMovie: function (id, newName, depth, initObj) {
@@ -3624,6 +3823,7 @@ function createMovieClip(name) {
   };
   Object.defineProperties(raw, avm1QualityProperties);
   Object.defineProperties(raw, avm1MouseProperties);
+  Object.defineProperty(raw, 'useHandCursor', avm1HandCursorProperty);
   Object.defineProperty(raw, '_target', avm1TargetProperty);
   var knownNames = _legacyAvm1Names && new Map(Object.getOwnPropertyNames(raw).map(function (key) {
     return [key.toLowerCase(), key];
@@ -3643,13 +3843,20 @@ function createMovieClip(name) {
     get: function (t, p, recv) {
       if (typeof p === 'symbol') return Reflect.get(t, p, recv);
       var key = clipKey(_normProp(p));
+      if (key === 'name' && avm1NameMember in t && !_avm1NamesMatch(p, '_name')) return t[avm1NameMember];
       if (key in t) {
         var value = Reflect.get(t, key, recv);
         if (value !== avm1AutoClipDimension) return value;
+        if (_avm1HasDrawingSize(t)) {
+          var artwork = _avm1GeometryBounds(recv, _clipMatrix(recv));
+          if (!artwork) return 0;
+          return key === 'width' ? artwork.xMax - artwork.xMin : artwork.yMax - artwork.yMin;
+        }
         if (t._swoofCharacterId == null || (!t._swoofAuthoredAttached && !_avm1HasSpriteArtwork(t))) return 0;
         var bounds = _avm1TransformBounds(_clipBounds(recv), _clipMatrix(recv));
         return key === 'width' ? bounds.right - bounds.left : bounds.bottom - bounds.top;
       }
+      if (avm1HasMovieClipEnabled && _avm1NamesMatch(key, 'enabled')) return true;
       if (Object.prototype.hasOwnProperty.call(CLIP_DEFAULTS, key)) return CLIP_DEFAULTS[key];
       return undefined;
     },
@@ -3658,6 +3865,11 @@ function createMovieClip(name) {
       var key = clipKey(_normProp(p));
       if (key === '_target') return true;
       if (key === 'name') {
+        // A placed child named "name" shadows the host alias for "_name".
+        if (!_avm1NamesMatch(p, '_name') && (avm1NameMember in t || v?.parent === recv)) {
+          t[avm1NameMember] = v;
+          return true;
+        }
         var parent = t.parent, previous = t.name;
         var name = String(v);
         t.name = name;
@@ -3697,13 +3909,24 @@ function createMovieClip(name) {
       } else if (key === 'visible') {
         v = _avm1ToBoolean(v);
       }
+      // A script accessor must attach children to the same clip used by the display list.
+      for (var owner = t; owner; owner = Object.getPrototypeOf(owner)) {
+        var descriptor = Object.getOwnPropertyDescriptor(owner, key);
+        if (!descriptor) continue;
+        if (descriptor.set) return Reflect.set(t, key, v, recv);
+        break;
+      }
       t[key] = v;
       noteKey(key);
       return true;
     },
-    has: function (t, p) { return clipKey(_normProp(p)) in t; },
+    has: function (t, p) {
+      var key = clipKey(_normProp(p));
+      return key in t || (avm1HasMovieClipEnabled && _avm1NamesMatch(key, 'enabled'));
+    },
     deleteProperty: function (t, p) {
       var key = knownNames ? clipKey(_normProp(p), true) : p;
+      if (key === 'name' && avm1NameMember in t && !_avm1NamesMatch(p, '_name')) return delete t[avm1NameMember];
       var deleted = Reflect.deleteProperty(t, key);
       if (deleted && knownNames && typeof key === 'string') knownNames.delete(key.toLowerCase());
       return deleted;
@@ -3717,11 +3940,12 @@ function createMovieClip(name) {
     getOwnPropertyDescriptor: function (t, p) {
       if (typeof p === 'symbol') return Object.getOwnPropertyDescriptor(t, p);
       var key = clipKey(_normProp(p));
-      if (key === '_target' || key === '__proto__' || key === 'mouseX' || key === 'mouseY') {
+      if (key === '_target' || key === '__proto__' || key === 'mouseX' || key === 'mouseY' || key === 'useHandCursor') {
         return Object.getOwnPropertyDescriptor(t, key);
       }
       if (key in t) {
-        var value = t[key];
+        var value = key === 'name' && avm1NameMember in t && !_avm1NamesMatch(p, '_name')
+          ? t[avm1NameMember] : t[key];
         if (value === avm1AutoClipDimension) value = 0;
         return { configurable: true, enumerable: true, writable: true, value: value };
       }
@@ -3786,15 +4010,17 @@ if (typeof __swoof_root !== 'undefined' && __swoof_root) {
 }
 
 /** Named PlaceObject instance (playButton_mc, navi, …) for clip-action binding. */
-function _resolveAvm1ActionClip(owner, spriteId, depth, name, characterId) {
+function _resolveAvm1ActionClip(owner, spriteId, depth, name, characterId, cloneSource, clone) {
   var host = spriteId == null ? root : owner;
   var placements = spriteId == null ? host?._swoofRootChildren : host?._swoofSpriteChildren;
   if (depth != null && placements) {
     var clip = placements[spriteId == null ? depth : spriteId + ':' + depth];
-    return clip?.parent === host && !clip._swoofDetached &&
-      (characterId == null || clip._swoofCharacterId === characterId) ? clip : null;
+    if (clip?.parent !== host || clip._swoofDetached ||
+        characterId != null && clip._swoofCharacterId !== characterId) return null;
+    if (cloneSource) return cloneSource === clip ? clone : null;
+    return clip;
   }
-  return name ? _ensureNamedClip(name, characterId, host) : null;
+  return !cloneSource && name ? _ensureNamedClip(name, characterId, host) : null;
 }
 
 function _ensureNamedClip(name, characterId, owner, newPlacement) {
@@ -3815,11 +4041,14 @@ function _ensureNamedClip(name, characterId, owner, newPlacement) {
     field.multiline = !!info.multiline;
     field.wordWrap = !!info.wordWrap;
     field.displayAsPassword = !!info.password;
+    field.border = !!info.border;
     if (info.bounds) {
       field.width = info.bounds.w;
       field.height = info.bounds.h;
     }
+    __swoof_swflib.bindAvm1TextFieldSize?.(field);
     __swoof_swflib.bindAvm1TextFieldScroll?.(field, invokeAvm1TextFieldListener);
+    __swoof_swflib.applyCsmTextSettings?.(field, info.csmTextSettings);
     var format = field.defaultTextFormat;
     if (info.font) format.font = info.font;
     if (info.fontSize) format.size = info.fontSize;
@@ -3834,8 +4063,10 @@ function _ensureNamedClip(name, characterId, owner, newPlacement) {
     field._swoofCharacterId = characterId;
     field._swoofAvm1TextField = true;
     field.getDepth = _mcGetDepth;
-    Object.defineProperty(field, '_target', avm1TargetProperty);
-    if (info.html) field.htmlText = info.text || '';
+    __swoof_swflib.bindAvm1TextFieldFormat?.(field);
+    Object.defineProperties(field, avm1TextFieldDisplayProperties);
+    field.html = Boolean(info.html);
+    if (field.html) field.htmlText = info.text || '';
     else field.text = info.text || '';
     if (previous && typeof previous.restrict === 'string') field.restrict = previous.restrict;
     if (name) host[name] = field;
@@ -3925,9 +4156,12 @@ function _bindAvm1Pointer() {
         var e = displayList[d];
         if (!e || !e.name) continue;
         var clip = e._clip || (e.name in root && root[e.name]);
+        if (clip?.enabled === false || clip?.visible === false) continue;
         if ((e.clipDepth != null && !clip?._swoofTimelineMaskOverridden) || !_avm1PassesMasks(clip || root, x, y)) continue;
         if (e._avm1Dynamic && (!e._clip || e._clip.visible === false ||
             typeof e._clip.onPress !== 'function' && typeof e._clip.onRelease !== 'function')) continue;
+        var areaHit = _avm1HitAreaContains(clip, x, y);
+        if (areaHit === false) continue;
         var m = e._avm1Dynamic ? _clipWorldMatrix(e._clip) : e.matrix;
         if (!m) m = { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
         var px = (m.tx || 0) / 20;
@@ -3939,7 +4173,7 @@ function _bindAvm1Pointer() {
         var h = Math.max(24, (b.h || 60) * Math.abs(m.d || 1));
         var left = px + (b.x || 0);
         var top = py + (b.y || 0);
-        if (x >= left && x <= left + w && y >= top && y <= top + h) {
+        if (areaHit === true || (x >= left && x <= left + w && y >= top && y <= top + h)) {
           var path = e._avm1Dynamic || e._clip?._swoofSwappedDepth != null ? _clipDepthPath(e._clip) : [Number(d) - 16384];
           if (!bestPath || compareDisplayDepthPaths(path, bestPath) >= 0) {
             bestPath = path;
@@ -3953,9 +4187,13 @@ function _bindAvm1Pointer() {
     for (var key in root) {
       if (!Object.prototype.hasOwnProperty.call(root, key)) continue;
       var clip = root[key];
-      if (!clip || typeof clip !== 'object' || (clip._swoofClipDepth != null && !clip._swoofTimelineMaskOverridden) ||
+      if (!clip || typeof clip !== 'object' || clip.enabled === false || clip.visible === false ||
+          (clip._swoofClipDepth != null && !clip._swoofTimelineMaskOverridden) ||
           !_avm1PassesMasks(clip, x, y)) continue;
       if (typeof clip.onPress !== 'function' && typeof clip.onRelease !== 'function') continue;
+      var areaHit = _avm1HitAreaContains(clip, x, y);
+      if (areaHit === true) return clip;
+      if (areaHit === false) continue;
       var cx = +clip.x || 0, cy = +clip.y || 0;
       var cw = +clip.width || 120, ch = +clip.height || 40;
       // Flash scaleX is often 100-based on these stubs
@@ -3976,6 +4214,7 @@ function _bindAvm1Pointer() {
     setMouse(p.x, p.y);
     return p;
   }
+  canvas._swoofAvm1TextPointerPosition = pointerPosition;
   function mouseMove(event) {
     if (event.isPrimary === false) return;
     pointerPosition(event);
@@ -3983,14 +4222,24 @@ function _bindAvm1Pointer() {
   }
   var pointerEvents = typeof window !== 'undefined' && typeof window.PointerEvent === 'function';
   var keyTarget = typeof window !== 'undefined' && window.addEventListener ? window : canvas;
-  var heldPointers = new Set();
-  function finishPointer(event, outside, cancelled) {
+  var heldPointers = new Map(), cancelledPointers = new Map();
+  var heldKeys = new Map(), blurredKeys = new Set();
+  function finishPointer(event, outside, cancelled, hasPosition = true) {
     if (event.isPrimary === false) return;
     var id = event.pointerId ?? 0;
+    var type = event.pointerType;
+    if (!cancelled && event.button === 0 && cancelledPointers.get(type) === id) {
+      cancelledPointers.delete(type);
+      return;
+    }
     if ((outside || cancelled) && !heldPointers.has(id)) return;
-    pointerPosition(event);
+    if (hasPosition) pointerPosition(event);
     if (!cancelled && event.button !== 0) return;
     heldPointers.delete(id);
+    if (cancelled) {
+      cancelledPointers.set(type, id);
+      if (avm1HostMouse && !heldPointers.size) avm1HostMouse._isDown = false;
+    }
     if (outside || cancelled) _pressed = null;
     _enterFrameAll('onMouseUp');
   }
@@ -3999,7 +4248,9 @@ function _bindAvm1Pointer() {
   canvas.addEventListener('pointerdown', function (event) {
     var point = pointerPosition(event);
     if (pointerEvents && point && event.button === 0) {
-      heldPointers.add(event.pointerId ?? 0);
+      var id = event.pointerId ?? 0;
+      cancelledPointers.delete(event.pointerType);
+      heldPointers.set(id, event.pointerType);
       selectWheelText(point);
       _enterFrameAll('onMouseDown');
     }
@@ -4007,6 +4258,7 @@ function _bindAvm1Pointer() {
   if (pointerEvents) {
     canvas.addEventListener('pointerup', function (event) { finishPointer(event, false, false); }, true);
     canvas.addEventListener('pointercancel', function (event) { finishPointer(event, false, true); }, true);
+    canvas.addEventListener('lostpointercapture', function (event) { finishPointer(event, false, true, false); }, true);
     if (keyTarget !== canvas) {
       keyTarget.addEventListener('pointerup', function (event) {
         if (event.target !== canvas) finishPointer(event, true, false);
@@ -4016,10 +4268,19 @@ function _bindAvm1Pointer() {
       }, true);
     }
   }
+  function dispatchKeyEvent(name, keyPress, onKeyPress) {
+    var visited = new Set();
+    _dispatchAvm1ClipKeyEvent(root, _clips, name, keyPress, onKeyPress, _avm1ReportScriptError, callAvm1ClipScript, visited);
+    _broadcastAvm1Listeners(avm1KeyListeners, name, [], visited);
+  }
   keyTarget.addEventListener('keydown', function (e) {
+    var code = _KeyImpl.getCode();
+    if (code > 0) {
+      blurredKeys.delete(code);
+      heldKeys.set(code, _KeyImpl.getAscii());
+    }
     var keyPress = avm1ClipKeyPressCode(e), caught = false;
-    _dispatchAvm1ClipKeyEvent(root, _clips, 'onKeyDown', keyPress,
-      function () { caught = true; }, _avm1ReportScriptError, callAvm1ClipScript);
+    dispatchKeyEvent('onKeyDown', keyPress, function () { caught = true; });
     var overlay = avm1Focus?._swoofOverlayElement;
     if (e.defaultPrevented || (e.target !== canvas && !(overlay && e.target === overlay) && document.activeElement !== canvas)) return;
     if ((keyPress === 18 || keyPress === 13 || keyPress === 32) &&
@@ -4043,8 +4304,30 @@ function _bindAvm1Pointer() {
       }
     }
   }, true);
-  keyTarget.addEventListener('keyup', function (e) {
-    _dispatchAvm1ClipKeyEvent(root, _clips, 'onKeyUp', 0, undefined, _avm1ReportScriptError, callAvm1ClipScript);
+  keyTarget.addEventListener('keyup', function () {
+    var code = _KeyImpl.getCode();
+    if (blurredKeys.delete(code)) return;
+    heldKeys.delete(code);
+    dispatchKeyEvent('onKeyUp', 0);
+  }, true);
+  if (keyTarget !== canvas) keyTarget.addEventListener('blur', function () {
+    if (heldPointers.size) {
+      for (var [id, type] of heldPointers) cancelledPointers.set(type, id);
+      heldPointers.clear();
+      _pressed = null;
+      _enterFrameAll('onMouseUp');
+    }
+    if (heldKeys.size) {
+      var released = heldKeys;
+      heldKeys = new Map();
+      blurredKeys = new Set(released.keys());
+      for (var [code, ascii] of released) {
+        var previous = avm1BlurKey;
+        avm1BlurKey = { code: code, ascii: ascii };
+        try { dispatchKeyEvent('onKeyUp', 0); }
+        finally { avm1BlurKey = previous; }
+      }
+    }
   }, true);
   function fireClick(target) {
     if (!target) return;
@@ -4057,7 +4340,7 @@ function _bindAvm1Pointer() {
       try { callAvm1ClipScript(target, target.onRelease); } catch (err) {
         _avm1ReportScriptError('swoof: onRelease', err, 'message');
       }
-    } else if (target.name === 'playButton_mc' || target === root.playButton_mc) {
+    } else if (_avm1InstanceName(target) === 'playButton_mc' || target === root.playButton_mc) {
       // Bubble Tanks: play button is a sprite with no PlaceObject clip actions;
       // the timeline defines ClickPlay() and the IDE wired it in the FLA.
       if (typeof root.ClickPlay === 'function') {
@@ -4077,7 +4360,7 @@ function _bindAvm1Pointer() {
       selectWheelText(p);
       _enterFrameAll('onMouseDown');
     }
-    if (hit && typeof hit.onPress === 'function') {
+    if (hit && hit.enabled !== false && typeof hit.onPress === 'function') {
       try { callAvm1ClipScript(hit, hit.onPress); } catch (err) {
         _avm1ReportScriptError('swoof: onPress', err, 'message');
       }
@@ -4090,11 +4373,15 @@ function _bindAvm1Pointer() {
     if (!pointerEvents) _enterFrameAll('onMouseUp');
     var hit = hitNamed(p.x, p.y);
     var target = hit || _pressed;
+    if (target?.enabled === false) {
+      _pressed = null;
+      return;
+    }
     if (target && typeof target.onRelease === 'function') {
       try { callAvm1ClipScript(target, target.onRelease); } catch (err) {
         _avm1ReportScriptError('swoof: onRelease', err, 'message');
       }
-    } else if (target && (target.name === 'playButton_mc' || target === root.playButton_mc)) {
+    } else if (target && (_avm1InstanceName(target) === 'playButton_mc' || target === root.playButton_mc)) {
       if (typeof root.ClickPlay === 'function') {
         try { callAvm1ClipScript(root, root.ClickPlay); } catch (_) {}
       }
@@ -4128,7 +4415,7 @@ function _bindAvm1Pointer() {
         event.preventDefault?.();
         timeline.render();
       }
-      if (avm1MouseListeners.size) _broadcastAvm1Mouse('onMouseWheel', [delta, topmostClip(p, false)]);
+      if (avm1MouseListeners.size) _broadcastAvm1Listeners(avm1MouseListeners, 'onMouseWheel', [delta, topmostClip(p, false)]);
     };
   }
   canvas.addEventListener('contextmenu', function (e) {
@@ -4207,10 +4494,25 @@ function _avm1ScheduleTimer(repeat, args) {
   return id;
 }
 
-function callAvm1ClipScript(mc, fn) {
+function _avm1ApplyCallback(handler, receiver, args, useDefiningClip = true, existingOnly = false) {
+  var definingClip = useDefiningClip && _avm1Version >= 6 && avm1BytecodeFunctions.get(handler);
+  var previous = avm1CallbackWriteScope;
+  avm1CallbackWriteScope = definingClip ? { receiver: receiver, clip: definingClip, existingOnly: existingOnly } : null;
+  try {
+    return Reflect.apply(handler, receiver, args);
+  } finally {
+    avm1CallbackWriteScope = previous;
+  }
+}
+
+function callAvm1ClipScript(mc, fn, isControlInput) {
   var previous = avm1ScriptClip;
   avm1ScriptClip = mc || root;
   try {
+    if (_avm1AuthoredButton(avm1ScriptClip) ||
+        (isControlInput && avm1ScriptClip._swoofAuthoredAttached && _avm1MovieClips.has(avm1ScriptClip))) {
+      return _avm1ApplyCallback(fn, avm1ScriptClip, []);
+    }
     return fn.call(avm1ScriptClip);
   } finally {
     avm1ScriptClip = previous;
@@ -4228,10 +4530,15 @@ function runClipScript(mc, fn, reportErrors = true) {
   }
 }
 
-function _broadcastAvm1Mouse(event, args, dispatched) {
-  for (var [listener, clip] of Array.from(avm1MouseListeners)) {
-    if (dispatched?.has(listener) || listener._swoofDetached || !avm1MouseListeners.has(listener)) continue;
-    runClipScript(clip, function () { _callMethod(listener, event, args); });
+function _broadcastAvm1Listeners(listeners, event, args, dispatched) {
+  for (var [listener, clip] of Array.from(listeners)) {
+    if (dispatched?.has(listener) || listener._swoofDetached || !listeners.has(listener)) continue;
+    runClipScript(clip, function () {
+      var handler = _member(listener, event);
+      if (typeof handler !== 'function') return;
+      var receiver = avm1SuperReceivers.get(listener)?.receiver || listener;
+      return _avm1ApplyCallback(handler, receiver, args, !_avm1MovieClips.has(receiver));
+    });
   }
 }
 
@@ -4250,13 +4557,21 @@ function _enterFrameAll(eventName) {
         });
       }
     }
+    if (avm1PendingDynamicLoads.size) {
+      // Attachment callers can set clip properties after attachMovie returns.
+      var attached = avm1PendingDynamicLoads;
+      avm1PendingDynamicLoads = new Set();
+      for (var clip of attached) {
+        if (!clip._swoofDetached) _avm1RunClassLoad(clip);
+      }
+    }
     _avm1AdvanceCompanions();
   }
   var seen = new Set();
   function visit(clip) {
     if (!clip || typeof clip !== 'object' || clip._swoofDetached || seen.has(clip)) return;
     seen.add(clip);
-    var handler = clip[eventName];
+    var handler = eventName === 'onEnterFrame' && avm1PendingDynamicLoads.has(clip) ? null : clip[eventName];
     if (typeof handler === 'function') {
       try { callAvm1ClipScript(clip, handler); }
       catch (err) {
@@ -4279,7 +4594,7 @@ function _enterFrameAll(eventName) {
     if (mouseEvent && !(target instanceof Avm1MovieClip) && !target?._swoofAvm1TextField) continue;
     visit(target);
   }
-  if (mouseEvent) _broadcastAvm1Mouse(eventName, [], seen);
+  if (mouseEvent) _broadcastAvm1Listeners(avm1MouseListeners, eventName, [], seen);
 }
 
 function _own(obj, name) {
@@ -4374,17 +4689,21 @@ function _avm1CallQualifiedFunction(name, args, clip, base) {
 }
 
 function _callFunction(name, args) {
-  if (typeof name === 'string' && name.includes(':')) {
-    return _avm1CallQualifiedFunction(name, args, this || root);
-  }
-  var fn = _scope.call(this, name);
-  if (typeof fn !== 'function') return undefined;
+  'use strict';
   var receiver = this || root;
+  if (typeof name === 'string' && name.includes(':')) {
+    return _avm1CallQualifiedFunction(name, args, receiver);
+  }
+  var fn = _scope.call(receiver, name);
+  if (typeof fn !== 'function') return undefined;
   // A plain script object can resolve this native function through the root's
   // scope. Attach the new clip to that timeline so it enters the display list.
   if (fn === _mcCreateEmptyMovieClip && !_avm1MovieClips.has(receiver)) receiver = root;
   return fn.apply(receiver, args || []);
 }
+
+var avm1ButtonMethods = ['onPress', 'onRelease', 'onReleaseOutside', 'onRollOver', 'onRollOut',
+  'onDragOver', 'onDragOut', 'onKeyDown', 'onKeyUp'];
 
 function _callMethod(obj, name, args) {
   if (obj == null) return undefined;
@@ -4398,8 +4717,17 @@ function _callMethod(obj, name, args) {
     return undefined;
   }
   var fn = _member(obj, name);
-  if (typeof fn === 'function') return fn.apply(obj, args || []);
-  return undefined;
+  if (typeof fn !== 'function') return undefined;
+  if (_avm1AuthoredButton(obj) && avm1ButtonMethods.some(function (method) { return _avm1NamesMatch(method, name); })) {
+    return _avm1ApplyCallback(fn, obj, args || []);
+  }
+  if (_avm1Version >= 6 && typeof obj === 'object' && avm1BytecodeFunctions.get(fn) && !avm1ConstructedBy.has(obj)) {
+    var prototype = Object.getPrototypeOf(obj);
+    if (prototype === Object.prototype || prototype === null) {
+      return _avm1ApplyCallback(fn, obj, args || [], true, true);
+    }
+  }
+  return fn.apply(obj, args || []);
 }
 
 var _avm1IndexedProperties = ['x','y','scaleX','scaleY','currentFrame','totalFrames',
@@ -4420,7 +4748,7 @@ function _getProperty(target, index) {
   if (target === '' || target == null) target = this;
   else if (!_avm1IsObject(target)) target = _avm1ResolvePath(this, _avm1AddString(target));
   if (target == null) return 0;
-  var v = target[_avm1IndexedProperties[slot]];
+  var v = slot === 13 ? _avm1InstanceName(target) : target[_avm1IndexedProperties[slot]];
   return v == null ? 0 : v;
 }
 
@@ -4433,7 +4761,8 @@ function _setProperty(target, index, value) {
   if (target === '' || target == null) target = this;
   else if (!_avm1IsObject(target)) target = _avm1ResolvePath(this, _avm1AddString(target));
   if (target == null) return;
-  target[_avm1IndexedProperties[slot]] = value;
+  var key = slot === 13 && _avm1ClipRaw.has(target) ? '_name' : _avm1IndexedProperties[slot];
+  target[key] = value;
 }
 `.trim();
 
@@ -4443,8 +4772,8 @@ const avm1RuntimeBindings = [
   'root', 'globals', 'Color', 'ContextMenu', 'ContextMenuItem', 'ASSetPropFlags', 'Selection',
   '_clip', '_clipMatrix', '_clipWorldMatrix', '_clipDepthPath', '_ensureNamedClip', '_avm1TextFocusChanged', '_avm1TextVariableBinding', '_avm1KeyboardFocusBounds', '_enterFrameAll', '_resolveClipFrame',
   '_spriteHead', 'createMovieClip', 'runClipScript', 'callAvm1ClipScript', '_removeMovieClipImpl', '_avm1RetainSwappedClip',
-  '_avm1PrepareAuthoredClass', '_avm1ConstructAuthoredClass', '_avm1LoadAuthoredClass',
-  '_avm1IsMask', '_avm1MaskContains', '_avm1PassesMasks', 'hitTestAvm1ClipGeometry',
+  '_avm1PrepareAuthoredClass', '_avm1ConstructRootClasses', '_avm1ConstructAuthoredClass', '_avm1LoadAuthoredClass',
+  '_avm1IsMask', '_avm1MaskContains', '_avm1PassesMasks', '_avm1HitAreaContains', 'hitTestAvm1ClipGeometry',
   '_avm1DefineLocal', '_avm1DefineLocalValue', '_avm1DefineTimelineVariable', '_avm1CreateLocalScope', '_avm1CreateSpriteFrameScope', '_avm1GetVariable', '_avm1SetVariable', '_avm1ResolveTarget', '_avm1ClosureTargetBase', '_avm1TargetPath', '_avm1ToNumber', '_avm1ObjectToNumber', '_avm1Bitwise', '_avm1Add2',
   '_avm1LegacyCompare', '_avm1Less2', '_avm1Equals2', '_avm1ToBoolean', '_avm1Logical',
   '_avm1Enumerate', '_avm1Substring', '_avm1RandomNumber', '_avm1CharToCode', '_avm1CodeToChar',
@@ -4540,16 +4869,16 @@ export const AVM1_RUNTIME_FACTORY_SOURCE = `function createAvm1Runtime(_avm1Host
 
   function _avm1ClipAction(spriteId, frameIndex, name, characterId, flags, keyCode, actionIndex, action, depth) {
     var handlerKey = keyCode + ':' + frameIndex + ':' + actionIndex;
-    _avm1FrameScript(spriteId, frameIndex, _avm1MarkClipRegistration(function () {
-      var mc = _resolveAvm1ActionClip(this, spriteId, depth, name, characterId);
+    _avm1FrameScript(spriteId, frameIndex, _avm1MarkClipRegistration(function (initializeOnly, cloneSource, clone) {
+      var mc = _resolveAvm1ActionClip(this, spriteId, depth, name, characterId, cloneSource, clone);
       if (!mc) return;
       // Each frame entry creates one callback shared by that record's events.
       var handler = function () {
         'use strict';
         return action.apply(this, arguments);
       };
-      _avm1InstallClipAction(mc, flags, handlerKey, handler);
-    }));
+      _avm1InstallClipAction(mc, flags, handlerKey, handler, initializeOnly);
+    }, flags, depth));
   }
 
   ${avm1RuntimeBody}

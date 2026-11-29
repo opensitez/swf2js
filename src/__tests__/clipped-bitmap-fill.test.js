@@ -13,15 +13,18 @@ const green = [0, 255, 0, 255];
 const blue = [0, 0, 255, 255];
 const yellow = [255, 255, 0, 128];
 
-function renderBitmapBrush(style) {
-  const rect = bytes('01011' + [0, 120, 0, 120].map(value => bits(value, 11)).join(''));
-  const matrix = bytes('1' + bits(22, 5) + bits(20 * 65536, 22) + bits(20 * 65536, 22)
+function renderBitmapBrush(style, { stroke = false, bitmapScaleX = 20 } = {}) {
+  const rect = bounds => bytes('01011' + bounds.map(value => bits(value, 11)).join(''));
+  const matrix = bytes('1' + bits(22, 5) + bits(bitmapScaleX * 65536, 22) + bits(20 * 65536, 22)
     + '0' + bits(8, 5) + bits(40, 8) + bits(40, 8));
   const edge = (vertical, delta) => '11' + bits(9, 4) + '0' + Number(vertical) + bits(delta, 11);
+  const fillStyle = [style, 1, 0, ...matrix];
+  const styles = stroke ? [0, 1, 40, 0, 0x08, 0, ...fillStyle, 0x01] : [1, ...fillStyle, 0, 0x10];
   const shape = decodeTag({ code: TAG.DefineShape4, data: Uint8Array.of(
-    2, 0, ...rect, ...rect, 0,
-    1, style, 1, 0, ...matrix, 0, 0x10,
-    ...bytes('0001001' + edge(false, 120) + edge(true, 120) + edge(false, -120) + edge(true, -120) + '000000'),
+    2, 0, ...rect(stroke ? [-20, 140, -20, 140] : [0, 120, 0, 120]),
+    ...rect([0, 120, 0, 120]), stroke ? 1 : 0, ...styles,
+    ...bytes((stroke ? '0010001' : '0001001') + edge(false, 120) + edge(true, 120)
+      + edge(false, -120) + edge(true, -120) + '000000'),
   ) });
   const bitmap = decodeTag({
     code: TAG.DefineBitsLossless2,
@@ -37,9 +40,10 @@ function renderBitmapBrush(style) {
     frames: [{ places: [{ depth: 1, characterId: 2 }] }], characters,
   }, { frameCount: 1 });
 
-  let pattern, copies = 0;
+  let pattern, strokeBrush, copies = 0;
   const context = {
     save() {}, restore() {}, setTransform() {}, fillRect() {}, fill() {},
+    stroke() { strokeBrush = this.strokeStyle; },
     createPattern(image, repeat) {
       pattern = { image, repeat, setTransform(transform) { this.matrix = transform.values; } };
       return pattern;
@@ -73,7 +77,7 @@ function renderBitmapBrush(style) {
     timeline.render();
     timeline.render();
   `)(context, TestPath, TestMatrix, TestCanvas, source);
-  return { pattern, copies, source };
+  return { pattern, strokeBrush, copies, source };
 }
 
 describe('authored bitmap fill edges', () => {
@@ -98,5 +102,17 @@ describe('authored bitmap fill edges', () => {
     expect(pattern.image).toBe(source);
     expect(pattern.repeat).toBe('repeat');
     expect(pattern.matrix).toEqual([1, 0, 0, 1, 2, 2]);
+  });
+
+  it.each([[20, 8], [10, 16]])('extends a LineStyle2 brush at %i twips per bitmap pixel', (bitmapScaleX, width) => {
+    const { strokeBrush, copies } = renderBitmapBrush(0x43, { stroke: true, bitmapScaleX });
+    expect(copies).toBe(1);
+    expect(strokeBrush.repeat).toBe('no-repeat');
+    expect(strokeBrush.matrix).toEqual([bitmapScaleX / 20, 0, 0, 1, -1, -1]);
+    const { image } = strokeBrush;
+    expect([image.width, image.height]).toEqual([width, 8]);
+    const corner = (image.width * image.height - 1) * 4;
+    expect([...image.components.subarray(0, 4)]).toEqual(red);
+    expect([...image.components.subarray(corner, corner + 4)]).toEqual(yellow);
   });
 });

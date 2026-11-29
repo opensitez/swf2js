@@ -1,8 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
 import { parse } from '../parser/swf-parser.js';
 import { decode } from '../decoder/tag-decoder.js';
 import { SWFLIB_SOURCE } from '../runtime/index.js';
+import { transpileActionScript } from '../transpiler/actionscript.js';
 
 function makeRuntime() {
   return new Function(`${SWFLIB_SOURCE}\nreturn __swoof_swflib;`)();
@@ -102,6 +104,83 @@ describe('TextField.htmlText subset', () => {
     expect(ctx.draws[0].text).toBe('plain <b>literal</b>');
     expect(ctx.draws[0].font).not.toMatch(/bold/);
     expect(field.htmlText).toBe(field.text);
+  });
+
+  it('paints overlapping plain-text color ranges without moving device glyphs', () => {
+    const runtime = makeRuntime();
+    const field = new runtime.builtins.TextField();
+    const format = new runtime.builtins.TextFormat();
+    const ctx = makeContext();
+    field.text = 'A😀B';
+    runtime.renderDisplayTree(ctx, field);
+    const metrics = field.getLineMetrics(0);
+    ctx.draws.length = 0;
+
+    format.color = 0xff0000;
+    field.setTextFormat(format, 0, 3);
+    format.color = 0;
+    field.setTextFormat(format, 1, 3);
+    format.color = 0x008000;
+    field.setTextFormat(format, 3);
+    format.color = 0xffffff;
+    runtime.renderDisplayTree(ctx, field);
+
+    expect(ctx.draws.map(({ text, x, fillStyle }) => [text, x, fillStyle])).toEqual([
+      ['A', 0, '#ff0000'], ['😀', 8, '#000000'], ['B', 24, '#008000'],
+    ]);
+    expect(field.getLineMetrics(0)).toEqual(metrics);
+  });
+
+  it('condenses white space when HTML is assigned, preserving explicit breaks and spaces', () => {
+    const runtime = makeRuntime();
+    const field = new runtime.builtins.TextField();
+    field.multiline = true;
+    const html = ' \n <b>A  </b>  <i> B\t C</i> &nbsp;&nbsp;D  <br>\n E <p> F </p> ';
+    expect(field.condenseWhite).toBe(false);
+    field.htmlText = html;
+    const uncondensed = field.text;
+    field.condenseWhite = true;
+    expect(field.text).toBe(uncondensed);
+    field.htmlText = html;
+    expect(field.text).toBe('A B C \u00a0\u00a0D\nE\nF');
+    expect(field.length).toBe(field.text.length);
+    expect(field.numLines).toBe(3);
+    expect(field.htmlText).toBe(html);
+
+    field.condenseWhite = false;
+    const info = { bounds: { x: 0, y: 0, w: 180, h: 80 }, fontSize: 10, multiline: true };
+    const matrix = { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
+    const ctx = makeContext();
+    runtime.paintAuthoredText(ctx, info, matrix, field, field.htmlText, true);
+    expect(ctx.draws.map(({ text }) => text)).toEqual(['A ', 'B C', ' \u00a0\u00a0D', 'E', 'F']);
+    field.htmlText = html;
+    expect(field.text).toBe(uncondensed);
+    field.condenseWhite = true;
+    field.text = ' A  \n B ';
+    expect(field.text).toBe(' A  \n B ');
+  });
+
+  it('condenses formatted Stats XML on the original Age of War 2 text field', async () => {
+    const { doc, diagnostics } = await parse(readFileSync('Swf/age-of-war-2.swf'));
+    const { tags } = decode(doc, diagnostics);
+    const { fullJs } = transpileActionScript(tags.filter(tag => tag.type === 'DoABC'), diagnostics,
+      { sharedAvm2Runtime: true, deferAvm2Initializers: true });
+    const { field, markup, runtime } = runInNewContext(`${SWFLIB_SOURCE}\n${fullJs}
+      var stats = new Stats();
+      var field = stats.__avm2ns_24_uri_f6d47f1d_text;
+      var xml = stats.__avm2ns_24_uri_f6d47f1d_xml;
+      // Retain the original XML content with indentation between its elements.
+      var markup = String(xml).replaceAll('><', '>\\n  <');
+      field.htmlText = markup;
+      ({ field, markup, runtime: __swoof_swflib });
+    `);
+    expect(field.condenseWhite).toBe(true);
+    expect(field.text).toBe('FPS: MS: MEM: MAX:');
+    expect(field.htmlText).toBe(markup);
+    expect(field.numLines).toBe(1);
+    const ctx = makeContext();
+    runtime.renderDisplayTree(ctx, field);
+    expect(ctx.draws.map(({ text }) => text).join('')).toBe(field.text);
   });
 
   it('preserves paragraph alignment in an authored HTML EditText field', () => {

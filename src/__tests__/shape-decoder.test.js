@@ -32,6 +32,27 @@ async function originalShapeCharacters(filename, ids) {
   return buildDisplayList([], symbols, diagnostics).characters;
 }
 
+function renderedLinearGradientStops(characterId, characters, endpoints = []) {
+  const engine = generateTimelineEngine({
+    frames: [{ places: [{ depth: 1, characterId }] }], characters,
+  }, { frameCount: 1 });
+  const stops = [];
+  const ctx = {
+    save() {}, restore() {}, setTransform() {}, fillRect() {}, fill() {}, stroke() {},
+    createLinearGradient(...coordinates) {
+      endpoints.push(coordinates);
+      return { addColorStop(ratio, color) { stops.push({ ratio, color }); } };
+    },
+  };
+  class Path2D { moveTo() {} lineTo() {} quadraticCurveTo() {} closePath() {} }
+  new Function('ctx', 'Path2D', `
+    var BACKGROUND = '#000', STAGE_WIDTH = 600, STAGE_HEIGHT = 440, loaded = {};
+    ${engine}
+    timeline.render();
+  `)(ctx, Path2D);
+  return stops;
+}
+
 describe('shape-decoder', () => {
   it.each([
     { filename: 'flasharchive/Tron.swf', characterId: 122, expected: [0, 179.5, 360, 179.5] },
@@ -95,6 +116,70 @@ describe('shape-decoder', () => {
     ]);
   });
 
+  it.each([1, 2])('extends LineStyle2 linear spread mode %i to the stroke caps', spreadMode => {
+    const bits = (number, width) => number.toString(2).padStart(width, '0');
+    const bytes = values => values.match(/.{1,8}/g).map(byte => parseInt(byte.padEnd(8, '0'), 2));
+    const rect = bounds => bytes(bits(13, 5) + bounds.map(value => bits(value, 13)).join(''));
+    // Ten pixels per period, with period zero beginning at x = 0.
+    const matrix = bytes('1' + bits(11, 5) + bits(400, 11) + bits(400, 11)
+      + '0' + bits(8, 5) + bits(100, 8) + bits(0, 8));
+    const line = '001001' + bits(13, 5) + bits(1200, 13) + bits(100, 13) + '1'
+      + '11' + bits(10, 4) + '00' + bits(1200, 12) + '000000';
+    const raw = Uint8Array.of(
+      1, 0, ...rect([1160, 2440, 60, 140]), ...rect([1200, 2400, 100, 100]), 1,
+      0, 1, 80, 0, 0x08, 0, 0x10, ...matrix, (spreadMode << 6) | 2,
+      0, 255, 0, 0, 255, 255, 0, 255, 0, 255,
+      0x01, ...bytes(line),
+    );
+    const shape = decodeShape(raw, 4);
+    const endpoints = [];
+    const stops = renderedLinearGradientStops(1, { 1: { type: 'shape', draws: shape.draws } }, endpoints);
+    expect(endpoints).toEqual([[50, 0, 130, 0]]);
+    expect(stops).toHaveLength(16);
+    expect(stops[0]).toEqual({ ratio: 0, color: spreadMode === 1 ? '#00ff00' : '#ff0000' });
+  });
+
+  it('renders the original Avalanche 69 linear-RGB ramp within one channel level', async () => {
+    const characters = await originalShapeCharacters('flasharchive/Avalanche.swf', [69]);
+    const stops = renderedLinearGradientStops(69, characters).map(({ ratio, color }) => {
+      const [red, , , alpha] = color[0] === '#'
+        ? [parseInt(color.slice(1, 3), 16), 0, 0, 1]
+        : color.slice(5, -1).split(',').map(Number);
+      return { ratio, red, alpha };
+    });
+    let maxError = 0;
+    for (let i = 0; i < 512; i++) {
+      const ratio = i / 512;
+      const rightIndex = stops.findIndex(stop => stop.ratio > ratio);
+      const left = stops[rightIndex - 1], right = stops[rightIndex];
+      const t = (ratio - left.ratio) / (right.ratio - left.ratio);
+      const sampled = left.red + (right.red - left.red) * t;
+      const expected = 255 * (ratio <= 0.0031308 ? 12.92 * ratio : 1.055 * ratio ** (1 / 2.4) - 0.055);
+      maxError = Math.max(maxError, Math.abs(expected - sampled));
+      expect(left.alpha + (right.alpha - left.alpha) * t).toBeCloseTo(0.502 + 0.498 * ratio, 10);
+    }
+    expect(maxError).toBeLessThan(1);
+  });
+
+  it.each([0, 1])('keeps both colors at a coincident linear-RGB stop with spread mode %s', spreadMode => {
+    const stops = renderedLinearGradientStops(1, {
+      1: { type: 'shape', draws: [{
+        path: [['M', -800, 0], ['L', 2400, 0], ['L', 2400, 20], ['L', -800, 20], ['Z']],
+        fill: {
+          type: 'linear', interpolationMode: 1, spreadMode,
+          stops: [
+            { ratio: 0, color: '#000000' }, { ratio: 128, color: '#ff0000' },
+            { ratio: 128, color: '#0000ff' }, { ratio: 255, color: '#ffffff' },
+          ],
+        },
+      }] },
+    });
+    const colorsAt = ratio => stops.filter(stop => stop.ratio === ratio).map(stop => stop.color);
+    const hardStop = 128 / 255;
+    expect(colorsAt(spreadMode ? hardStop / 2 : hardStop)).toEqual(['#ff0000', '#0000ff']);
+    if (spreadMode) expect(colorsAt((1 + (1 - hardStop)) / 2)).toEqual(['#0000ff', '#ff0000']);
+  });
+
   it('applies the radial gradient matrix independently from Plazma Burst 2 shape 304 geometry', async () => {
     const characterId = 304;
     const characters = await originalShapeCharacters('Swf/plazma-burst-2.swf', [characterId]);
@@ -144,6 +229,48 @@ describe('shape-decoder', () => {
     expect(mapped[0]).toBeCloseTo(100 + x);
     expect(mapped[1]).toBeCloseTo(30 + y);
     expect(fills[1].transform).toEqual({ a: 1, b: 0, c: 0, d: 1, e: 100, f: 30 });
+  });
+
+  it('reflects the original Super Mario 63 focal gradient from its authored first circle', async () => {
+    const characterId = 5228;
+    const characters = await originalShapeCharacters('flasharchive/Super Mario 63.swf', [characterId]);
+    const shape = characters[characterId];
+    const draw = shape.draws.find(draw => draw.fill?.type === 'radial' && draw.fill.spreadMode === 1);
+    const { matrix, focal, stops: authoredStops } = draw.fill;
+    const engine = generateTimelineEngine({
+      frames: [{ places: [{ depth: 1, characterId }] }],
+      characters: { [characterId]: { ...shape, draws: [draw] } },
+    }, { frameCount: 1 });
+    let circles;
+    const stops = [];
+    const ctx = {
+      save() {}, restore() {}, fillRect() {}, setTransform() {}, fill() {},
+      createRadialGradient(...coordinates) {
+        circles = coordinates;
+        return { addColorStop(ratio, color) { stops.push([ratio, color]); } };
+      },
+    };
+    class Path2D { moveTo() {} lineTo() {} closePath() {} }
+    new Function('ctx', 'Path2D', `
+      var BACKGROUND = '#000', STAGE_WIDTH = 500, STAGE_HEIGHT = 500, loaded = {};
+      ${engine}
+      timeline.render();
+    `)(ctx, Path2D);
+
+    const [startX, startY, startRadius, endX, endY, endRadius] = circles;
+    const radius = 819.2 * matrix.a;
+    const [firstRing, firstRingColor] = stops[1];
+    expect(startX).toBeCloseTo(matrix.tx + focal * radius);
+    expect(startY).toBeCloseTo(matrix.ty);
+    expect(startRadius).toBe(0);
+    expect(startX + (endX - startX) * firstRing).toBeCloseTo(matrix.tx);
+    expect(startY + (endY - startY) * firstRing).toBeCloseTo(matrix.ty);
+    expect(endRadius * firstRing).toBeCloseTo(radius);
+    expect(firstRingColor).toBe(authoredStops[1].color);
+    expect(stops.slice(2, 4)).toEqual([
+      [firstRing, authoredStops[1].color],
+      [2 * firstRing, authoredStops[0].color],
+    ]);
   });
 
   it.each([[3, false], [4, false], [4, true]])('uses the authored fill rule for DefineShape%s with winding flag %s', (version, winding) => {

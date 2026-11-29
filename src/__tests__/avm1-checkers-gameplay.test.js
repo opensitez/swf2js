@@ -27,7 +27,10 @@ function movieCanvas() {
   return canvas;
 }
 
-it('mounts the authored Checkers board on the timeline and moves a piece to a square', async () => {
+it.each([
+  { mode: 'two players', versusComputer: false },
+  { mode: 'computer', versusComputer: true },
+])('mounts the authored Checkers board and moves a piece with $mode', async ({ versusComputer }) => {
   const fixture = 'flasharchive/Checkers.swf';
   const { doc, diagnostics } = await parse(readFileSync(fixture));
   const { tags, symbolTable } = decode(doc, diagnostics);
@@ -82,7 +85,7 @@ it('mounts the authored Checkers board on the timeline and moves a piece to a sq
     for (let i = 0; i < 22; i++) timeline.tick();
     expect(root._currentframe).toBe(21);
     click(252, 146); // Overhead view
-    click(254, 226); // Two players
+    if (!versusComputer) click(254, 226); // Two players
     click(104, 214); // Start
     for (let i = 0; i < 75; i++) timeline.tick();
     expect(root._currentframe).toBe(86);
@@ -92,17 +95,26 @@ it('mounts the authored Checkers board on the timeline and moves a piece to a sq
     expect(Object.keys(root.board_mc._swoofChildren)).toHaveLength(64);
     expect(Object.keys(root.player_mc._swoofChildren)).toHaveLength(24);
 
-    const piece = root.player_mc.p21;
-    const square = root.board_mc.s30;
-    expect(root.board_mc.s21.hitTest(piece.x + 4, piece.y + 4, true)).toBe(true);
+    const [from, to] = versusComputer ? ['52', '41'] : ['21', '30'];
+    const piece = root.player_mc['p' + from];
+    const square = root.board_mc['s' + to];
+    expect(root.board_mc['s' + from].hitTest(piece.x + 4, piece.y + 4, true)).toBe(true);
     expect(root.player_mc.p10.hitTest(piece.x + 4, piece.y + 4, true)).toBe(false);
     click(piece.x + 4, piece.y + 4);
-    expect(piece.dropTarget).toBe('/board_mc/s21');
+    expect(piece.dropTarget).toBe('/board_mc/s' + from);
     send('pointermove', square.x + 4, square.y + 4);
-    expect(piece.dropTarget).toBe('/board_mc/s30');
+    expect(piece.dropTarget).toBe('/board_mc/s' + to);
     click(square.x + 4, square.y + 4);
     expect([piece.x, piece.y]).toEqual([square.x, square.y]);
-    expect([root.user_board.board_ar[2][1], root.user_board.board_ar[3][0], root.user_board.turn]).toEqual([0, 1, -1]);
+    const board = root.user_board;
+    if (versusComputer) {
+      expect([board.board_ar[5][2], board.board_ar[4][1], board.turn]).toEqual([0, -1, 1]);
+      timeline.tick();
+      expect([board.board_ar[5][2], board.board_ar[4][1], board.turn]).toEqual([1, 0, -1]);
+      expect([board.dark_moves, board.light_moves, root.think_time]).toEqual([2, 1, false]);
+    } else {
+      expect([board.board_ar[2][1], board.board_ar[3][0], board.turn]).toEqual([0, 1, -1]);
+    }
     expect(warnings).toEqual([]);
   } finally {
     rmSync(output, { recursive: true, force: true });

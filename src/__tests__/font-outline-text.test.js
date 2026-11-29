@@ -8,6 +8,7 @@ import { TAG } from '../decoder/tag-types.js';
 import { SymbolTable } from '../decoder/symbol-table.js';
 import { decodeGlyphShape } from '../decoder/shape-decoder.js';
 import { encodeBrowserFont } from '../emitter/font-encoder.js';
+import { transpileActionScript } from '../transpiler/actionscript.js';
 import { buildDisplayList } from '../transpiler/timeline/display-list.js';
 import { generateTimelineEngine, serializeTimelineData, timelineHelpersSource } from '../transpiler/timeline/timeline-codegen.js';
 import { SWFLIB_SOURCE } from '../runtime/index.js';
@@ -27,6 +28,44 @@ function tinyGlyph() {
 }
 
 describe('embedded font outline text', () => {
+  it('paints the UTF-8 block character from the original Plazma Burst 2 status field', async () => {
+    const { doc, diagnostics } = await parse(readFileSync('Swf/plazma-burst-2.swf'));
+    const { symbolTable } = decode(doc, diagnostics);
+    const id = 1198;
+    const label = '_subj.Main█';
+    const edit = symbolTable.get(id);
+    expect(edit.initialText).toContain(label);
+    const font = symbolTable.get(edit.fontId);
+    expect(font.codes).toContain(0x2588);
+
+    const selected = new SymbolTable();
+    selected.set(id, edit);
+    selected.set(edit.fontId, font);
+    const engine = generateTimelineEngine(buildDisplayList([], selected), {});
+    const draw = runInNewContext(`${SWFLIB_SOURCE}\n${engine}\ndrawCharacter;`, {
+      Path2D: class { moveTo() {} lineTo() {} quadraticCurveTo() {} closePath() {} },
+    });
+    let outlines = 0;
+    const deviceText = [];
+    const ctx = {
+      globalAlpha: 1, save() {}, restore() {}, setTransform() {}, translate() {}, scale() {},
+      beginPath() {}, rect() {}, clip() {},
+      fill() { outlines++; },
+      fillText(text) { deviceText.push(text); },
+    };
+    draw(ctx, id, { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 }, 0);
+    expect(outlines).toBe(label.length);
+    expect(deviceText).toEqual([]);
+  });
+
+  it.each([[5, [0xe9]], [6, [0xc3, 0xa9]]])('decodes initial authored text according to SWF %i', (version, bytes) => {
+    const { symbolTable } = decode({ header: { version }, tags: [
+      // Character ID, empty bounds, HasText, empty variable name, then the terminated initial text.
+      { code: TAG.DefineEditText, data: Uint8Array.of(1, 0, 0, 0x80, 0, 0, ...bytes, 0) },
+    ] });
+    expect(symbolTable.get(1).initialText).toBe('é');
+  });
+
   it('preserves UTF-8 font names from Grow Tower through its text field and packaged font', async () => {
     const { doc } = await parse(readFileSync('Swf/grow-tower.swf'));
     const { tags, symbolTable } = decode(doc);
@@ -457,7 +496,7 @@ describe('embedded font outline text', () => {
     expect(renderedSize()).toBeCloseTo(authoredSize);
   });
 
-  it('applies whole-field TextFormat colors to an authored Nv2 Canvas link', async () => {
+  it('retains the authored Nv2 credits link color and applies its rollover format', async () => {
     const { doc, diagnostics } = await parse(readFileSync('Swf/Nv2.swf'));
     const { symbolTable } = decode(doc, diagnostics);
     const textId = 71;
@@ -465,6 +504,7 @@ describe('embedded font outline text', () => {
     const symbols = new SymbolTable();
     for (const id of [edit.fontId, textId]) symbols.set(id, symbolTable.get(id));
     expect(edit).toMatchObject({ readOnly: true, html: true, useOutlines: true });
+    expect(edit.initialText).toMatch(/<font\b[^>]*color="#000000"[^>]*><a\b/i);
     const engine = generateTimelineEngine(buildDisplayList([], symbols), {});
     const { draw, TextField } = runInNewContext(`${SWFLIB_SOURCE}\n${engine}\n
       ({ draw: drawCharacter, TextField: __swoof_swflib.builtins.TextField });`, {
@@ -484,7 +524,7 @@ describe('embedded font outline text', () => {
       draw(ctx, textId, matrix, 0, '', undefined, undefined, clip);
       return Array.from(colors);
     }
-    expect(paintColors()).toEqual(['#0000ee']);
+    expect(paintColors()).toEqual(['#000000']);
 
     // Nv2 TextLink's authored rollover and rollout handlers set these colors.
     const format = clip.getTextFormat();
@@ -496,10 +536,56 @@ describe('embedded font outline text', () => {
     expect(paintColors()).toEqual(['#000000']);
 
     clip.htmlText = edit.initialText;
-    expect(paintColors()).toEqual(['#0000ee']);
+    expect(paintColors()).toEqual(['#000000']);
     format.color = 0x990000;
     clip.setTextFormat(format, 0, 1);
-    expect(paintColors()).toEqual(['#0000ee']);
+    expect(paintColors()).toEqual(['#000000']);
+  });
+
+  it('paints the original Strike Force Heroes HUD feed with per-segment colors', async () => {
+    const { doc, diagnostics } = await parse(readFileSync('Swf/strike-force-heroes-1.swf'));
+    const { tags, symbolTable } = decode(doc, diagnostics);
+    const textId = 1463;
+    const edit = symbolTable.get(textId);
+    const symbols = new SymbolTable();
+    for (const id of [edit.fontId, textId]) symbols.set(id, symbolTable.get(id));
+    const engine = generateTimelineEngine(buildDisplayList([], symbols), {});
+    const { fullJs } = transpileActionScript(tags.filter(tag => tag.type === 'DoABC'), diagnostics,
+      { sharedAvm2Runtime: true, deferAvm2Initializers: true });
+    const { hud, field, draw } = runInNewContext(`${SWFLIB_SOURCE}\n${engine}\n${fullJs}
+      const hud = Object.create(Hud.prototype);
+      const field = new __swoof_swflib.builtins.TextField();
+      const info = CHARACTERS[1463];
+      field.defaultTextFormat.size = info.fontSize;
+      field.textColor = 0xff6600;
+      field.embedFonts = true;
+      field.htmlText = info.text;
+      hud.txt_feed = field;
+      hud.__avm2ns_5_abc_659bf256_0_ns_433_txtFmt = new __swoof_swflib.builtins.TextFormat();
+      // Use the message text from DefineEditText with the HUD's three-part feed record.
+      const parts = field.text.match(/^(.+?)( \\[.+?\\] )(.+)$/).slice(1);
+      hud.__avm2ns_5_abc_659bf256_0_ns_433_feeds = [{ txt: parts, col: [0xff6600, 0xcccccc, 0xff5050] }];
+      ({ hud, field, draw: drawCharacter });
+    `, {
+      Path2D: class { moveTo() {} lineTo() {} quadraticCurveTo() {} closePath() {} },
+    });
+    hud.processFeed();
+    expect(field.text).toBe('Johson [AWP.50 Cal] Richards\n');
+    expect(field.defaultTextFormat.size).toBe(12);
+    const matrix = { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
+    function paintColors() {
+      const colors = [];
+      function record() { if (colors.at(-1) !== this.fillStyle) colors.push(this.fillStyle); }
+      const ctx = {
+        globalAlpha: 1, save() {}, restore() {}, setTransform() {}, translate() {}, scale() {},
+        beginPath() {}, rect() {}, clip() {}, fillRect() {}, fillText: record, fill: record,
+      };
+      draw(ctx, textId, matrix, 0, '', undefined, undefined, field);
+      return colors;
+    }
+    expect(paintColors()).toEqual(['#ff6600', '#cccccc', '#ff5050']);
+    field.text = field.text;
+    expect(paintColors()).toEqual(['#ff6600']);
   });
 
   it('uses the emitted Canvas font path for Learn to Fly credits that contain empty space glyphs', async () => {
@@ -524,7 +610,7 @@ describe('embedded font outline text', () => {
     expect(engine).toContain('font.version === 3 ? 20 : 1');
     expect(engine).toContain('drawShapePaths(ctx, { draws: [{ path: glyph.path, fill:');
     expect(engine).toContain("ctx.textBaseline = 'alphabetic'");
-    expect(engine).toContain('el.style.fontFamily = fontFamily');
+    expect(engine).toContain('el.style.fontFamily =');
     expect(() => acorn.parse(engine, { ecmaVersion: 2020 })).not.toThrow();
   });
 

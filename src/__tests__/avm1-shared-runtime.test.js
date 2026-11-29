@@ -19,11 +19,13 @@ function buildMovieFactory(actionScript, console = globalThis.console) {
       var window = { __swoof: {} };
       var displayList = {}, spritePlay = {}, CHARACTERS = { [characterId]: { type: 'shape' } };
       var ensureSpritePlay, runSpriteFrameScripts, FRAME_SCRIPTS = [], SPRITE_FRAME_SCRIPTS = {};
+      var rootInitializers = [];
+      var timeline = { registerRootInitializer: (frame, script) => rootInitializers.push([frame, script]) };
       var EXPORT_ASSETS = [{ name: 'sharedName', id: characterId }];
       var root = { stop: function () { window.stopped = true; } };
       var __swoof_root = root;
       ${actionScript}
-      return { root, hostRoot: window.__swoof.root, globals, FRAME_SCRIPTS, SPRITE_FRAME_SCRIPTS, displayList, window, hostStage: Stage,
+      return { root, hostRoot: window.__swoof.root, globals, FRAME_SCRIPTS, SPRITE_FRAME_SCRIPTS, displayList, window, hostStage: Stage, rootInitializers,
         dispatchClipEvent: _enterFrameAll, runClipScript, nativeRegisterClass: Object.registerClass };
     });
   `, { console });
@@ -63,6 +65,53 @@ describe('shared AVM1 player', () => {
     expect(button.read_globalValue).toBe('global');
     expect(button.read_undefinedValue).toBeUndefined();
     expect(menu.read_ownerValue).toBeUndefined();
+  });
+
+  it.each([5, 8])('resolves existing timeline writes from ordinary plain-object methods in SWF %i', version => {
+    const pushString = value => withPush(withString(value));
+    const define = (params, body) => {
+      const header = [0, params.length, 0, ...params.flatMap(name => [...Buffer.from(name), 0]),
+        body.length & 255, body.length >> 8];
+      return [OP.DefineFunction, header.length, 0, ...header, ...body];
+    };
+    const callChoose = (receiver, value) => [
+      ...withPush(withString(value), withNumber(1)), ...withGet(receiver), ...pushString('choose'), OP.CallMethod,
+    ];
+    const choose = define(['pick'], [
+      ...pushString('item'), ...withGet('pick'), OP.SetVariable,
+      ...withPush(withString('owned'), withString('updated')), OP.SetVariable,
+      ...withPush(withString('newBare'), withString('receiver')), OP.SetVariable,
+      ...withGet('this'), ...withPush(withString('explicit'), withString('changed')), OP.SetMember,
+      ...withPush(withString('pick'), withString('formal')), OP.SetVariable,
+      ...withGet('pick'), OP.Return, OP.End,
+    ]);
+    const ctor = define(['chooser'], [
+      ...withGet('this'), ...pushString('choose'), ...withGet('chooser'), OP.SetMember,
+      ...callChoose('this', 'constructed'), OP.Pop, OP.End,
+    ]);
+    const movie = compileWithFrame([
+      ...withPush(withString('listener'), withNumber(0)), OP.InitObject, OP.SetVariable,
+      ...withGet('listener'), ...withPush(withString('owned'), withString('initial')), OP.SetMember,
+      ...withGet('listener'), ...pushString('choose'), ...choose, OP.SetMember,
+      ...pushString('answer'), ...callChoose('listener', 'Tickle'), OP.SetVariable,
+      ...pushString('ItemChooser'), ...ctor, OP.SetVariable,
+      ...withGet('ItemChooser'), ...pushString('prototype'), ...withGet('Object'), ...pushString('prototype'), OP.GetMember, OP.SetMember,
+      ...pushString('constructed'), ...withGet('listener'), ...pushString('choose'), OP.GetMember,
+      ...withPush(withNumber(1), withString('ItemChooser')), OP.NewObject, OP.SetVariable,
+    ], version);
+    const { root, runClipScript, FRAME_SCRIPTS } = movie;
+    const menu = root.createEmptyMovieClip('menu', 1);
+    root.item = 'root';
+    Object.assign(menu, { item: 'Open Hand', owned: 'timeline', explicit: 'unchanged', pick: 'timeline' });
+    runClipScript(menu, FRAME_SCRIPTS[0][0]);
+    expect(root.item).toBe('root');
+    expect(menu.item).toBe(version >= 6 ? 'Tickle' : 'Open Hand');
+    expect(menu).toMatchObject({ owned: 'timeline', explicit: 'unchanged', pick: 'timeline', answer: 'formal' });
+    expect(menu.listener).toMatchObject({ owned: 'updated', newBare: 'receiver', explicit: 'changed' });
+    expect(menu.listener.item).toBe(version >= 6 ? undefined : 'Tickle');
+    expect(menu.newBare).toBeUndefined();
+    expect(menu.listener.pick).toBeUndefined();
+    expect(menu.constructed.item).toBe('constructed');
   });
 
   it('reports original ActionThrow values from timeline scripts and direct clip callbacks', () => {
@@ -171,7 +220,7 @@ describe('shared AVM1 player', () => {
     expect(first.globals.sharedName).toBe(namespace);
   });
 
-  it('runs sprite initializers immediately and keeps same-frame scripts in authored order', () => {
+  it('runs root library initializers before sprite frame scripts and preserves script order', () => {
     const setClipFlag = (name) => {
       const text = Array.from(name, character => character.charCodeAt(0));
       return Uint8Array.of(0x96, text.length + 4, 0, 0, ...text, 0, 5, 1, 0x1d, 0);
@@ -186,8 +235,12 @@ describe('shared AVM1 player', () => {
     ], new DiagnosticsCollector(), { sharedAvm1Runtime: true });
     expect(fullJs).not.toContain('var _ss');
     const movie = buildMovieFactory(fullJs)(1);
-    const clip = movie.root.sprite_7;
-    expect(clip.initialized).toBe(true);
+    expect(movie.root.initialized).toBeUndefined();
+    expect(movie.rootInitializers).toEqual([[0, expect.any(Function)]]);
+    movie.runClipScript(movie.root, movie.rootInitializers[0][1]);
+    expect(movie.root.initialized).toBe(true);
+    const clip = movie.root.createEmptyMovieClip('authoredInstance', 1);
+    expect(clip.initialized).toBeUndefined();
     expect(clip.firstScript).toBeUndefined();
     const [first, second] = movie.SPRITE_FRAME_SCRIPTS[7][1];
     first.call(clip);
@@ -358,6 +411,36 @@ function compileWithFrame(bytes, swfVersion) {
   expect(diagnostics.errors()).toEqual([]);
   return buildMovieFactory(fullJs)(1, swfVersion);
 }
+
+it.each([5, 6, 8])('supplies the native enabled default for SWF %i MovieClips', swfVersion => {
+  const readMember = (result, object, key) => [
+    ...withPush(withString(result)), ...withGet(object), ...withPush(withString(key)), OP.GetMember, OP.SetVariable,
+  ];
+  const movie = compileWithFrame([
+    ...withPush(withString('bareEnabled')), ...withGet('enabled'), OP.SetVariable,
+    ...readMember('clipEnabled', 'control', swfVersion === 6 ? 'EnAbLeD' : 'enabled'),
+    ...readMember('plainEnabled', 'data', 'enabled'),
+  ], swfVersion);
+  const { root, globals, FRAME_SCRIPTS } = movie;
+  root.control = root.createEmptyMovieClip('control', 1);
+  root.data = {};
+  const run = () => FRAME_SCRIPTS[0][0].call(root);
+  run();
+  const expected = swfVersion >= 6 ? true : undefined;
+  expect([root.bareEnabled, root.clipEnabled, root.plainEnabled]).toEqual([expected, expected, undefined]);
+  expect(new globals.MovieClip().enabled).toBe(expected);
+  expect(Object.keys(root.control)).not.toContain('enabled');
+
+  if (swfVersion >= 6) {
+    root.control.enabled = false;
+    run();
+    expect(root.clipEnabled).toBe(false);
+    delete root.control.enabled;
+    Object.setPrototypeOf(root.control, { get enabled() { return false; } });
+    run();
+    expect(root.clipEnabled).toBe(false);
+  }
+});
 
 it('installs accessors on an ordinary AVM1 class prototype through addProperty', () => {
   const load = () => compileWithFrame([
@@ -629,8 +712,8 @@ it('resolves existing mixed-case clip, with-scope, member and local names only t
   const scoped = [
     ...withGet('data'),
     ...withBlock([
-      ...withSet('EnAbLeD', 7),
-      ...withPush(withString('scopeResult')), ...withGet('enabled'), 0x1d,
+      ...withSet('CoNfIgUrEd', 7),
+      ...withPush(withString('scopeResult')), ...withGet('configured'), 0x1d,
     ]),
   ];
   for (const version of [6, 7]) {
@@ -638,13 +721,13 @@ it('resolves existing mixed-case clip, with-scope, member and local names only t
     movie.root.data = { Value: 1 };
     movie.FRAME_SCRIPTS[0][0].call(movie.root);
     const withMovie = compileWithFrame(scoped, version);
-    withMovie.root.data = { Enabled: 1 };
+    withMovie.root.data = { Configured: 1 };
     withMovie.FRAME_SCRIPTS[0][0].call(withMovie.root);
     if (version === 6) {
       expect(movie.root).toMatchObject({ Score: 9, scoreValue: 9, localValue: 4, memberValue: 8 });
       expect(movie.root.data).toEqual({ Value: 8 });
       expect(withMovie.root.scopeResult).toBe(7);
-      expect(withMovie.root.data).toEqual({ Enabled: 7 });
+      expect(withMovie.root.data).toEqual({ Configured: 7 });
     } else {
       expect(movie.root).toMatchObject({ Score: 6, SCORE: 9, COUNT: 4 });
       expect(movie.root.scoreValue).toBeUndefined();
@@ -652,7 +735,7 @@ it('resolves existing mixed-case clip, with-scope, member and local names only t
       expect(movie.root.memberValue).toBeUndefined();
       expect(movie.root.data).toEqual({ Value: 1, vaLue: 8 });
       expect(withMovie.root.scopeResult).toBeUndefined();
-      expect(withMovie.root.data).toEqual({ Enabled: 1 });
+      expect(withMovie.root.data).toEqual({ Configured: 1 });
     }
   }
 });

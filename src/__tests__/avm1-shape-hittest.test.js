@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
+import { parse } from '../parser/swf-parser.js';
+import { decodeTag } from '../decoder/tag-decoder.js';
+import { TAG } from '../decoder/tag-types.js';
+import { SWFLIB_SOURCE } from '../runtime/index.js';
 import { AVM1_RUNTIME_STUB, hitTestAvm1ClipGeometry, hitTestAvm1ShapeGeometry } from '../transpiler/avm1/avm1-transpiler.js';
+import { buildFramesFromTags } from '../transpiler/timeline/display-list.js';
+import { generateTimelineEngine } from '../transpiler/timeline/timeline-codegen.js';
 
 function triangle() {
   return {
@@ -10,6 +18,62 @@ function triangle() {
 }
 
 describe('AVM1 MovieClip.hitTest shapeFlag', () => {
+  it.each([false, true])('applies the original Riddle School 5 skew in point conversion with nesting %s', async nested => {
+    const { doc, diagnostics } = await parse(readFileSync('flasharchive/Riddle School 5.swf'));
+    let frame = 1;
+    let placement;
+    for (const raw of doc.tags) {
+      if (raw.code === TAG.ShowFrame) frame++;
+      if (frame !== 21 || raw.code !== TAG.PlaceObject2) continue;
+      const entry = decodeTag(raw, doc, diagnostics);
+      if (entry.name === 'soily1') {
+        placement = entry;
+        break;
+      }
+    }
+    expect(placement.characterId).toBe(51);
+    const parentMatrix = { a: -1.5, b: 0.4, c: 0.2, d: 2, tx: 400, ty: -300 };
+    const frames = buildFramesFromTags([placement, { type: 'ShowFrame' }]);
+    const characters = { 51: { type: 'sprite', frames: [{ places: [] }] } };
+    if (nested) characters[52] = { type: 'sprite', frames };
+    const engine = generateTimelineEngine({
+      characters, frames: nested
+        ? [{ places: [{ depth: 1, characterId: 52, name: 'holder', matrix: parentMatrix }] }]
+        : frames,
+    }, { frameCount: 1 });
+    const context = { loaded: {}, ctx: null, requestAnimationFrame: () => 1 };
+    context.window = context;
+    const clip = runInNewContext(`
+      ${SWFLIB_SOURCE}
+      ${engine}
+      ${AVM1_RUNTIME_STUB}
+      var __swoof_root = timeline;
+      window.__swoof = { root, timeline };
+      timeline.enter();
+      ${nested ? 'root.holder.soily1' : 'root.soily1'};
+    `, context);
+    const transform = (m, { x, y }) => ({ x: m.a * x + m.c * y + m.tx / 20, y: m.b * x + m.d * y + m.ty / 20 });
+    const local = { x: 13, y: 31 };
+    const inParent = transform(placement.matrix, local);
+    const inStage = nested ? transform(parentMatrix, inParent) : inParent;
+    const result = { ...local };
+    expect(clip.localToGlobal(result)).toBe(result);
+    expect(result.x).toBeCloseTo(inStage.x, 10);
+    expect(result.y).toBeCloseTo(inStage.y, 10);
+    const inverse = { ...inStage };
+    expect(clip.globalToLocal(inverse)).toBe(inverse);
+    expect(inverse.x).toBeCloseTo(local.x, 10);
+    expect(inverse.y).toBeCloseTo(local.y, 10);
+
+    clip._x += 9;
+    clip._y -= 5;
+    const moved = { x: inParent.x + 9, y: inParent.y - 5 };
+    const expectedMoved = nested ? transform(parentMatrix, moved) : moved;
+    const stageMoved = clip.localToGlobal({ ...local });
+    expect(stageMoved.x).toBeCloseTo(expectedMoved.x, 10);
+    expect(stageMoved.y).toBeCloseTo(expectedMoved.y, 10);
+  });
+
   it('tests authored shape paths instead of accepting the entire bounding box', () => {
     const characters = { 1: triangle() };
     expect(hitTestAvm1ShapeGeometry(characters, 1, { x: 2, y: 2 })).toBe(true);
@@ -47,6 +111,35 @@ describe('AVM1 MovieClip.hitTest shapeFlag', () => {
     expect(clip.getBounds(root)).toEqual({ xMin: 110, yMin: 36, xMax: 134, yMax: 51 });
     child.clear();
     expect(clip.getBounds(clip)).toEqual({ xMin: -3, yMin: 4, xMax: 5, yMax: 10 });
+  });
+
+  it('uses live script-drawn bounds in both AVM1 hitTest overloads', () => {
+    const root = new Function('displayList', `${AVM1_RUNTIME_STUB}\nreturn root;`)({});
+    const track = root.createEmptyMovieClip('track', 1);
+    track._x = 100;
+    track._y = 50;
+    track._xscale = 200;
+    track._yscale = 150;
+    const segment = track.createEmptyMovieClip('segment', 1);
+    segment._x = 5;
+    segment._y = 10;
+    segment.lineStyle(2, 0);
+    segment.moveTo(0, 0);
+    segment.lineTo(20, 20);
+    const target = root.createEmptyMovieClip('target', 2);
+    target.beginFill(0xff0000);
+    target.drawRect(110, 90, 5, 5);
+    target.endFill();
+
+    for (const clip of [segment, track]) {
+      expect(clip.hitTest(112, 92, false)).toBe(true);
+      expect(clip.hitTest(112, 92, true)).toBe(false);
+      expect(clip.hitTest(target)).toBe(true);
+      expect(target.hitTest(clip)).toBe(true);
+    }
+    segment.clear();
+    expect(track.hitTest(112, 92, false)).toBe(false);
+    expect(target.hitTest(track)).toBe(false);
   });
 
   it('maps global coordinates through clip transforms before testing geometry', () => {

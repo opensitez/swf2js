@@ -466,6 +466,35 @@ describe('DefineButton2 hit-state geometry', () => {
     pointer('pointerup', 62, 22, { pointerType: 'touch' });
     expect(authoredClicks).toBe(1);
 
+    pointer('pointerdown', 62, 22);
+    logoB.mouseEnabled = false;
+    pointer('pointerup', 62, 22);
+    expect(authoredClicks).toBe(1);
+    logoB.mouseEnabled = true;
+    sandbox.timeline.render();
+    pointer('pointerdown', 62, 22);
+    pointer('pointerup', 62, 22);
+    expect(authoredClicks).toBe(2);
+
+    let buttonPresses = 0, buttonClicks = 0;
+    playGame.addEventListener(MouseEvent.MOUSE_DOWN, () => buttonPresses++);
+    playGame.addEventListener(MouseEvent.CLICK, () => buttonClicks++);
+    for (const property of ['mouseEnabled', 'enabled']) {
+      playGame[property] = false;
+      pointer('pointerdown', 62, 52);
+      pointer('pointerup', 62, 52);
+      expect([buttonPresses, buttonClicks]).toEqual([0, 0]);
+      playGame[property] = true;
+    }
+    pointer('pointerdown', 62, 52);
+    playGame.enabled = false;
+    pointer('pointerup', 62, 52);
+    expect([buttonPresses, buttonClicks]).toEqual([1, 0]);
+    playGame.enabled = true;
+    pointer('pointerdown', 62, 52);
+    pointer('pointerup', 62, 52);
+    expect([buttonPresses, buttonClicks]).toEqual([2, 1]);
+
     const oldPlay = main.playButton_mc;
     const transitions = [];
     const remember = event => transitions.push([event.type, event.target, event.relatedObject]);
@@ -506,6 +535,67 @@ describe('DefineButton2 hit-state geometry', () => {
       ['mouseUp', main.preloader, 57, 77, 77, 87],
       ['click', main.preloader, 57, 77, 77, 87],
     ]);
+
+    const primary = [];
+    for (const type of ['mouseDown', 'mouseMove', 'mouseUp', 'click']) {
+      stage.addEventListener(type, event => primary.push([
+        event.type, event.target, event.stageX, event.stageY, event.buttonDown,
+      ]));
+    }
+    pointer('pointermove', 95, 96, { buttons: 0 });
+    pointer('pointerdown', 95, 96, { buttons: 1 });
+    pointer('pointermove', 96, 97, { buttons: 1 });
+    pointer('pointerup', 96, 97, { buttons: 0 });
+    pointer('pointermove', 205, 205);
+    expect(primary.splice(0)).toEqual([
+      ['mouseMove', stage, 95, 96, false],
+      ['mouseDown', stage, 95, 96, true],
+      ['mouseMove', stage, 96, 97, true],
+      ['mouseUp', stage, 96, 97, false],
+      ['click', stage, 96, 97, false],
+    ]);
+
+    pointer('pointerdown', 95, 96);
+    pointer('pointercancel', 95, 96);
+    pointer('pointerup', 95, 96);
+    pointer('pointerdown', 95, 96);
+    pointer('pointerup', 205, 205);
+    expect(primary.splice(0)).toEqual([
+      ['mouseDown', stage, 95, 96, true], ['mouseUp', stage, 95, 96, false],
+      ['mouseDown', stage, 95, 96, true],
+    ]);
+
+    // An earlier handler may reveal authored artwork during the same DOM event.
+    logoB.visible = false;
+    sandbox.timeline.render();
+    const revealLogo = event => {
+      if (event.target !== stage) return;
+      logoB.visible = true;
+      sandbox.timeline.render();
+    };
+    stage.addEventListener(MouseEvent.MOUSE_DOWN, revealLogo);
+    pointer('pointerdown', 62, 22);
+    expect(primary.splice(0)).toEqual([['mouseDown', stage, 62, 22, true]]);
+    stage.removeEventListener(MouseEvent.MOUSE_DOWN, revealLogo);
+    pointer('pointermove', 62, 22, { buttons: 1 });
+    pointer('pointerup', 62, 22);
+    expect(primary.splice(0)).toEqual([
+      ['mouseMove', logoB, 62, 22, true], ['mouseUp', logoB, 62, 22, false],
+    ]);
+
+    // A release originally sent to Stage cannot complete an authored button click.
+    const outside = [];
+    logoB.addEventListener(MouseEvent.RELEASE_OUTSIDE, event => outside.push(event.target));
+    pointer('pointerdown', 62, 22);
+    logoB.visible = false;
+    sandbox.timeline.render();
+    stage.addEventListener(MouseEvent.MOUSE_UP, revealLogo);
+    pointer('pointerup', 62, 22);
+    stage.removeEventListener(MouseEvent.MOUSE_UP, revealLogo);
+    expect(primary).toEqual([
+      ['mouseDown', logoB, 62, 22, true], ['mouseUp', stage, 62, 22, false],
+    ]);
+    expect(outside).toEqual([logoB]);
   });
 
   it('does not treat a cancelled touch/pointer sequence as a click release', () => {

@@ -136,6 +136,27 @@ export function installMovieRuntime(runtime, global) {
     if (!data) throw new Error('Missing SWF timeline data');
     if (!movie.timelineData) delete global.__swoofTimelineData;
     const { frameCount, scenes } = data;
+    const anchorFrames = new Map();
+    for (const [frameIndex, frame] of data.frames.entries()) {
+      for (const name of frame?.namedAnchors || []) {
+        if (!anchorFrames.has(name)) anchorFrames.set(name, frameIndex);
+      }
+    }
+    function currentAnchorFrame() {
+      const hash = window.location?.hash;
+      if (!hash || hash.length < 2) return;
+      try {
+        return anchorFrames.get(decodeURIComponent(hash.slice(1)));
+      } catch (_) {}
+    }
+    function publishRootAnchor(frameIndex) {
+      const name = data.frames[frameIndex]?.namedAnchors?.[0];
+      if (!name || currentAnchorFrame() === frameIndex) return;
+      try {
+        // A looping timeline updates the bookmark without growing browser history.
+        window.history?.replaceState(window.history.state, '', '#' + encodeURIComponent(name));
+      } catch (_) {}
+    }
     const binaryPayloads = movie.binaryPayloads ?? global.__swoofBinaryData;
     if (!binaryPayloads) throw new Error('Missing SWF linked binary data');
     if (movie.binaryPayloads == null) delete global.__swoofBinaryData;
@@ -178,6 +199,7 @@ export function installMovieRuntime(runtime, global) {
       const bindings = runtime.createTimelineEngine(data, movie, Object.assign(bridge, {
         global, window, document, runtime, loaded, ctx, bindConstructingDocument,
         resolveLinkedClass: lookupClass,
+        onRootFrameEntered: anchorFrames.size ? publishRootAnchor : undefined,
         requestAnimationFrame: callback => global.requestAnimationFrame(callback),
       }), buttonActions);
       const { timeline, displayList, FRAMES, CHARACTERS, normalizeSceneGotoArguments } = bindings;
@@ -259,6 +281,14 @@ export function installMovieRuntime(runtime, global) {
           const bitmap = new runtime.builtins.BitmapData(image.naturalWidth || asset.width || 0, image.naturalHeight || asset.height || 0, true);
           bitmap._img = image;
           host.bitmapData[asset.id] = bitmap;
+        }
+        if (anchorFrames.size) {
+          const frameIndex = currentAnchorFrame();
+          if (frameIndex != null) host.timeline.frame = frameIndex;
+          window.addEventListener?.('hashchange', () => {
+            const nextFrame = currentAnchorFrame();
+            if (nextFrame != null && nextFrame !== host.timeline.frame) host.timeline.gotoAndPlay(nextFrame + 1);
+          });
         }
         bootDocumentClass();
         host.timeline.enter();

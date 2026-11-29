@@ -3,20 +3,25 @@ import { runInNewContext } from 'node:vm';
 import { expect, it } from 'vitest';
 import { decode, decodeTag } from '../decoder/tag-decoder.js';
 import { parse } from '../parser/swf-parser.js';
+import { SymbolTable } from '../decoder/symbol-table.js';
 import { TAG } from '../decoder/tag-types.js';
-import { AVM1_RUNTIME_STUB, SWFLIB_SOURCE } from '../runtime/index.js';
+import { AVM1_RUNTIME_FACTORY_SOURCE, AVM1_RUNTIME_STUB, SWFLIB_SOURCE } from '../runtime/index.js';
 import { transpileActionScript } from '../transpiler/actionscript.js';
+import { OP } from '../transpiler/avm1/avm1-opcodes.js';
 import { buildDisplayList, buildFramesFromTags } from '../transpiler/timeline/display-list.js';
-import { generateTimelineEngine } from '../transpiler/timeline/timeline-codegen.js';
+import { generateTimelineEngine, timelineHelpersSource } from '../transpiler/timeline/timeline-codegen.js';
 
-function mountAvm1Fixture(displayList, fullJs, frameRate = 24, { pointerEvents = true } = {}) {
-  const width = 240, height = 400;
+function mountAvm1Fixture(displayList, fullJs, frameRate = 24, {
+  pointerEvents = true, width = 240, height = 400, viewport,
+} = {}) {
   const engine = generateTimelineEngine(displayList, {
     stageW: width, stageH: height, frameRate, frameCount: displayList.frames.length,
   });
   const handlers = new Map(), windowHandlers = { keydown: [], keyup: [] };
   const canvas = { width, height, style: {}, focus() {}, setPointerCapture() {},
-    getBoundingClientRect: () => ({ width, height, left: 0, top: 0 }),
+    getBoundingClientRect() {
+      return { width: parseFloat(this.style.width) || width, height: parseFloat(this.style.height) || height, left: 0, top: 0 };
+    },
     addEventListener(type, handler) {
       const listeners = handlers.get(type) ?? [];
       listeners.push(handler);
@@ -26,14 +31,16 @@ function mountAvm1Fixture(displayList, fullJs, frameRate = 24, { pointerEvents =
   const ctx = new Proxy({ canvas, globalAlpha: 1, measureText: value => ({ width: String(value).length * 6 }),
     strokeRect(...rect) { focusOutlines.push(rect); } },
     { get: (target, key) => target[key] ?? (() => {}) });
+  const stageWrap = viewport ? { style: {} } : null;
   const document = {
-    getElementById: id => id === 'stage' ? canvas : null,
+    getElementById: id => id === 'stage' ? canvas : id === 'stage-wrap' ? stageWrap : null,
     createElement: () => ({ getContext: () => null }),
   };
   const sandbox = { STAGE_WIDTH: width, STAGE_HEIGHT: height, FRAME_RATE: frameRate,
     BACKGROUND: '#fff', loaded: {}, document, ctx, PointerEvent: pointerEvents ? function () {} : undefined,
     Path2D: class { moveTo() {} lineTo() {} quadraticCurveTo() {} closePath() {} },
     requestAnimationFrame: () => 1, addEventListener(type, handler) { (windowHandlers[type] ??= []).push(handler); }, console };
+  if (viewport) [sandbox.innerWidth, sandbox.innerHeight] = viewport;
   sandbox.window = sandbox;
   const { root, timeline, selection } = runInNewContext(`
     ${SWFLIB_SOURCE}
@@ -52,8 +59,243 @@ function mountAvm1Fixture(displayList, fullJs, frameRate = 24, { pointerEvents =
   }
   const keydown = (key, shiftKey, keyCode) => dispatchKey('keydown', key, shiftKey, keyCode);
   const keyup = key => dispatchKey('keyup', key);
-  return { root, timeline, selection, handlers, windowHandlers, canvas, keydown, keyup, focusOutlines };
+  const resize = (width, height) => {
+    [sandbox.innerWidth, sandbox.innerHeight] = [width, height];
+    for (const listener of windowHandlers.resize ?? []) listener();
+  };
+  return { root, timeline, selection, handlers, windowHandlers, canvas, ctx, keydown, keyup, focusOutlines, resize };
 }
+
+it('keeps the authored Line Rider file dialog addressable when it contains a field named name', async () => {
+  const { doc, diagnostics } = await parse(readFileSync('Swf/linerider1.swf'));
+  const { tags, symbolTable } = decode(doc, diagnostics);
+  const { characters } = buildDisplayList(tags, symbolTable, diagnostics);
+  const dialog = characters[240].frames[0].places.find(place => place.name === 'fileDialog');
+  const widget = characters[dialog.characterId].frames[0].places.find(place => place.name === 'name');
+  const input = characters[widget.characterId].frames[0].places.find(place => place.name === 'label');
+  expect([widget.characterId, input.characterId]).toEqual([63, 62]);
+
+  const push = value => {
+    const data = typeof value === 'string' ? [0, ...Buffer.from(value), 0] : [7, value, 0, 0, 0];
+    return [OP.Push, data.length, 0, ...data];
+  };
+  const dialogPath = 'fileDialog';
+  const bytecode = Uint8Array.from([
+    ...push('originalName'), ...push(dialogPath), ...push(13), OP.GetProperty, OP.SetVariable,
+    ...push(dialogPath), ...push(13), ...push('tracks'), OP.SetProperty,
+    ...push('field'), ...push('tracks'), OP.GetVariable, ...push('name'), OP.GetMember, OP.SetVariable,
+    ...push('renamed'), ...push('tracks'), OP.GetVariable, ...push('_name'), OP.GetMember, OP.SetVariable,
+    OP.End,
+  ]);
+  const { fullJs } = transpileActionScript([{ type: 'DoAction', bytecode }], diagnostics,
+    { swfVersion: doc.header.version });
+  const { root, timeline } = mountAvm1Fixture({
+    frames: [{ places: [dialog] }, { removes: [dialog.depth] }],
+    characters: {
+      [dialog.characterId]: { type: 'sprite', frames: [{ places: [widget] }] },
+      [widget.characterId]: { type: 'sprite', frames: [{ places: [input] }] },
+      [input.characterId]: characters[input.characterId],
+    },
+  }, fullJs, doc.header.frameRate);
+
+  expect(root.originalName).toBe(dialogPath);
+  expect(root.fileDialog).toBeUndefined();
+  expect(root.tracks._name).toBe('tracks');
+  expect(root.renamed).toBe('tracks');
+  expect(root.field).toBe(root.tracks.name);
+  const label = root.field.label;
+  expect(label.type).toBe('input');
+  expect(label._target).toBe('/tracks/name/label');
+
+  timeline.tick();
+  expect(root.tracks).toBeUndefined();
+  expect(root.field.label).toBeUndefined();
+  expect(label._target).toBeUndefined();
+});
+
+it('keeps a nested AVM1 input callback on the original timeline scope and its own clip receiver', () => {
+  const name = value => [0, ...Buffer.from(value), 0];
+  const push = (...values) => {
+    const data = values.flat();
+    return [OP.Push, data.length, 0, ...data];
+  };
+  const read = key => [...push(name(key)), OP.GetVariable];
+  const configure = (clip, event, body) => [
+    ...read(clip), ...push(name(event)),
+    OP.DefineFunction, 5, 0, 0, 0, 0, body.length & 255, body.length >> 8, ...body, OP.SetMember,
+  ];
+  const onRelease = [
+    ...push(name('loadedTrack'), name('layout')), OP.SetVariable,
+    ...push(name('existingSetting'), [5, 1]), OP.SetVariable,
+    ...read('this'), ...push(name('receivedRelease'), [5, 1]), OP.SetMember, OP.End,
+  ];
+  const bytecode = Uint8Array.from([
+    ...configure('opener', 'onPress', [...configure('loader', 'onRelease', onRelease), OP.End]),
+    OP.End,
+  ]);
+  const { fullJs } = transpileActionScript([{ type: 'DoAction', bytecode }], undefined, { swfVersion: 8 });
+  const shape = { type: 'shape', bounds: { x: 0, y: 0, w: 10, h: 10 }, draws: [{
+    fill: { type: 'solid', color: '#fff' }, path: [['M', 0, 0], ['L', 10, 0], ['L', 10, 10], ['L', 0, 10], ['Z']],
+  }] };
+  const { root, handlers, canvas } = mountAvm1Fixture({
+    frames: [{ places: [
+      { name: 'opener', depth: 1, characterId: 2 },
+      { name: 'loader', depth: 2, characterId: 3, matrix: { a: 1, b: 0, c: 0, d: 1, tx: 400, ty: 0 } },
+    ] }],
+    characters: {
+      1: shape,
+      2: { type: 'button', buttonHitStates: [{ characterId: 1 }] },
+      3: { type: 'sprite', frames: [{ places: [{ depth: 1, characterId: 1 }] }] },
+    },
+  }, fullJs);
+  root.loader.existingSetting = false;
+  const click = x => {
+    for (const type of ['pointermove', 'pointerdown', 'pointerup']) {
+      const event = { target: canvas, pointerId: 1, button: 0, buttons: type === 'pointerdown' ? 1 : 0,
+        clientX: x, clientY: 5, preventDefault() {} };
+      for (const handler of handlers.get(type) ?? []) handler(event);
+    }
+  };
+
+  click(5);
+  expect(root.loader.onRelease).toBeTypeOf('function');
+  click(25);
+  expect(root.loadedTrack).toBe('layout');
+  expect(root.opener.loadedTrack).toBeUndefined();
+  expect(root.loader.loadedTrack).toBeUndefined();
+  expect([root.loader.existingSetting, root.loader.receivedRelease]).toEqual([true, true]);
+});
+
+it.each([true, false])('uses the original Minesweeper hit-area artwork with PointerEvent=%s', async pointerEvents => {
+  const { doc, diagnostics } = await parse(readFileSync('flasharchive/Minesweeper.swf'));
+  const { tags, symbolTable } = decode(doc, diagnostics);
+  const { characters } = buildDisplayList(tags, symbolTable, diagnostics);
+  const location = (x, y) => ({ a: 1, b: 0, c: 0, d: 1, tx: x * 20, ty: y * 20 });
+  const { root, handlers, canvas } = mountAvm1Fixture({
+    frames: [{ places: [
+      { name: 'radio', depth: 1, characterId: 37, matrix: location(10, 10) },
+      { name: 'area', depth: 2, characterId: 2, matrix: location(150, 20) },
+    ] }],
+    characters,
+  }, `var SWF_VERSION = ${doc.header.version};\n${AVM1_RUNTIME_STUB}`, doc.header.frameRate, { pointerEvents });
+  const releases = [];
+  root.radio.onRelease = function () { releases.push(this._name); };
+  root.area._visible = false;
+  root.area._xscale = 200;
+  const click = (x, y) => {
+    const types = pointerEvents ? ['pointermove', 'pointerdown', 'pointerup'] : ['mousemove', 'mousedown', 'mouseup'];
+    for (const type of types) {
+      const event = { target: canvas, pointerId: 1, button: 0, buttons: type.endsWith('down') ? 1 : 0,
+        clientX: x, clientY: y, preventDefault() {} };
+      for (const handler of handlers.get(type) ?? []) handler(event);
+    }
+  };
+  click(15, 15);
+  expect(releases).toEqual(['radio']);
+  root.radio.hitArea = root.area;
+  click(15, 15);
+  expect(releases).toEqual(['radio']);
+  click(155, 25);
+  expect(releases).toEqual(['radio', 'radio']);
+  root.area._x = 175;
+  click(155, 25);
+  expect(releases).toHaveLength(2);
+  click(180, 25);
+  expect(releases).toHaveLength(3);
+  root.radio.hitArea = null;
+  click(15, 15);
+  expect(releases).toHaveLength(4);
+});
+
+it('selects the original Minesweeper difficulty and keeps the covered board after Play', async () => {
+  const { doc, diagnostics } = await parse(readFileSync('flasharchive/Minesweeper.swf'));
+  const { tags, symbolTable } = decode(doc, diagnostics);
+  const options = { swfVersion: doc.header.version };
+  const { fullJs } = transpileActionScript(tags, diagnostics, options);
+  const exports = tags.filter(tag => tag.type === 'ExportAssets').flatMap(tag => tag.assets);
+  const displayList = buildDisplayList(tags, symbolTable, diagnostics, options);
+  const { root, timeline, handlers, canvas, ctx } = mountAvm1Fixture(
+    displayList, `var EXPORT_ASSETS = ${JSON.stringify(exports)};\n${fullJs}
+      root.framesLoaded = root.totalFrames = ${displayList.frames.length};`,
+    doc.header.frameRate, { width: 500, height: 335 }
+  );
+  for (let i = 0; i < 20; i++) timeline.tick();
+  expect(root._currentframe).toBe(5);
+  expect(root.bombs_amount).toBe(70);
+  expect(root.level_tough.hitArea?._swoofCharacterId).toBe(2);
+  expect(root.level_tough.hitArea._visible).toBe(false);
+  const click = (x, y) => {
+    for (const type of ['pointermove', 'pointerdown', 'pointerup']) {
+      const event = { target: canvas, pointerId: 1, button: 0, buttons: type === 'pointerdown' ? 1 : 0,
+        clientX: x, clientY: y, preventDefault() {} };
+      for (const handler of handlers.get(type) ?? []) handler(event);
+    }
+  };
+  for (const [y, mines] of [[185, 100], [145, 40]]) {
+    click(360, y);
+    expect(root.bombs_amount).toBe(mines);
+  }
+
+  const label = root.level_tough.flabel_mc;
+  const field = label.labelField;
+  expect(field._swoofCharacterId).toBe(4);
+  const previous = field.getTextFormat();
+  const style = new previous.constructor('Arial', 24, 0xd83221);
+  field.setNewTextFormat(style);
+  expect(field.getTextFormat()).toMatchObject({ font: previous.font, size: previous.size, color: previous.color });
+  expect(field.getNewTextFormat()).toMatchObject({ font: 'Arial', size: 24, color: 0xd83221 });
+  field.getNewTextFormat().size = 6;
+  expect(field.getNewTextFormat().size).toBe(24);
+
+  label.textStyle = style;
+  label.setLabel('Hard Puzzle');
+  const draws = [];
+  ctx.fillText = function (text) { draws.push({ text, font: this.font, color: this.fillStyle }); };
+  timeline.render();
+  expect(field.text).toBe('Hard Puzzle');
+  expect(field.getTextFormat()).toMatchObject({ font: 'Arial', size: 24, color: 0xd83221 });
+  expect(draws).toContainEqual({ text: 'Hard Puzzle', font: '24px "Arial"', color: '#d83221' });
+
+  click(250, 301);
+  for (let i = 0; i < 5; i++) timeline.tick(true);
+  expect(root._currentframe).toBe(11);
+  expect([root.fwidth, root.fheight, root.bombs_left]).toEqual([30, 16, 40]);
+  const cells = Object.values(root._swoofChildren);
+  expect(cells).toHaveLength(480);
+  // Sprite 104's Unknown label is on frame 12, where its authored Stop holds the covered artwork.
+  expect(new Set(cells.map(cell => cell._currentframe))).toEqual(new Set([12]));
+});
+
+it('follows the original Riddle Transfer 2 Play Game and Credits buttons', async () => {
+  const { doc, diagnostics } = await parse(readFileSync('flasharchive/Riddle School - Transfer 2.swf'));
+  const { tags, symbolTable } = decode(doc, diagnostics);
+  const originalFrames = buildFramesFromTags(tags);
+  const menu = originalFrames.findIndex(frame => frame.label === 'mainmenu');
+  const symbols = new SymbolTable();
+  for (const id of [96, 186, 188]) symbols.set(id, symbolTable.get(id));
+  const { characters } = buildDisplayList([], symbols, diagnostics, { swfVersion: doc.header.version });
+  const frames = originalFrames.map((frame, index) => ({
+    label: frame.label,
+    removes: frame.removes,
+    places: index === menu ? frame.places.filter(place => ['b1', 'b4'].includes(place.name)) : [],
+  }));
+  const { root, timeline, canvas, handlers } = mountAvm1Fixture({ frames, characters },
+    `var SWF_VERSION = ${doc.header.version};\n${AVM1_RUNTIME_STUB}`, doc.header.frameRate,
+    { width: 800, height: 600 });
+  const click = (x, y) => {
+    for (const type of ['pointermove', 'pointerdown', 'pointerup']) {
+      const event = { target: canvas, pointerId: 1, button: 0, buttons: type === 'pointerdown' ? 1 : 0,
+        clientX: x, clientY: y, preventDefault() {} };
+      for (const handler of handlers.get(type) ?? []) handler(event);
+    }
+  };
+  root.gotoAndStop('mainmenu');
+  click(500, 355);
+  expect(frames[timeline.frame].label).toBe('menucredz');
+  root.gotoAndStop('mainmenu');
+  click(500, 205);
+  expect(frames[timeline.frame].label).toBe('letthegamesbegin');
+});
 
 it('uses clip-local pointer coordinates and a wrapped angle in Portal Flash’s authored weapon action', async () => {
   const { doc, diagnostics } = await parse(readFileSync('flasharchive/Portal Flash.swf'));
@@ -105,12 +347,13 @@ it('uses clip-local pointer coordinates and a wrapped angle in Portal Flash’s 
   expect(clip._rotation).toBe(-90);
 });
 
-it('clears Riddle School 3’s authored mouse state on release or cancellation outside the stage', async () => {
+it('clears Riddle School 3’s authored mouse state on outside release or input cancellation', async () => {
   const { doc, diagnostics } = await parse(readFileSync('flasharchive/Riddle School 3.swf'));
   const { tags } = decode(doc, diagnostics);
   const authored = tags.find(tag => tag.type === 'DoAction' && Buffer.from(tag.bytecode).includes('mouseIzDown\0'));
   const { fullJs } = transpileActionScript([authored], diagnostics, { swfVersion: doc.header.version });
-  const { root, canvas, handlers, windowHandlers } = mountAvm1Fixture({ frames: [{}], characters: {} }, fullJs);
+  const { root, canvas, handlers, windowHandlers } = mountAvm1Fixture(
+    { frames: [{}], characters: {} }, `${fullJs}\nroot.heldMouse = () => globals.Key.isDown(1);`);
   const original = root.onMouseUp;
   let upCount = 0;
   root.onMouseUp = function () { upCount++; original.call(this); };
@@ -138,6 +381,26 @@ it('clears Riddle School 3’s authored mouse state on release or cancellation o
   page('pointercancel', event(body, 1, 0, -1));
   page('pointerup', event(body, 1, 0));
   expect([root.mouseIzDown, upCount]).toEqual([false, 3]);
+
+  stage('pointerdown', event(canvas, 17, 1));
+  page('blur', {});
+  expect([root.mouseIzDown, upCount, root._xmouse, root._ymouse]).toEqual([false, 4, 44, 66]);
+  page('blur', {});
+  stage('pointerup', event(canvas, 17, 0));
+  expect([root.mouseIzDown, upCount]).toEqual([false, 4]);
+  stage('pointerdown', event(canvas, 17, 1));
+  stage('pointerup', event(canvas, 17, 0));
+  expect([root.mouseIzDown, upCount]).toEqual([false, 5]);
+
+  stage('pointerdown', event(canvas, 21, 1));
+  expect(root.heldMouse()).toBe(true);
+  stage('lostpointercapture', { ...event(canvas, 22, 0), clientX: 0, clientY: 0 });
+  expect([root.mouseIzDown, upCount]).toEqual([true, 5]);
+  stage('lostpointercapture', { ...event(canvas, 21, 0), clientX: 0, clientY: 0 });
+  expect([root.mouseIzDown, upCount, root._xmouse, root._ymouse]).toEqual([false, 6, 44, 66]);
+  expect(root.heldMouse()).toBe(false);
+  stage('pointerup', event(canvas, 21, 0));
+  expect([root.mouseIzDown, upCount, root._xmouse, root._ymouse]).toEqual([false, 6, 44, 66]);
 });
 
 it('honors the Caps Lock state in N’s authored debug tick', async () => {
@@ -167,6 +430,393 @@ it('honors the Caps Lock state in N’s authored debug tick', async () => {
   expect(mouseSamples).toBe(2);
   expect(root.flashKey.isToggled(20)).toBe(false);
   expect(root.flashKey.isToggled(144)).toBe(true);
+});
+
+it('broadcasts AVM1 Key events to script listeners once until they are removed', () => {
+  const name = value => [0, ...Buffer.from(value), 0];
+  const push = (...values) => {
+    const data = values.flat();
+    return [0x96, data.length, 0, ...data];
+  };
+  const register = listener => [
+    ...push(name(listener)), 0x1c, // GetVariable
+    ...push([7, 1, 0, 0, 0], name('Key')), 0x1c,
+    ...push(name('addListener')), 0x52, 0x17, // CallMethod, Pop
+  ];
+  const { fullJs } = transpileActionScript([
+    { type: 'DoAction', bytecode: Uint8Array.from([...register('listener'), ...register('listener'), ...register('panel'), 0]) },
+  ], undefined, { swfVersion: 8 });
+  const { root, keydown, keyup } = mountAvm1Fixture({
+    frames: [{ places: [{ depth: 1, characterId: 2, name: 'panel' }] }],
+    characters: { 2: { type: 'sprite', frames: [{}] } },
+  }, `${fullJs}
+    FRAME_SCRIPTS[0].unshift(function () {
+      root.listener = {
+        events: [],
+        onKeyDown() { this.events.push(['down', globals.Key.isDown(68), arguments.length]); },
+        onKeyUp() { this.events.push(['up', globals.Key.isDown(68), arguments.length]); },
+      };
+      root.panel.onKeyDown = function () { this.downCount = (this.downCount || 0) + 1; };
+      root.unregister = function () { return globals.Key.removeListener(root.listener); };
+    });
+  `);
+
+  keydown('d', false, 68);
+  keyup('d');
+  expect(root.listener.events).toEqual([['down', true, 0], ['up', false, 0]]);
+  expect(root.panel.downCount).toBe(1);
+
+  expect(root.unregister()).toBe(true);
+  expect(root.unregister()).toBe(false);
+  keydown('d', false, 68);
+  keyup('d');
+  expect(root.listener.events).toHaveLength(2);
+  expect(root.panel.downCount).toBe(2);
+});
+
+it('releases held AVM1 keys once on blur with their own key and character codes', () => {
+  const { root, keydown, keyup, windowHandlers } = mountAvm1Fixture(
+    { frames: [{}], characters: {} }, `${AVM1_RUNTIME_STUB}
+      root.releases = [];
+      globals.Key.addListener({
+        onKeyUp() {
+          const code = globals.Key.getCode();
+          root.releases.push([code, globals.Key.getAscii(), globals.Key.isDown(code)]);
+        },
+      });
+    `);
+  const blur = () => { for (const handler of windowHandlers.blur ?? []) handler({}); };
+  keydown('a', false, 65);
+  keydown('a', false, 65);
+  keydown('ArrowDown', false, 40);
+  blur();
+  expect(root.releases).toEqual([[65, 97, false], [40, 0, false]]);
+
+  blur();
+  keyup('a');
+  keyup('ArrowDown');
+  expect(root.releases).toHaveLength(2);
+  keydown('ArrowDown', false, 40);
+  keyup('ArrowDown');
+  expect(root.releases.at(-1)).toEqual([40, 0, false]);
+  expect(root.releases).toHaveLength(3);
+});
+
+it('writes timeline variables from an AVM1 listener while preserving its receiver', () => {
+  const name = value => [0, ...Buffer.from(value), 0];
+  const push = (...values) => {
+    const data = values.flat();
+    return [OP.Push, data.length, 0, ...data];
+  };
+  const set = [5, 1];
+  const handler = [
+    ...push(name('localFlag'), [5, 0]), OP.DefineLocal,
+    ...push(name('localFlag'), set), OP.SetVariable,
+    ...push(name('timelineFlag'), set), OP.SetVariable,
+    ...push(name('presentOnListener'), set), OP.SetVariable,
+    ...push(name('this')), OP.GetVariable, ...push(name('receiverFlag')), ...push(name('localFlag')), OP.GetVariable, OP.SetMember,
+    OP.End,
+  ];
+  const header = [0, 0, 0, handler.length & 255, handler.length >> 8];
+  const bytecode = Uint8Array.from([
+    ...push(name('listener')), OP.GetVariable, ...push(name('onKeyDown')),
+    OP.DefineFunction, header.length, 0, ...header, ...handler, OP.SetMember, OP.End,
+  ]);
+  const { fullJs } = transpileActionScript([{ type: 'DoAction', bytecode }], undefined, { swfVersion: 8 });
+  const { root, keydown } = mountAvm1Fixture({
+    frames: [{ places: [{ depth: 1, characterId: 2, name: 'panel' }] }],
+    characters: { 2: { type: 'sprite', frames: [{}] } },
+  }, `${fullJs}
+    FRAME_SCRIPTS[0].unshift(function () { root.listener = { presentOnListener: false }; });
+    FRAME_SCRIPTS[0].push(function () {
+      runClipScript(root.panel, function () { globals.Key.addListener(root.listener); });
+    });
+  `);
+
+  keydown('d', false, 68);
+  expect(root.timelineFlag).toBe(true);
+  expect(root.panel.timelineFlag).toBeUndefined();
+  expect(root.listener.timelineFlag).toBeUndefined();
+  expect(root.listener.presentOnListener).toBe(true);
+  expect(root.listener.receiverFlag).toBe(true);
+  expect(root.localFlag).toBeUndefined();
+});
+
+it('changes the timeline level from Tetris’s authored difficulty button', async () => {
+  const { doc, diagnostics } = await parse(readFileSync('flasharchive/Tetris.swf'));
+  const { tags } = decode(doc, diagnostics);
+  const settings = tags.find(tag => tag.type === 'DoAction' && Buffer.from(tag.bytecode).includes('checkButtons\0'));
+  const { fullJs } = transpileActionScript([settings], diagnostics, { swfVersion: doc.header.version });
+  const { root, canvas, handlers } = mountAvm1Fixture({
+    frames: [{ places: [
+      { depth: 1, characterId: 2, name: 'up_btn' },
+      { depth: 2, characterId: 2, name: 'down_btn', matrix: { a: 1, b: 0, c: 0, d: 1, tx: 600, ty: 0 } },
+      { depth: 3, characterId: 2, name: 'ok_btn', matrix: { a: 1, b: 0, c: 0, d: 1, tx: 1200, ty: 0 } },
+    ] }],
+    characters: {
+      1: { type: 'shape', bounds: { x: 0, y: 0, w: 20, h: 20 }, draws: [{
+        fill: { type: 'solid', color: '#000' }, path: [['M', 0, 0], ['L', 20, 0], ['L', 20, 20], ['L', 0, 20], ['Z']],
+      }] },
+      2: { type: 'button', buttonHitStates: [{ characterId: 1 }] },
+    },
+  }, `${fullJs}
+    root.startLevel = 1;
+    root.increaseLevel = () => _callMethod(root.up_btn, 'onPress', []);
+  `, doc.header.frameRate);
+  const click = x => {
+    for (const type of ['pointerdown', 'pointerup']) {
+      const event = { target: canvas, pointerId: 1, pointerType: 'mouse', button: 0,
+        buttons: type === 'pointerdown' ? 1 : 0, clientX: x, clientY: 10, preventDefault() {} };
+      for (const listener of handlers.get(type) ?? []) listener(event);
+    }
+  };
+  expect(root.down_btn.enabled).toBe(false);
+  click(40);
+  expect(root.startLevel).toBe(1);
+
+  click(10);
+  expect(root.startLevel).toBe(2);
+  expect(root.down_btn.enabled).toBe(true);
+  expect(root.up_btn.startLevel).toBeUndefined();
+
+  root.increaseLevel();
+  expect(root.startLevel).toBe(3);
+});
+
+it('reads the primary mouse press through AVM1 Key without changing keyboard state', () => {
+  const { root, canvas, handlers, windowHandlers, keydown, keyup } = mountAvm1Fixture(
+    { frames: [{}], characters: {} }, `${AVM1_RUNTIME_STUB}\nroot.avm1Key = globals.Key;`);
+  const key = root.avm1Key;
+  const pointer = (type, buttons, target = canvas) => {
+    const event = { target, pointerType: 'mouse', pointerId: 1, button: 0, buttons,
+      clientX: 10, clientY: 20, preventDefault() {} };
+    for (const listener of windowHandlers[type] ?? []) listener(event);
+    if (target === canvas) for (const listener of handlers.get(type) ?? []) listener(event);
+  };
+
+  keydown('d', false, 68);
+  expect(key.isDown(1)).toBe(false);
+  pointer('pointerdown', 1);
+  expect([key.isDown(1), key.isDown(68), key.getCode()]).toEqual([true, true, 68]);
+  pointer('pointerup', 0, {});
+  expect([key.isDown(1), key.isDown(68), key.getCode()]).toEqual([false, true, 68]);
+  keyup('d');
+
+  pointer('pointerdown', 1);
+  expect(key.isDown(1)).toBe(true);
+  pointer('pointercancel', 0);
+  expect(key.isDown(1)).toBe(false);
+});
+
+it('delivers held rollovers to AVM1 sprites while preserving captured releases', () => {
+  const { root, canvas, handlers, windowHandlers } = mountAvm1Fixture({
+    frames: [{ places: [
+      { depth: 1, characterId: 2, name: 'first' },
+      { depth: 2, characterId: 2, name: 'second', matrix: { a: 1, b: 0, c: 0, d: 1, tx: 600, ty: 0 } },
+      { depth: 3, characterId: 3, name: 'button', matrix: { a: 1, b: 0, c: 0, d: 1, tx: 1200, ty: 0 } },
+    ] }],
+    characters: {
+      1: { type: 'shape', bounds: { x: 0, y: 0, w: 20, h: 20 }, draws: [{
+        fill: { type: 'solid', color: '#111' }, path: [['M', 0, 0], ['L', 20, 0], ['L', 20, 20], ['L', 0, 20], ['Z']],
+      }] },
+      2: { type: 'sprite', frames: [{ places: [{ depth: 1, characterId: 1 }] }] },
+      3: { type: 'button', buttonHitStates: [{ characterId: 1 }] },
+    },
+  }, `${AVM1_RUNTIME_STUB}
+    FRAME_SCRIPTS[0] = [function () {
+      root.events = [];
+      root.first.onPress = function () { root.events.push('first press'); };
+      root.first.onDragOut = function () { root.events.push('first drag out'); };
+      root.first.onReleaseOutside = function () { root.events.push('first release outside'); };
+      root.second.onRollOver = function () { root.events.push(['second over', globals.Key.isDown(1)]); };
+      root.second.onRollOut = function () { root.events.push('second out'); };
+      root.second.onRelease = function () { root.events.push('second release'); };
+      root.button.onRollOver = function () { root.events.push('button over'); };
+    }];
+  `);
+  const pointer = (type, x, buttons) => {
+    const event = { target: canvas, pointerType: 'mouse', pointerId: 1, button: 0, buttons,
+      clientX: x, clientY: 10, preventDefault() {} };
+    for (const fn of windowHandlers[type] ?? []) fn(event);
+    for (const fn of handlers.get(type) ?? []) fn(event);
+  };
+
+  pointer('pointermove', 10, 0);
+  pointer('pointerdown', 10, 1);
+  pointer('pointermove', 40, 1);
+  pointer('pointermove', 70, 1);
+  pointer('pointermove', 40, 1);
+  pointer('pointerup', 40, 0);
+  expect(root.events).toEqual([
+    'first press', 'first drag out', ['second over', true], 'second out',
+    ['second over', true], 'first release outside',
+  ]);
+
+  root.events.length = 0;
+  pointer('pointermove', 70, 0);
+  pointer('pointerdown', 70, 1);
+  pointer('pointermove', 40, 1);
+  expect(root.events).toEqual(['second out', 'button over']);
+  pointer('pointerup', 40, 0);
+  expect(root.events.at(-1)).toEqual(['second over', false]);
+});
+
+it('shows and hides the HUD in Flash Sonic’s authored level keyboard action', async () => {
+  const { doc, diagnostics } = await parse(readFileSync('flasharchive/Flash Sonic.swf'));
+  const tag = doc.tags.find(tag => tag.code === TAG.PlaceObject2 && Buffer.from(tag.data).includes('HOME\0'));
+  const placed = decodeTag(tag, { header: doc.header }, diagnostics);
+  expect(placed.name).toBe('sonic1');
+  const placement = { ...placed, clipActions: placed.clipActions.filter(action => action.eventFlags === 2) };
+  const { fullJs } = transpileActionScript([placement], diagnostics, { swfVersion: doc.header.version });
+  const names = ['h', 'h1', 'h2', 'h3'];
+  const { root, timeline, keydown, keyup } = mountAvm1Fixture({
+    frames: [{ places: [placement] }],
+    characters: { [placement.characterId]: { type: 'sprite', frames: [{}] } },
+  }, fullJs);
+  root.sonic1.dead = 'off';
+  root.pause = 0;
+  for (const [index, name] of names.entries()) root.createEmptyMovieClip(name, 100 + index).visible = false;
+  const visibility = () => names.map(name => root[name].visible);
+
+  keydown('Home');
+  timeline.tick();
+  expect(visibility()).toEqual([true, true, true, true]);
+  keyup('Home');
+  keydown('End');
+  timeline.tick();
+  expect(visibility()).toEqual([false, false, false, false]);
+});
+
+it('uses the viewport for Line Rider’s authored AVM1 noScale stage', async () => {
+  const { doc, diagnostics } = await parse(readFileSync('Swf/linerider1.swf'));
+  const { tags } = decode(doc, diagnostics);
+  const authored = tags.find(tag => tag.type === 'DoAction' && Buffer.from(tag.bytecode).includes('noScale\0'));
+  const { fullJs } = transpileActionScript([authored], diagnostics, { swfVersion: doc.header.version });
+  const { root, canvas, resize } = mountAvm1Fixture({
+    frames: [{}], characters: {},
+  }, `${fullJs}\nroot.avm1Stage = globals.Stage;`, doc.header.frameRate,
+  { width: 800, height: 600, viewport: [980, 730] });
+  const stage = root.avm1Stage;
+  const size = () => [stage.width, stage.height, canvas.width, canvas.height];
+  expect(stage.scaleMode).toBe('noScale');
+  expect(size()).toEqual([980, 730, 980, 730]);
+  const listener = { sizes: [], onResize() { this.sizes.push(size()); } };
+  stage.addListener?.(listener);
+  stage.addListener?.(listener);
+
+  resize(625, 475);
+  expect(size()).toEqual([625, 475, 625, 475]);
+  resize(625, 475);
+  expect(listener.sizes).toEqual([[625, 475, 625, 475]]);
+  expect([canvas.style.width, canvas.style.height]).toEqual(['625px', '475px']);
+
+  stage.scaleMode = 'showAll';
+  expect(size()).toEqual([800, 600, 800, 600]);
+  expect([canvas.style.width, canvas.style.height]).toEqual(['625px', '468.75px']);
+  resize(700, 500);
+  expect(listener.sizes).toHaveLength(1);
+
+  expect(stage.removeListener(listener)).toBe(true);
+  expect(stage.removeListener(listener)).toBe(false);
+  stage.scaleMode = 'noScale';
+  resize(700, 530);
+  expect(listener.sizes).toHaveLength(1);
+});
+
+it('picks authored buttons within the live AVM1 noScale viewport', () => {
+  const { root, canvas, handlers, resize } = mountAvm1Fixture({
+    frames: [{ places: [{ depth: 1, characterId: 2, name: 'toolbarButton',
+      matrix: { a: 1, b: 0, c: 0, d: 1, tx: 1600, ty: 1200 } }] }],
+    characters: {
+      1: { type: 'shape', bounds: { x: 0, y: 0, w: 20, h: 20 }, draws: [{
+        fill: { type: 'solid', color: '#000' }, path: [['M', 0, 0], ['L', 20, 0], ['L', 20, 20], ['L', 0, 20], ['Z']],
+      }] },
+      2: { type: 'button', buttonHitStates: [{ characterId: 1 }] },
+    },
+  }, `${AVM1_RUNTIME_STUB}
+    FRAME_SCRIPTS[0] = [function () {
+      root.stage = globals.Stage;
+      root.stage.scaleMode = 'noScale';
+      root.activations = 0;
+      root.toolbarButton.onRelease = function () { root.activations++; };
+    }];
+  `, 24, { width: 60, height: 40, viewport: [120, 100] });
+  const click = () => {
+    for (const type of ['pointermove', 'pointerdown', 'pointerup']) {
+      const event = { target: canvas, pointerType: 'mouse', pointerId: 1, button: 0,
+        buttons: type === 'pointerdown' ? 1 : 0, clientX: 90, clientY: 70, preventDefault() {} };
+      for (const listener of handlers.get(type) ?? []) listener(event);
+    }
+  };
+
+  click();
+  expect(root.activations).toBe(1);
+  resize(75, 65);
+  click();
+  expect(root.activations).toBe(1);
+  root.stage.scaleMode = 'showAll';
+  click();
+  expect(root.activations).toBe(1);
+});
+
+it('runs Line Rider’s linked UIObject stop action on its own movie clip playhead', async () => {
+  const { doc, diagnostics } = await parse(readFileSync('Swf/linerider1.swf'));
+  const { tags } = decode(doc, diagnostics);
+  const linkage = tags.filter(tag => tag.type === 'ExportAssets').flatMap(tag => tag.assets)
+    .find(asset => asset.name === 'UIObject');
+  const sprite = tags.find(tag => tag.type === 'Sprite' && tag.characterId === linkage.id);
+  const { fullJs } = transpileActionScript([sprite], diagnostics, { swfVersion: doc.header.version });
+  const { root, timeline } = mountAvm1Fixture({
+    frames: [{}], characters: { [sprite.characterId]: { type: 'sprite', frames: [{}, {}] } },
+  }, `var EXPORT_ASSETS = [${JSON.stringify(linkage)}];\n${fullJs}
+    function UIObject() { this.constructedAs = this.name; }
+    UIObject.prototype = Object.create(globals.MovieClip.prototype);
+    UIObject.prototype.fromClass = function () { return this.constructedAs; };
+    globals.Object.registerClass('UIObject', UIObject);
+    root.componentPrototype = UIObject.prototype;
+  `);
+  const child = root.attachMovie('UIObject', 'component', 1);
+  expect(Object.getPrototypeOf(child)).toBe(root.componentPrototype);
+  expect(child.fromClass()).toBe('component');
+  expect(child._swoofClonePlayhead.playing).toBe(false);
+  timeline.tick();
+  expect(child.currentFrame).toBe(1);
+
+  child.nextFrame();
+  expect(child.currentFrame).toBe(2);
+  child.gotoAndPlay(2);
+  expect(child._swoofClonePlayhead.playing).toBe(true);
+});
+
+it('runs a dynamically attached linked class load before its first EnterFrame', () => {
+  const { root, timeline } = mountAvm1Fixture({
+    frames: [{}], characters: { 1: { type: 'sprite', frames: [{}] } },
+  }, `
+    var EXPORT_ASSETS = [{ id: 1, name: 'Runner' }];
+    ${AVM1_RUNTIME_STUB}
+    root.events = [];
+    function Runner() { root.events.push([this.name, 'construct']); }
+    Runner.prototype = Object.create(globals.MovieClip.prototype);
+    Runner.prototype.onLoad = function () { root.events.push([this.name, 'load', this.x]); };
+    Runner.prototype.onEnterFrame = function () { root.events.push([this.name, 'frame']); };
+    globals.Object.registerClass('Runner', Runner);
+    SPRITE_FRAME_SCRIPTS[1] = [[function () { root.events.push([this.name, 'first frame']); }]];
+  `);
+  root.onEnterFrame = function () {
+    delete root.onEnterFrame;
+    root.attachMovie('Runner', 'replaced', 1);
+    const runner = root.attachMovie('Runner', 'runner', 1);
+    runner.x = 42;
+  };
+
+  timeline.tick();
+  const attached = [['replaced', 'construct'], ['replaced', 'first frame'],
+    ['runner', 'construct'], ['runner', 'first frame']];
+  expect(root.events).toEqual(attached);
+  timeline.tick();
+  expect(root.events).toEqual([...attached, ['runner', 'load', 42], ['runner', 'frame']]);
+  timeline.tick();
+  expect(root.events).toEqual([...attached, ['runner', 'load', 42], ['runner', 'frame'], ['runner', 'frame']]);
 });
 
 it.each([5, 6])('dispatches nested clip actions using SWF %i event flag widths', async version => {
@@ -214,6 +864,74 @@ it.each([5, 6])('dispatches nested clip actions using SWF %i event flag widths',
   keydown('ArrowRight');
   expect(root.container.child.keyReceived).toBe(true);
   expect(root.keyReceived).toBeUndefined();
+});
+
+it.each([false, true])('inherits nested ClipActions when the parent clones before frame entry with shared runtime %s', async sharedAvm1Runtime => {
+  const record = (code, data = []) => {
+    const header = Buffer.alloc(data.length < 63 ? 2 : 6);
+    header.writeUInt16LE(code * 64 + Math.min(63, data.length));
+    if (header.length === 6) header.writeUInt32LE(data.length, 2);
+    return [...header, ...data];
+  };
+  const push = (...values) => {
+    const operands = values.flatMap(value =>
+      typeof value === 'string' ? [0, ...Buffer.from(value), 0] : [7, value & 255, value >> 8, 0, 0]);
+    return [OP.Push, operands.length, 0, ...operands];
+  };
+  const handler = (event, actions) => [event, 0, 0, 0, actions.length + 1, 0, 0, 0, ...actions, OP.End];
+  const placement = (name, id, depth, flags, ...handlers) => record(TAG.PlaceObject2, [
+    0xa6, depth, 0, id, 0, 0, ...Buffer.from(name), 0,
+    0, 0, flags, 0, 0, 0, ...handlers.flat(), 0, 0, 0, 0,
+  ]);
+  const template = placement('template', 1, 1, 0x41,
+    handler(0x01, [
+      ...push('seenPhase', '_parent'), OP.GetVariable, ...push('phase'), OP.GetMember, OP.SetVariable,
+      ...push('_parent'), OP.GetVariable, ...push('loads', '_parent'), OP.GetVariable,
+      ...push('loads'), OP.GetMember, ...push(1), OP.Add2, OP.SetMember,
+    ]),
+    handler(0x40, [...push('keyReceived', 1), OP.SetVariable]));
+  const sibling = placement('sibling', 1, 2, 0x40,
+    handler(0x40, [...push('siblingReceived', 1), OP.SetVariable]));
+  const owner = placement('container', 2, 1, 0x01, handler(0x01, [
+    ...push('loads', 0), OP.SetVariable,
+    ...push('template', 'early', 16394), OP.CloneSprite,
+    ...push('templateHandler', 'template'), OP.GetVariable, ...push('onKeyDown'), OP.GetMember, OP.SetVariable,
+    ...push('phase', 'ready'), OP.SetVariable,
+  ]));
+  const showFrame = record(TAG.ShowFrame);
+  const end = record(TAG.End);
+  const bytes = Buffer.from([
+    70, 87, 83, 6, 0, 0, 0, 0, 8, 0, 0, 24, 1, 0,
+    ...record(TAG.DefineSprite, [1, 0, 1, 0, ...showFrame, ...end]),
+    ...record(TAG.DefineSprite, [2, 0, 1, 0, ...template, ...sibling, ...showFrame, ...end]),
+    ...owner, ...showFrame, ...end,
+  ]);
+  bytes.writeUInt32LE(bytes.length, 4);
+  const { doc, diagnostics } = await parse(bytes);
+  const { tags, symbolTable } = decode(doc, diagnostics);
+  const opts = { swfVersion: doc.header.version, sharedAvm1Runtime };
+  const { fullJs } = transpileActionScript(tags, diagnostics, opts);
+  expect(diagnostics.hasErrors()).toBe(false);
+
+  const sharedRuntime = sharedAvm1Runtime ? `
+    __swoof_swflib.timelineHelpers = ${timelineHelpersSource()};
+    __swoof_swflib.createAvm1Runtime = ${AVM1_RUNTIME_FACTORY_SOURCE};
+  ` : '';
+  const { root, keydown } = mountAvm1Fixture(buildDisplayList(tags, symbolTable, diagnostics, opts),
+    `var EXPORT_ASSETS = [];\n${sharedRuntime}\n${fullJs}`);
+  const { container } = root;
+  expect(container.templateHandler).toBeUndefined();
+  expect(container.early.seenPhase).toBe('ready');
+  expect(container.template.seenPhase).toBe('ready');
+  expect(container.loads).toBe(2);
+  const late = container.template.duplicateMovieClip('late', 11);
+  expect(late.seenPhase).toBe('ready');
+  expect(container.loads).toBe(3);
+  keydown('ArrowRight');
+  expect(container.early.keyReceived).toBe(1);
+  expect(late.keyReceived).toBe(1);
+  expect(container.early.siblingReceived).toBeUndefined();
+  expect(container.sibling.siblingReceived).toBe(1);
 });
 
 it('matches an authored ClipEventKeyPress by its typed ASCII or special key', () => {
@@ -556,7 +1274,9 @@ it.each([
     globals.mx.controls = { scrollClasses: { ScrollBar: function () {} } };
     globals.mx.core = { UIObject: { mergeClipParameters: function () { return {}; } } };
     ${jsFragments.join('\n')}
-    root.Scrollbar = ${motherload ? `root.sprite_${spriteId}.FScrollBarClass` : 'globals.mx.controls.UIScrollBar'};
+    FRAME_SCRIPTS[0] = [function () {
+      root.Scrollbar = ${motherload ? 'root.FScrollBarClass' : 'globals.mx.controls.UIScrollBar'};
+    }];
   `);
   const field = root.createTextField('notes', 1, 0, 0, 80, 12);
   field.multiline = true;
@@ -581,6 +1301,103 @@ it.each([
   timeline.render();
   expect(field.scroll).toBe(1);
   expect(updates).toEqual([2, 3, 1]);
+});
+
+it('runs Motherload root library initializers when their frames are reached and only once per movie', async () => {
+  const { doc, diagnostics } = await parse(readFileSync('flasharchive/Motherload.swf'));
+  const { tags } = decode(doc, diagnostics);
+  const initializers = new Map();
+  let frame = 0;
+  for (const tag of tags) {
+    if (tag.type === 'ShowFrame') frame++;
+    if (tag.type === 'DoInitAction' && [49, 166].includes(tag.spriteId)) {
+      initializers.set(tag.spriteId, { tag, frame });
+    }
+  }
+  expect([initializers.get(49).frame, initializers.get(166).frame]).toEqual([0, 2]);
+  const showFrame = { type: 'ShowFrame' };
+  const { jsFragments } = transpileActionScript([
+    initializers.get(49).tag, showFrame, showFrame, initializers.get(166).tag,
+  ], diagnostics, { swfVersion: doc.header.version });
+  const openMovie = () => mountAvm1Fixture({ frames: [{}, {}, {}, {}], characters: {} }, `
+    var SWF_VERSION = ${doc.header.version};
+    ${AVM1_RUNTIME_STUB}
+    globals.FUIComponentClass = function () {};
+    ${jsFragments.join('\n')}
+    FRAME_SCRIPTS[2] = [function () { this.onInitializerFrame = this.FScrollBarClass; }];
+  `);
+  const { root, timeline } = openMovie();
+  const first = root.FScrollBarClass;
+  expect(first).toBeTypeOf('function');
+  expect(root.onInitializerFrame).toBeUndefined();
+  timeline.tick();
+  expect(root.FScrollBarClass).toBe(first);
+  timeline.tick();
+  const later = root.FScrollBarClass;
+  expect(later).toBeTypeOf('function');
+  expect(later).not.toBe(first);
+  expect(root.onInitializerFrame).toBe(later);
+  timeline.gotoAndStop(1);
+  timeline.gotoAndStop(3);
+  expect(root.FScrollBarClass).toBe(later);
+
+  const seek = openMovie();
+  const beforeSeek = seek.root.FScrollBarClass;
+  seek.timeline.gotoAndStop(4);
+  expect(seek.root.FScrollBarClass).toBeTypeOf('function');
+  expect(seek.root.FScrollBarClass).not.toBe(beforeSeek);
+  expect(seek.root.onInitializerFrame).toBeUndefined();
+});
+
+it('registers Minecraft TD library classes in tag order before the same frame’s placements', async () => {
+  const { doc, diagnostics } = await parse(readFileSync('flasharchive/Minecraft TD.swf'));
+  const { tags } = decode(doc, diagnostics);
+  const secondFrame = [];
+  let frame = 0;
+  for (const tag of tags) {
+    if (tag.type === 'ShowFrame') frame++;
+    else if (frame === 1) secondFrame.push(tag);
+  }
+  const spriteId = 171;
+  const placement = secondFrame.find(tag => tag.type === 'PlaceObject2' && tag.characterId === spriteId);
+  const initializers = secondFrame.filter(tag => tag.type === 'DoInitAction' && [171, 187].includes(tag.spriteId));
+  const exports = secondFrame.filter(tag => tag.type === 'ExportAssets').flatMap(tag => tag.assets)
+    .filter(asset => [171, 187].includes(asset.id));
+  expect(initializers.map(tag => tag.spriteId)).toEqual([171, 187]);
+  const showFrame = { type: 'ShowFrame' };
+  const { jsFragments } = transpileActionScript([showFrame, ...initializers], diagnostics, { swfVersion: doc.header.version });
+  const { root, timeline } = mountAvm1Fixture({
+    frames: buildFramesFromTags([showFrame, placement, showFrame]),
+    characters: { [spriteId]: { type: 'sprite', frames: [{}] } },
+  }, `
+    var SWF_VERSION = ${doc.header.version};
+    var EXPORT_ASSETS = ${JSON.stringify(exports)};
+    ${AVM1_RUNTIME_STUB}
+    root.registrations = [];
+    var registerClass = globals.Object.registerClass;
+    globals.Object.registerClass = function (linkage, ctor) {
+      root.registrations.push(linkage);
+      return registerClass.call(this, linkage, ctor);
+    };
+    FRAME_SCRIPTS[0] = [function () {
+      this.water_map = function () { this.constructed = true; };
+      this.water_map.prototype.ready = true;
+      this.egg = function () {};
+    }];
+    ${jsFragments.join('\n')}
+    FRAME_SCRIPTS[1] = [function () {
+      this.sawLinkedPlacement = this._swoofRootChildren[${placement.depth}]?.ready;
+    }];
+  `);
+  expect(root.registrations).toEqual([]);
+  timeline.tick();
+  expect(root.registrations).toEqual(['water_map', 'egg']);
+  expect(root.sawLinkedPlacement).toBe(true);
+  const waterMap = root._swoofRootChildren[placement.depth];
+  expect(waterMap.constructed).toBe(true);
+  timeline.gotoAndStop(1);
+  timeline.gotoAndStop(2);
+  expect(root.registrations).toEqual(['water_map', 'egg']);
 });
 
 it('finishes the active load handler before dispatching loads from sprite navigation', () => {
@@ -724,7 +1541,13 @@ it('picks script-drawn AVM1 controls by painted depth, geometry and masks on pri
       }
       const drawing = makeDrawing(root, 'drawing', 100, 5, 20);
       drawing.setMask(makeDrawing(root, 'mask', 101, 5, 10));
+      drawing.onRollOver = function () { this.useHandCursor = false; };
       const nested = makeDrawing(root.holder, 'nested', 1, 10, 20);
+      root.authored.addProperty('skinOffset', function () { return this.skin?._x; }, function (offset) {
+        const skin = makeDrawing(this, 'skin', 1, offset, 20);
+        skin.setMask(makeDrawing(this, 'skinMask', 2, offset, 10));
+      });
+      root.authored.skinOffset = 40;
       for (const clip of [root.authored, drawing, nested]) {
         clip.onPress = function () { root.events.push(this.name + ':press'); };
         clip.onRelease = function () { root.events.push(this.name + ':release'); };
@@ -747,14 +1570,27 @@ it('picks script-drawn AVM1 controls by painted depth, geometry and masks on pri
     return consumed;
   };
   expect(click(2, 2)).toBe(true);
+  expect(canvas.style.cursor).toBe('pointer');
   expect(click(8, 8)).toBe(true);
+  expect(canvas.style.cursor).toBe('auto');
+  expect(Object.getOwnPropertyDescriptor(root.drawing, 'useHandCursor')).toMatchObject({
+    value: false, enumerable: false, writable: true,
+  });
   expect(click(18, 8)).toBe(true);
+  expect(canvas.style.cursor).toBe('pointer');
   expect(click(28, 8)).toBeUndefined();
+  expect(canvas.style.cursor).toBe('auto');
+  expect(root.authored.skin.parent).toBe(root.authored);
+  expect(click(45, 45)).toBe(true);
+  expect(click(55, 45)).toBeUndefined();
+  root.authored.skin._visible = false;
+  expect(click(45, 45)).toBeUndefined();
   expect(click(115, 105)).toBe(true);
   expect(click(8, 8, 40, 40)).toBe(true);
   expect(root.events).toEqual([
     'authored:press', 'authored:release', 'drawing:press', 'drawing:release',
-    'authored:press', 'authored:release', 'nested:press', 'nested:release', 'drawing:press', 'drawing:outside',
+    'authored:press', 'authored:release', 'authored:press', 'authored:release',
+    'nested:press', 'nested:release', 'drawing:press', 'drawing:outside',
   ]);
   expect(focusCount).toBe(3);
 });

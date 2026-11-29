@@ -86,7 +86,7 @@ function mountMovie(avm1 = false, authored = { frames: [{ places: [] }], charact
   };
   const sandbox = { console, ctx, document, requestAnimationFrame: () => 1,
     PointerEvent: pointerEvents ? class {} : undefined,
-    Path2D: class { moveTo() {} lineTo() {} closePath() {} rect() {} } };
+    Path2D: class { moveTo() {} lineTo() {} quadraticCurveTo() {} closePath() {} rect() {} } };
   const keydownListeners = [];
   if (keyboardEvents) sandbox.addEventListener = (type, listener) => {
     if (type === 'keydown') keydownListeners.push(listener);
@@ -115,13 +115,40 @@ function mountMovie(avm1 = false, authored = { frames: [{ places: [] }], charact
     ${engine}
     ${avm1 ? AVM1_RUNTIME_BOOTSTRAP : ''}
     if (!${avm1}) __swoof_swflib.stage.addChild(root);
-    ({ root, timeline, selection: ${avm1 ? 'Selection' : 'null'} });
+    ({ root, timeline, selection: ${avm1 ? 'Selection' : 'null'},
+      member: ${avm1 ? '_member' : 'null'}, getProperty: ${avm1 ? '_getProperty' : 'null'} });
   `, sandbox);
-  return { ...movie, runtime, document, canvas, hud, draws, textColors, dispatchCanvas, pressTab,
+  return { ...movie, runtime, document, canvas, ctx, hud, draws, textColors, dispatchCanvas, pressTab,
     controls: () => hud.children.filter(el => el.isConnected) };
 }
 
 describe('programmatic editable text overlays', () => {
+  it('keeps the AVM1 new-text style separate until the next plain assignment', () => {
+    const { root, runtime, timeline, document, controls } = mountMovie(true);
+    root.createTextField('editor', 1, 10, 10, 120, 32);
+    const field = root.editor;
+    field.type = 'input';
+    field.text = 'Current label';
+    timeline.enter();
+    const [editor] = controls();
+    editor.focus();
+    const oldStyle = { fontSize: editor.style.fontSize, color: editor.style.color };
+    const next = new runtime.builtins.TextFormat('Arial', 24, 0xd83221);
+    field.setNewTextFormat(next);
+    next.size = 36;
+    timeline.render();
+    expect(editor.style).toMatchObject(oldStyle);
+    expect(editor.value).toBe('Current label');
+    expect(document.activeElement).toBe(editor);
+
+    editor.blur();
+    field.text = 'New label';
+    timeline.render();
+    expect(controls()[0]).toBe(editor);
+    expect(editor.value).toBe('New label');
+    expect(editor.style).toMatchObject({ fontSize: '24px', color: '#d83221' });
+  });
+
   it('paints styled input fields on Canvas and removes their editable controls', () => {
     const { root, runtime, timeline, controls, draws } = mountMovie();
     const field = root.addChild(new runtime.builtins.TextField());
@@ -189,6 +216,833 @@ describe('programmatic editable text overlays', () => {
     expect(login.value).toBe('<b>literal</b>');
   });
 
+  it('exposes the original Line Rider HTML mode to AVM1 text components', async () => {
+    const { doc, diagnostics } = await parse(readFileSync('Swf/linerider1.swf'));
+    const { symbolTable } = decode(doc, diagnostics);
+    const selected = new SymbolTable();
+    const plainId = 62, htmlId = 229;
+    for (const id of [plainId, htmlId]) {
+      const field = symbolTable.get(id);
+      selected.set(id, field);
+      if (field.fontId != null) selected.set(field.fontId, symbolTable.get(field.fontId));
+    }
+    const { characters } = buildDisplayList([], selected, diagnostics, { swfVersion: doc.header.version });
+    const { root, timeline, member } = mountMovie(true, { characters, frames: [{ places: [
+      { characterId: htmlId, depth: 1, name: 'promptField' },
+      { characterId: plainId, depth: 2, name: 'saveField' },
+    ] }] });
+    timeline.enter();
+    expect(member(root.promptField, 'html')).toBe(true);
+    expect(root.promptField.htmlText).toContain('<font');
+    expect(root.promptField.text).toContain('Are you sure you want to delete the track?');
+    expect(member(root.saveField, 'html')).toBe(false);
+    expect(member(root.createTextField('created', 6, 0, 0, 50, 20), 'html')).toBe(false);
+    root.saveField.html = true;
+    root.saveField.htmlText = '<b>Track name</b>';
+    expect(member(root.saveField, 'html')).toBe(true);
+    expect(root.saveField.text).toBe('Track name');
+    root.saveField.html = false;
+    expect(member(root.saveField, 'html')).toBe(false);
+  });
+
+  it('keeps Motherload’s authored AVM1 password mode in sync across native input and Canvas', async () => {
+    const { doc, diagnostics } = await parse(readFileSync('flasharchive/Motherload.swf'));
+    const { symbolTable } = decode(doc, diagnostics);
+    const id = 176, dialog = 202;
+    const selected = new SymbolTable();
+    for (const characterId of [id, dialog, symbolTable.get(id).fontId]) {
+      selected.set(characterId, symbolTable.get(characterId));
+    }
+    const { characters } = buildDisplayList([], selected, diagnostics, { swfVersion: doc.header.version });
+    const placement = characters[dialog].frames[0].places.find(place => place.characterId === id);
+    const { root, timeline, controls, member, draws } = mountMovie(true, {
+      characters, frames: [{ places: [placement] }],
+    });
+    timeline.enter();
+    root._x = -120;
+    root._y = -160;
+    timeline.render();
+    const field = root.passInput;
+    expect(member(field, 'password')).toBe(true);
+    expect(controls()[0].type).toBe('password');
+    field.text = 'Sample';
+    field.password = false;
+    timeline.render();
+    expect(field.displayAsPassword).toBe(false);
+    expect(controls()[0].type).toBe('text');
+
+    field.type = 'dynamic';
+    field.embedFonts = false;
+    timeline.render();
+    expect(draws.splice(0)).toContain('Sample');
+    field.password = true;
+    timeline.render();
+    expect(field.displayAsPassword).toBe(true);
+    expect(draws).toContain('******');
+    expect(field.text).toBe('Sample');
+    expect(member(root.createTextField('created', 20, 0, 0, 40, 20), 'password')).toBe(false);
+  });
+
+  it('paints the Nv2 level-name editor background in the native control and its Canvas fallback', async () => {
+    const { doc, diagnostics } = await parse(readFileSync('Swf/Nv2.swf'));
+    const { symbolTable } = decode(doc, diagnostics);
+    const selected = new SymbolTable();
+    const id = 1162;
+    selected.set(id, symbolTable.get(id));
+    const { characters } = buildDisplayList([], selected, diagnostics, { swfVersion: doc.header.version });
+    const { root, timeline, controls, document, ctx } = mountMovie(false, {
+      characters,
+      frames: [{ places: [{ characterId: id, depth: 2, name: 'textfield_levelname' }] }],
+    });
+    timeline.enter();
+    const [editor] = controls();
+    const field = root.textfield_levelname;
+    expect(editor.style.background).toBe('transparent');
+    editor.focus();
+    editor.setSelectionRange(1, 5, 'backward');
+
+    // The original Editor constructor enables this field’s background.
+    field.background = true;
+    timeline.render();
+    expect(editor.style.background).toBe('#ffffff');
+    field.backgroundColor = 0x445566;
+    timeline.render();
+    expect(editor.style.background).toBe('#445566');
+    field.background = false;
+    timeline.render();
+    expect(editor.style.background).toBe('transparent');
+    expect(controls()[0] === editor).toBe(true);
+    expect(document.activeElement === editor).toBe(true);
+    expect([editor.selectionStart, editor.selectionEnd, editor.selectionDirection]).toEqual([1, 5, 'backward']);
+
+    const fills = [];
+    ctx.fillRect = (...bounds) => fills.push([ctx.fillStyle, ...bounds]);
+    Object.assign(field, { mouseEnabled: false, background: true, width: 120, height: 33 });
+    timeline.render();
+    expect(field.type).toBe('input');
+    expect(controls()).toHaveLength(0);
+    expect(fills.splice(0)).toContainEqual(['#445566', 0, 0, 120, 33]);
+    field.background = false;
+    timeline.render();
+    expect(fills).not.toContainEqual(['#445566', 0, 0, 120, 33]);
+  });
+
+  it.each([true, false])('routes authored AS3 editor movement through the stage with pointer events=%s', async pointerEvents => {
+    const { doc, diagnostics } = await parse(readFileSync('Swf/Nv2.swf'));
+    const { symbolTable } = decode(doc, diagnostics);
+    const id = 1162;
+    const selected = new SymbolTable();
+    selected.set(id, symbolTable.get(id));
+    const { characters } = buildDisplayList([], selected, diagnostics, { swfVersion: doc.header.version });
+    const { root, timeline, controls, dispatchCanvas, runtime, document } = mountMovie(false, {
+      characters,
+      frames: [{ places: [{ characterId: id, depth: 2, name: 'textfield_levelname',
+        matrix: { a: 1, b: 0.1, c: 0.2, d: 1, tx: 300, ty: 600 } }] }],
+    }, { pointerEvents });
+    timeline.enter();
+    const [editor] = controls();
+    const field = root.textfield_levelname;
+    const { Point, Mouse, MouseEvent, Multitouch } = runtime.builtins;
+    const move = pointerEvents ? 'pointermove' : 'mousemove';
+    const down = pointerEvents ? 'pointerdown' : 'mousedown';
+    const point = (x, y) => field.localToGlobal(new Point(x, y));
+    const options = position => ({ clientX: position.x, clientY: position.y });
+    dispatchCanvas(move, options(point(3, 3)));
+    editor.focus();
+    editor.setSelectionRange(1, 5, 'backward');
+
+    const moves = [];
+    let presses = 0;
+    runtime.stage.addEventListener(MouseEvent.MOUSE_MOVE, event => moves.push(event));
+    runtime.stage.addEventListener(MouseEvent.MOUSE_DOWN, () => { presses++; });
+    editor.dispatch(move, options(point(8, 8)));
+    const updated = point(13, 12);
+    editor.dispatch(move, { ...options(updated), buttons: 1, shiftKey: true });
+    expect(field.mouseX).toBeCloseTo(13, 8);
+    expect(field.mouseY).toBeCloseTo(12, 8);
+    expect(runtime.stage.mouseX).toBeCloseTo(updated.x, 8);
+    expect(runtime.stage.mouseY).toBeCloseTo(updated.y, 8);
+    expect(moves).toHaveLength(2);
+    expect(moves[1].target).toBe(field);
+    expect(moves[1].bubbles).toBe(true);
+    expect(moves[1].localX).toBeCloseTo(13, 8);
+    expect(moves[1].localY).toBeCloseTo(12, 8);
+    expect(moves[1].stageX).toBeCloseTo(updated.x, 8);
+    expect(moves[1].stageY).toBeCloseTo(updated.y, 8);
+    expect(moves[1].buttonDown).toBe(true);
+    expect(moves[1].shiftKey).toBe(true);
+
+    editor.dispatch(move, { ...options(point(21, 10)), isPrimary: false });
+    Multitouch.mapTouchToMouse = false;
+    editor.dispatch(move, { ...options(point(21, 10)), isPrimary: true, pointerType: 'touch' });
+    expect(field.mouseX).toBeCloseTo(13, 8);
+    const press = editor.dispatch(down, { ...options(point(15, 14)), button: 0, buttons: 1 });
+    expect(field.mouseX).toBeCloseTo(15, 8);
+    expect(field.mouseY).toBeCloseTo(14, 8);
+    expect(press.defaultPrevented).toBe(false);
+    expect(Mouse._isDown).toBe(false);
+    expect(moves).toHaveLength(2);
+    expect(presses).toBe(0);
+    expect(document.activeElement).toBe(editor);
+    expect([editor.selectionStart, editor.selectionEnd, editor.selectionDirection]).toEqual([1, 5, 'backward']);
+  });
+
+  it.each([true, false])('resizes the authored Nv2 text viewport in place and on Canvas with AVM1=%s', async avm1 => {
+    const { doc, diagnostics } = await parse(readFileSync('Swf/Nv2.swf'));
+    const { symbolTable } = decode(doc, diagnostics);
+    const selected = new SymbolTable();
+    const id = 1162;
+    selected.set(id, symbolTable.get(id));
+    const { characters } = buildDisplayList([], selected, diagnostics, { swfVersion: doc.header.version });
+    const { root, timeline, controls, document, ctx, draws, dispatchCanvas } = mountMovie(avm1, {
+      characters,
+      frames: [{ places: [{ characterId: id, depth: 2, name: 'textfield_levelname' }] }],
+    }, { pointerEvents: true });
+    timeline.enter();
+    const [editor] = controls();
+    const field = root.textfield_levelname;
+    expect([editor.style.width, editor.style.height]).toEqual(['360.95px', '15px']);
+    const transform = editor.style.transform;
+    editor.focus();
+    editor.setSelectionRange(1, 5, 'backward');
+    field.width = 120;
+    field.height = 33;
+    timeline.render();
+    expect([editor.style.width, editor.style.height, editor.style.transform]).toEqual(['120px', '33px', transform]);
+    expect(controls()[0] === editor).toBe(true);
+    expect(document.activeElement === editor).toBe(true);
+    expect([editor.selectionStart, editor.selectionEnd, editor.selectionDirection]).toEqual([1, 5, 'backward']);
+
+    const paintRects = [];
+    ctx.rect = (...values) => paintRects.push(values);
+    Object.assign(field, { type: 'dynamic', multiline: true, text: 'one\ntwo\nthree\nfour\nfive' });
+    timeline.render();
+    expect(paintRects).toContainEqual([0, 0, 120, 33]);
+    expect(controls()).toHaveLength(0);
+    if (avm1) {
+      expect(timeline.pickAvm1CanvasText(100, 25) === field).toBe(true);
+      expect(timeline.pickAvm1CanvasText(130, 5)).toBeNull();
+    } else {
+      dispatchCanvas('pointerdown', { clientX: 100, clientY: 25 });
+      expect(dispatchCanvas('wheel', { clientX: 100, clientY: 25, deltaY: 1, deltaMode: 1 }).defaultPrevented).toBe(true);
+      expect(field.scrollV).toBe(2);
+      dispatchCanvas('pointerdown', { clientX: 130, clientY: 5 });
+      expect(dispatchCanvas('wheel', { clientX: 130, clientY: 5, deltaY: 1, deltaMode: 1 }).defaultPrevented).toBe(false);
+    }
+
+    field.width = 0;
+    draws.length = 0;
+    timeline.render();
+    expect(draws).toEqual([]);
+    field.type = 'input';
+    timeline.render();
+    expect(controls()).toHaveLength(0);
+    field.width = 40;
+    timeline.render();
+    const [restored] = controls();
+    expect([restored.style.width, restored.style.height, restored.style.transform]).toEqual(['40px', '33px', transform]);
+  });
+
+  it.each([true, false])('uses live alignment on the authored Nv2 text field with AVM1=%s', async avm1 => {
+    const { doc, diagnostics } = await parse(readFileSync('Swf/Nv2.swf'));
+    const { symbolTable } = decode(doc, diagnostics);
+    const selected = new SymbolTable();
+    const id = 1162;
+    selected.set(id, symbolTable.get(id));
+    const { characters } = buildDisplayList([], selected, diagnostics, { swfVersion: doc.header.version });
+    const { root, timeline, controls, document, ctx } = mountMovie(avm1, {
+      characters,
+      frames: [{ places: [{ characterId: id, depth: 2, name: 'textfield_levelname' }] }],
+    });
+    timeline.enter();
+    const field = root.textfield_levelname;
+    Object.assign(field, { text: 'ABC', width: 120, height: 40 });
+    timeline.render();
+    const [editor] = controls();
+    expect(editor.style.textAlign).toBe('left');
+    editor.focus();
+    const applyAlign = align => field.setTextFormat(Object.assign(field.getTextFormat(), { align }));
+    applyAlign('center');
+    timeline.render();
+    expect(editor.style.textAlign).toBe('center');
+    expect(document.activeElement === editor).toBe(true);
+
+    const draws = [];
+    ctx.fillText = (text, x) => draws.push([text, x]);
+    field.type = 'dynamic';
+    timeline.render();
+    expect(draws.splice(0)).toEqual([['ABC', 51]]);
+    field.htmlText = '<p align="right">ABC</p>';
+    timeline.render();
+    expect(draws.splice(0)).toEqual([['ABC', 102]]);
+    field.defaultTextFormat = Object.assign(field.getTextFormat(), { align: null });
+    field.text = 'ABC';
+    timeline.render();
+    expect(draws).toEqual([['ABC', 0]]);
+  });
+
+  it.each([true, false])('applies live Nv2 paragraph spacing while retaining measured scrolling with AVM1=%s', async avm1 => {
+    const { doc, diagnostics } = await parse(readFileSync('Swf/Nv2.swf'));
+    const { symbolTable } = decode(doc, diagnostics);
+    const selected = new SymbolTable();
+    const id = 1162;
+    selected.set(id, symbolTable.get(id));
+    const { characters } = buildDisplayList([], selected, diagnostics, { swfVersion: doc.header.version });
+    const { root, timeline, controls, document, ctx } = mountMovie(avm1, {
+      characters,
+      frames: [{ places: [{ characterId: id, depth: 2, name: 'textfield_levelname' }] }],
+    });
+    timeline.enter();
+    const field = root.textfield_levelname;
+    Object.assign(field, { width: 120, height: 52 });
+    const [editor] = controls();
+    Object.assign(editor, { clientWidth: 118, scrollWidth: 154 });
+    editor.focus();
+    editor.setSelectionRange(1, 5, 'backward');
+    const scroll = avm1 ? 'hscroll' : 'scrollH';
+    const setSpacing = (leftMargin, rightMargin, indent) => {
+      field.setTextFormat(Object.assign(field.getTextFormat(), { leftMargin, rightMargin, indent }));
+    };
+    field[scroll] = 26;
+    timeline.render();
+    expect([field.maxScrollH, editor.scrollLeft]).toEqual([36, 26]);
+
+    setSpacing(12, 15, 7);
+    editor.scrollWidth = 181;
+    timeline.render();
+    expect([editor.style.paddingLeft, editor.style.paddingRight, editor.style.textIndent]).toEqual(['13px', '16px', '7px']);
+    expect([field.maxScrollH, field[scroll], editor.scrollLeft]).toEqual([63, 26, 26]);
+    field[scroll] = 1000;
+    timeline.render();
+    expect(editor.scrollLeft).toBe(63);
+
+    setSpacing(0, 0, 0);
+    editor.scrollWidth = 154;
+    timeline.render();
+    expect([editor.style.paddingLeft, editor.style.paddingRight, editor.style.textIndent]).toEqual(['1px', '1px', '0px']);
+    expect([field.maxScrollH, field[scroll], editor.scrollLeft]).toEqual([36, 36, 36]);
+    expect(controls()[0] === editor).toBe(true);
+    expect(document.activeElement === editor).toBe(true);
+    expect([editor.selectionStart, editor.selectionEnd, editor.selectionDirection]).toEqual([1, 5, 'backward']);
+
+    const draws = [];
+    ctx.fillText = (text, x) => draws.push([text, x]);
+    Object.assign(field, { type: 'dynamic', wordWrap: true, text: 'ABCDEFGHIJKLMNO' });
+    setSpacing(12, 15, 7);
+    timeline.render();
+    expect(draws).toEqual([['ABCDEFGHIJKLMN', 19], ['O', 12]]);
+  });
+
+  it.each([true, false])('uses the authored Nv2 border and live border color with AVM1=%s', async avm1 => {
+    const { doc, diagnostics } = await parse(readFileSync('Swf/Nv2.swf'));
+    const { symbolTable } = decode(doc, diagnostics);
+    const selected = new SymbolTable();
+    const id = 1162;
+    selected.set(id, symbolTable.get(id));
+    expect(selected.get(id).border).toBe(true);
+    const { characters } = buildDisplayList([], selected, diagnostics, { swfVersion: doc.header.version });
+    const { root, timeline, controls, document, ctx } = mountMovie(avm1, {
+      characters,
+      frames: [{ places: [{ characterId: id, depth: 2, name: 'textfield_levelname' }] }],
+    });
+    timeline.enter();
+    const field = root.textfield_levelname;
+    const [editor] = controls();
+    expect([field.border, field.borderColor, editor.style.border]).toEqual([true, 0, '1px solid #000000']);
+    editor.focus();
+    editor.setSelectionRange(1, 5, 'backward');
+    field.setTextFormat(Object.assign(field.getTextFormat(), { leftMargin: 5, rightMargin: 7 }));
+    timeline.render();
+    expect([editor.style.paddingLeft, editor.style.paddingRight]).toEqual(['6px', '8px']);
+
+    Object.assign(field, { border: false, borderColor: 0x445566 });
+    timeline.render();
+    expect([editor.style.border, editor.style.paddingLeft, editor.style.paddingRight]).toEqual(['none', '5px', '7px']);
+    field.border = true;
+    timeline.render();
+    expect([editor.style.border, editor.style.paddingLeft, editor.style.paddingRight]).toEqual(['1px solid #445566', '6px', '8px']);
+    expect(controls()[0] === editor).toBe(true);
+    expect(document.activeElement === editor).toBe(true);
+    expect([editor.selectionStart, editor.selectionEnd, editor.selectionDirection]).toEqual([1, 5, 'backward']);
+
+    const strokes = [];
+    editor.blur();
+    ctx.strokeRect = () => strokes.push(ctx.strokeStyle);
+    field.type = 'dynamic';
+    timeline.render();
+    expect(strokes.splice(0)).toEqual(['#445566']);
+    field.border = false;
+    timeline.render();
+    expect(strokes).toEqual([]);
+  });
+
+  it.each([true, false])('keeps live device fonts when an authored Nv2 field moves to Canvas with AVM1=%s', async avm1 => {
+    const { doc, diagnostics } = await parse(readFileSync('Swf/Nv2.swf'));
+    const { symbolTable } = decode(doc, diagnostics);
+    const selected = new SymbolTable();
+    const id = 1162;
+    const edit = symbolTable.get(id);
+    const font = symbolTable.get(edit.fontId);
+    selected.set(id, edit);
+    selected.set(edit.fontId, font);
+    const { characters } = buildDisplayList([], selected, diagnostics, { swfVersion: doc.header.version });
+    const { root, timeline, controls, ctx } = mountMovie(avm1, {
+      characters,
+      frames: [{ places: [{ characterId: id, depth: 2, name: 'textfield_levelname' }] }],
+    });
+    timeline.enter();
+    const field = root.textfield_levelname;
+    const applyFont = family => field.setTextFormat(Object.assign(field.getTextFormat(), { font: family }));
+    Object.assign(field, { embedFonts: false, text: 'ABC' });
+    applyFont('Courier New');
+    timeline.render();
+    expect(controls()[0].style.fontFamily).toBe('"Courier New", Arial, sans-serif');
+
+    const device = [], outlines = [];
+    ctx.fillText = text => device.push([text, ctx.font]);
+    ctx.fill = outline => outlines.push(outline);
+    field.type = 'dynamic';
+    timeline.render();
+    expect(device.splice(0)).toEqual([['ABC', '16px "Courier New"']]);
+
+    field.htmlText = '<font face="Georgia">ABC</font>';
+    timeline.render();
+    expect(device.splice(0)).toEqual([['ABC', '16px "Georgia"']]);
+    expect(outlines).toHaveLength(0);
+
+    field.text = 'ABC';
+    field.defaultTextFormat = Object.assign(field.getTextFormat(), { font: null });
+    timeline.render();
+    expect(device.splice(0)).toEqual([['ABC', `16px "${font.name}"`]]);
+    field.embedFonts = true;
+    timeline.render();
+    expect(device).toEqual([]);
+    expect(outlines).toHaveLength(3);
+  });
+
+  it('maps the original N editor device font to monospace in native and Canvas text', async () => {
+    const { doc, diagnostics } = await parse(readFileSync('flasharchive/N.swf'));
+    const { symbolTable } = decode(doc, diagnostics);
+    const selected = new SymbolTable();
+    for (const id of [591, 593]) {
+      const edit = symbolTable.get(id);
+      const font = symbolTable.get(edit.fontId);
+      expect(edit.useOutlines).toBe(false);
+      expect(font.name).toBe('_typewriter');
+      selected.set(id, edit);
+      selected.set(edit.fontId, font);
+    }
+    const { characters } = buildDisplayList([], selected, diagnostics, { swfVersion: doc.header.version });
+    const { root, timeline, controls, ctx } = mountMovie(true, {
+      characters,
+      frames: [{ places: [
+        { characterId: 591, depth: 1, name: 'editor' },
+        { characterId: 593, depth: 2, name: 'label' },
+      ] }],
+    });
+    timeline.enter();
+    const painted = [];
+    ctx.fillText = text => painted.push([text, ctx.font]);
+    timeline.render();
+    const [editor] = controls();
+    expect(root.editor.defaultTextFormat.font).toBe('_typewriter');
+    expect(editor.style.fontFamily).toBe('monospace');
+    expect(painted.splice(0)).toContainEqual([' demo data', '8px monospace']);
+
+    root.editor.defaultTextFormat.font = '_serif';
+    root.label.defaultTextFormat.font = '_sans';
+    timeline.render();
+    expect(controls()[0]).toBe(editor);
+    expect(editor.style.fontFamily).toBe('serif');
+    expect(painted).toContainEqual([' demo data', '8px sans-serif']);
+  });
+
+  it('preserves the original Boxhead 2Play username spacing in the native input', async () => {
+    const { doc, diagnostics } = await parse(readFileSync('Swf/boxhead_2play.swf'));
+    const { symbolTable } = decode(doc, diagnostics);
+    const textId = 373;
+    const edit = symbolTable.get(textId);
+    expect(edit).toMatchObject({ readOnly: false, html: true });
+    expect(edit.initialText).toContain('letterSpacing="-2.000000"');
+    const selected = new SymbolTable();
+    for (const id of [textId, edit.fontId]) selected.set(id, symbolTable.get(id));
+    const { characters } = buildDisplayList([], selected, diagnostics, { swfVersion: doc.header.version });
+    const { root, timeline, document, controls } = mountMovie(true, {
+      characters,
+      frames: [{ places: [{ characterId: textId, depth: 2, name: 'mUsername' }] }],
+    });
+    timeline.enter();
+    timeline.render();
+    const field = root.mUsername;
+    const [editor] = controls();
+    expect(editor.value).toBe('<ENTER NAME>');
+    expect(editor.style.letterSpacing).toBe('-2px');
+    editor.focus();
+    editor.setSelectionRange(1, 6, 'backward');
+
+    field.defaultTextFormat.letterSpacing = -3;
+    timeline.render();
+    expect(editor.style.letterSpacing).toBe('-2px');
+    field.htmlText = '<font letterSpacing="-2">&lt;ENTER</font> NAME&gt;';
+    timeline.render();
+    expect(editor.style.letterSpacing).toBe('-3px');
+    field.text = field.text;
+    timeline.render();
+    expect(editor.style.letterSpacing).toBe('-3px');
+    field.defaultTextFormat.letterSpacing = null;
+    timeline.render();
+    expect(editor.style.letterSpacing).toBe('');
+    expect(controls()[0]).toBe(editor);
+    expect(document.activeElement).toBe(editor);
+    expect([editor.selectionStart, editor.selectionEnd, editor.selectionDirection]).toEqual([1, 6, 'backward']);
+  });
+
+  it.each([
+    ['Swf/boxhead_2play.swf', 373, true, '<ENTER NAME>'],
+    ['flasharchive/Avalanche.swf', 95, false, 'Press Space to Continue'],
+  ])('applies authored kerning in the native and device Canvas paths for %s EditText %i', async (file, textId, kerning, label) => {
+    const { doc, diagnostics } = await parse(readFileSync(file));
+    const { symbolTable } = decode(doc, diagnostics);
+    const edit = symbolTable.get(textId);
+    expect(edit).toMatchObject({ readOnly: false, html: true });
+    expect(edit.initialText).toContain(`kerning="${kerning ? 1 : 0}"`);
+    const font = symbolTable.get(edit.fontId);
+    if (kerning) expect(font.layout.kerning).toContainEqual([78, 65, -280]);
+    const selected = new SymbolTable();
+    selected.set(textId, edit);
+    selected.set(edit.fontId, font);
+    const { characters } = buildDisplayList([], selected, diagnostics, { swfVersion: doc.header.version });
+    const { root, timeline, controls, ctx } = mountMovie(true, {
+      characters,
+      frames: [{ places: [{ characterId: textId, depth: 2, name: 'field' }] }],
+    });
+    timeline.enter();
+    timeline.render();
+    const field = root.field;
+    const [editor] = controls();
+    const authored = kerning ? 'normal' : 'none';
+    const replacement = kerning ? 'none' : 'normal';
+    expect(editor.value).toBe(label);
+    expect(editor.style.fontKerning).toBe(authored);
+
+    field.defaultTextFormat.kerning = !kerning;
+    timeline.render();
+    expect(editor.style.fontKerning).toBe(authored);
+    field.htmlText = `<font kerning="${kerning ? 1 : 0}">first</font> second`;
+    timeline.render();
+    expect(editor.style.fontKerning).toBe(replacement);
+    field.htmlText = edit.initialText;
+    field.type = 'dynamic';
+    field.embedFonts = false;
+
+    ctx.fontKerning = 'auto';
+    ctx.letterSpacing = '0px';
+    const measured = [], painted = [];
+    ctx.measureText = text => {
+      if (text === label) measured.push(ctx.fontKerning);
+      return { width: text.length * 6 };
+    };
+    ctx.fillText = text => painted.push([text, ctx.fontKerning]);
+    function expectCanvasMode(mode) {
+      measured.length = painted.length = 0;
+      timeline.render();
+      expect(measured).toContain(mode);
+      expect(painted).toContainEqual([label, mode]);
+    }
+    expectCanvasMode(authored);
+    field.text = field.text;
+    expectCanvasMode(replacement);
+    field.defaultTextFormat.kerning = null;
+    expectCanvasMode('auto');
+    field.type = 'input';
+    timeline.render();
+    expect(controls()[0].style.fontKerning).toBe('');
+  });
+
+  it.each([
+    ['Swf/plazma-burst-2.swf', 1107, false, 1, 'pixel', -104, 400],
+    ['Swf/raze-3.swf', 3091, false, 2, 'subpixel', -200, 400],
+    ['Swf/boxhead_2play.swf', 373, true, 2, 'subpixel', 0, 0],
+  ])('exposes authored CSMTextSettings from %s EditText %i before paint', async (file, textId, avm1, gridFit, gridFitType, thickness, sharpness) => {
+    const { doc, diagnostics } = await parse(readFileSync(file));
+    const { symbolTable } = decode(doc, diagnostics);
+    const edit = symbolTable.get(textId);
+    expect(edit.csmTextSettings).toEqual({ useFlashType: 1, gridFit, thickness, sharpness });
+    const selected = new SymbolTable();
+    selected.set(textId, edit);
+    selected.set(edit.fontId, symbolTable.get(edit.fontId));
+    const { characters } = buildDisplayList([], selected, diagnostics, { swfVersion: doc.header.version });
+    const { root, timeline, runtime } = mountMovie(avm1, {
+      characters,
+      frames: [{ places: [{ characterId: textId, depth: 2, name: 'field' }] }],
+    });
+    timeline.enter();
+    const field = root.field;
+    const { AntiAliasType, GridFitType } = runtime.packages.text;
+    expect(AntiAliasType).toEqual({ NORMAL: 'normal', ADVANCED: 'advanced' });
+    expect(GridFitType).toEqual({ NONE: 'none', PIXEL: 'pixel', SUBPIXEL: 'subpixel' });
+    expect(field).toMatchObject({ antiAliasType: AntiAliasType.ADVANCED, gridFitType, thickness, sharpness });
+    expect(new runtime.builtins.TextField()).toMatchObject({
+      antiAliasType: AntiAliasType.NORMAL, gridFitType: GridFitType.PIXEL, thickness: 0, sharpness: 0,
+    });
+
+    const edits = { antiAliasType: AntiAliasType.NORMAL, gridFitType: GridFitType.NONE, thickness: 10, sharpness: -20 };
+    Object.assign(field, edits);
+    timeline.render();
+    expect(field).toMatchObject(edits);
+    expect(edit.csmTextSettings).toEqual({ useFlashType: 1, gridFit, thickness, sharpness });
+  });
+
+  it.each([true, false])('fits the authored Nv2 news ticker from its left edge with AVM1=%s', async avm1 => {
+    const { doc, diagnostics } = await parse(readFileSync('Swf/Nv2.swf'));
+    const { symbolTable } = decode(doc, diagnostics);
+    const selected = new SymbolTable();
+    const id = 899;
+    const edit = symbolTable.get(id);
+    expect(edit).toMatchObject({ autoSize: false, wordWrap: false, readOnly: true });
+    selected.set(id, edit);
+    selected.set(edit.fontId, symbolTable.get(edit.fontId));
+    const { characters } = buildDisplayList([], selected, diagnostics, { swfVersion: doc.header.version });
+    const { root, timeline, runtime, ctx } = mountMovie(avm1, {
+      characters,
+      frames: [{ places: [{ characterId: id, depth: 1, name: 'textfield' }] }],
+    });
+    timeline.enter();
+    const field = root.textfield;
+    const clips = [];
+    ctx.rect = (...bounds) => clips.push(bounds);
+    expect([field.width, field.height]).toEqual([10, 36]);
+
+    // NewsTicker applies LEFT before assigning the item description.
+    Object.assign(field, { autoSize: runtime.builtins.TextFieldAutoSize.LEFT, text: 'New levels are available', selectable: false });
+    const longWidth = field.width;
+    expect(longWidth).toBeGreaterThan(10);
+    expect(longWidth).toBe(field.textWidth);
+    expect(field.height).toBe(field.textHeight);
+    timeline.render();
+    expect(clips.splice(0)).toContainEqual([0, 0, longWidth, field.height]);
+    expect(field.x).toBe(0);
+
+    field.text = 'Next';
+    const shortWidth = field.width;
+    expect(shortWidth).toBeLessThan(longWidth);
+    expect(shortWidth).toBe(field.textWidth);
+    timeline.render();
+    expect(clips.splice(0)).toContainEqual([0, 0, shortWidth, field.height]);
+
+    field.autoSize = runtime.builtins.TextFieldAutoSize.NONE;
+    expect([field.width, field.height]).toEqual([10, 36]);
+    timeline.render();
+    expect(clips).toContainEqual([0, 0, 10, 36]);
+  });
+
+  it('grows the authored Raze 3 changelog height while keeping its wrapping width', async () => {
+    const { doc, diagnostics } = await parse(readFileSync('Swf/raze-3.swf'));
+    const { symbolTable } = decode(doc, diagnostics);
+    const selected = new SymbolTable();
+    const id = 3597;
+    const edit = symbolTable.get(id);
+    expect(edit).toMatchObject({ autoSize: false, wordWrap: true, readOnly: true });
+    selected.set(id, edit);
+    selected.set(edit.fontId, symbolTable.get(edit.fontId));
+    const { characters } = buildDisplayList([], selected, diagnostics, { swfVersion: doc.header.version });
+    const { root, timeline, runtime, ctx } = mountMovie(false, {
+      characters,
+      frames: [{ places: [{ characterId: id, depth: 1, name: 'txt_versiontext' }] }],
+    });
+    timeline.enter();
+    const field = root.txt_versiontext;
+    const original = [field.width, field.height];
+    const { LEFT, NONE } = runtime.builtins.TextFieldAutoSize;
+    expect(field.autoSize).toBe(NONE);
+    expect(original).toEqual([687.95, 51.2]);
+
+    // The title enables LEFT before it assigns the version history.
+    field.autoSize = LEFT;
+    field.text = 'v1.0\n- Game is released!\n\nv1.1\n- Lower default graphics\n- Added premium content status';
+    const fittedHeight = field.height;
+    expect(field.width).toBe(original[0]);
+    expect(fittedHeight).toBeGreaterThan(original[1]);
+    expect(fittedHeight).toBe(field.textHeight);
+    expect(field.maxScrollV).toBe(1);
+
+    const clips = [];
+    ctx.rect = (...bounds) => clips.push(bounds);
+    timeline.render();
+    expect(clips.splice(0)).toContainEqual([0, 0, original[0], fittedHeight]);
+    field.width = 100;
+    expect(field.height).toBeGreaterThan(fittedHeight);
+    const narrowerHeight = field.height;
+    timeline.render();
+    expect(clips.splice(0)).toContainEqual([0, 0, 100, narrowerHeight]);
+
+    field.text = 'v1.0';
+    expect(field.height).toBeLessThan(narrowerHeight);
+    timeline.render();
+    expect(clips.splice(0)).toContainEqual([0, 0, 100, field.height]);
+
+    field.autoSize = NONE;
+    expect([field.width, field.height]).toEqual([100, original[1]]);
+    timeline.render();
+    expect(clips).toContainEqual([0, 0, 100, original[1]]);
+  });
+
+  it('sizes the authored Nv2 DynamicPrompt around its original center', async () => {
+    const { doc, diagnostics } = await parse(readFileSync('Swf/Nv2.swf'));
+    const { symbolTable } = decode(doc, diagnostics);
+    const selected = new SymbolTable();
+    const edit = symbolTable.get(490);
+    expect(edit).toMatchObject({ autoSize: false, wordWrap: false, readOnly: true });
+    for (const id of [492, 491, 490, edit.fontId]) selected.set(id, symbolTable.get(id));
+    const { characters } = buildDisplayList([], selected, diagnostics, { swfVersion: doc.header.version });
+    const { root, timeline, runtime, ctx, pressTab } = mountMovie(false, {
+      characters,
+      frames: [{ places: [{ depth: 1, characterId: 492, name: 'prompt' }] }],
+    }, { keyboardEvents: true });
+    timeline.enter();
+    const field = root.prompt.message.field;
+    const clips = [];
+    ctx.rect = (x, y, width, height) => {
+      const transform = ctx.getTransform();
+      clips.push({ width, height, left: transform.e, top: transform.f, center: transform.e + width * transform.a / 2 });
+    };
+    timeline.render();
+    const originalClip = clips.pop();
+    const original = [field.width, field.height, field.x];
+    expect(original[0]).toBe(10.2);
+
+    // DynamicPromptMediator sets CENTER, writes the message, and reads its width to size the backdrop.
+    field.autoSize = runtime.builtins.TextFieldAutoSize.CENTER;
+    field.text = 'publishing level';
+    const longWidth = field.width;
+    expect(longWidth).toBeGreaterThan(original[0]);
+    expect(longWidth).toBe(field.textWidth);
+    timeline.render();
+    const expanded = clips.pop();
+    expect(expanded.width).toBe(longWidth);
+    expect(expanded.left).toBeLessThan(originalClip.left);
+    expect(expanded.center).toBeCloseTo(originalClip.center);
+    expect(field.x).toBe(original[2]);
+
+    const paintedOrigin = field.globalToLocal({ x: expanded.left, y: expanded.top });
+    const local = field.getBounds(field);
+    expect(local.x).toBeCloseTo(paintedOrigin.x);
+    expect(local.y).toBeCloseTo(paintedOrigin.y);
+    expect(local.width).toBeCloseTo(expanded.width);
+    expect(local.height).toBeCloseTo(expanded.height);
+    const firstCharacter = field.getCharBoundaries(0);
+    expect(firstCharacter.x).toBeCloseTo(local.x);
+    expect(field.getCharIndexAtPoint(firstCharacter.x + firstCharacter.width / 2,
+      firstCharacter.y + firstCharacter.height / 2)).toBe(0);
+    const { stage } = runtime;
+    const stageRect = field.getRect(stage);
+    expect(stageRect.x).toBeCloseTo(expanded.left);
+    expect(stageRect.y).toBeCloseTo(expanded.top);
+    expect(stageRect.width).toBeCloseTo(expanded.width);
+    expect(stageRect.height).toBeCloseTo(expanded.height);
+    expect(field.hitTestPoint(expanded.left + 1, expanded.top + 1)).toBe(true);
+    expect(field.hitTestPoint(expanded.left - 1, expanded.top + 1)).toBe(false);
+
+    const nearby = root.addChild(new runtime.builtins.TextField());
+    Object.assign(nearby, { x: expanded.left - 10, y: expanded.top, width: 5, height: 5, tabEnabled: true });
+    field.tabEnabled = true;
+    expect(field.hitTestObject(nearby)).toBe(false);
+    expect(pressTab()).toBe(true);
+    expect(stage.focus === nearby).toBe(true);
+    expect(pressTab()).toBe(true);
+    expect(stage.focus === field).toBe(true);
+    root.removeChild(nearby);
+
+    field.text = 'saved';
+    expect(field.width).toBeLessThan(longWidth);
+    timeline.render();
+    const shrunk = clips.pop();
+    expect(shrunk.width).toBe(field.width);
+    expect(shrunk.left).toBeGreaterThan(expanded.left);
+    expect(shrunk.center).toBeCloseTo(originalClip.center);
+
+    field.autoSize = runtime.builtins.TextFieldAutoSize.NONE;
+    expect([field.width, field.height, field.x]).toEqual(original);
+    timeline.render();
+    expect(clips.pop()).toEqual(originalClip);
+  });
+
+  it('uses the offset of the original N v2 credits field for local character queries', async () => {
+    const { doc, diagnostics } = await parse(readFileSync('Swf/Nv2.swf'));
+    const { symbolTable } = decode(doc, diagnostics);
+    const textId = 71;
+    const edit = symbolTable.get(textId);
+    const selected = new SymbolTable();
+    for (const id of [textId, edit.fontId]) selected.set(id, symbolTable.get(id));
+    const { characters } = buildDisplayList([], selected, diagnostics, { swfVersion: doc.header.version });
+    const matrix = { a: 1, b: 0, c: 0, d: 1, tx: 400, ty: 300 };
+    const { root, timeline, ctx } = mountMovie(false, {
+      characters,
+      frames: [{ places: [{ depth: 1, name: 'credits', characterId: textId, matrix }] }],
+    });
+    timeline.enter();
+    const field = root.credits;
+    const paintedGlyphs = [];
+    ctx.fill = () => {
+      const { e, f } = ctx.getTransform();
+      paintedGlyphs.push(field.globalToLocal({ x: e, y: f }));
+    };
+    timeline.render();
+
+    const bounds = field.getBounds(field);
+    expect(bounds.x).toBe(59.9);
+    expect(bounds.y).toBe(-2);
+    const line = field.getLineMetrics(0);
+    const glyph = field.getCharBoundaries(0);
+    const firstPaint = paintedGlyphs[0];
+    expect(line.x).toBeCloseTo(firstPaint.x);
+    expect(glyph.x).toBeCloseTo(firstPaint.x);
+    expect(glyph.y).toBeCloseTo(firstPaint.y - line.ascent);
+    expect(field.getCharIndexAtPoint(firstPaint.x + glyph.width / 2,
+      firstPaint.y - line.ascent + glyph.height / 2)).toBe(0);
+    expect(field.getLineIndexAtPoint(bounds.x + 1, bounds.y + 0.5)).toBe(0);
+    expect(field.getLineIndexAtPoint(bounds.x - 1, bounds.y + 0.5)).toBe(-1);
+  });
+
+  it('keeps authored hero-list formatting when Plazma Burst 2 applies a size-only TextFormat', async () => {
+    const { doc, diagnostics } = await parse(readFileSync('Swf/plazma-burst-2.swf'));
+    const { symbolTable } = decode(doc, diagnostics);
+    const selected = new SymbolTable();
+    for (const id of [1100, 1085, 1086, symbolTable.get(1085).fontId]) selected.set(id, symbolTable.get(id));
+    const { characters } = buildDisplayList([], selected, diagnostics, { swfVersion: doc.header.version });
+    const { root, timeline, runtime } = mountMovie(false, {
+      characters,
+      frames: [{ places: [{ depth: 1, characterId: 1100, name: 'hero' }] }],
+    });
+    timeline.enter();
+    const { f1, f2 } = root.hero;
+    const { TextFormat } = runtime.builtins;
+    const sizeOnly = new TextFormat();
+    sizeOnly.size = 10;
+    expect(f1.getTextFormat()).toMatchObject({ font: 'DejaVu Sans Mono', align: 'left', leading: 2 });
+    expect(f2.getTextFormat()).toMatchObject({ font: 'DejaVu Sans Mono', align: 'center', leading: 2 });
+
+    // The original hero list clears the labels and reuses one size-only TextFormat.
+    f1.text = f2.text = '';
+    f1.setTextFormat(sizeOnly);
+    f2.setTextFormat(sizeOnly);
+    expect(f1.getTextFormat()).toMatchObject({ size: 10, font: 'DejaVu Sans Mono', align: 'left', leading: 2 });
+    expect(f2.getTextFormat()).toMatchObject({ size: 10, font: 'DejaVu Sans Mono', align: 'center', leading: 2 });
+    expect(sizeOnly).toMatchObject({ size: 10, font: null, align: null, leading: null });
+
+    const initial = new TextFormat();
+    Object.assign(initial, { bold: true, color: 0xffffff });
+    f1.setTextFormat(initial);
+    const override = new TextFormat();
+    Object.assign(override, { align: 'right', leading: 0, bold: false, color: 0 });
+    f1.setTextFormat(override);
+    expect(f1.getTextFormat()).toMatchObject({ size: 10, font: 'DejaVu Sans Mono', align: 'right', leading: 0, bold: false, color: 0 });
+    expect(f2.getTextFormat()).toMatchObject({ align: 'center', leading: 2, bold: null, color: null });
+
+    f1.defaultTextFormat = new TextFormat();
+    expect(f1.getTextFormat()).toMatchObject({ size: null, font: null, align: null, leading: null });
+  });
+
   it('switches the focused Nv2 password field to a masked input using its live mode', async () => {
     const { doc, diagnostics } = await parse(readFileSync('Swf/Nv2.swf'));
     const { symbolTable } = decode(doc, diagnostics);
@@ -230,6 +1084,135 @@ describe('programmatic editable text overlays', () => {
     const pastedBreak = password.dispatch('beforeinput', { inputType: 'insertFromPaste', data: '\r\n' });
     expect(pastedBreak.defaultPrevented).toBe(true);
     expect(field.text).toBe('sample');
+  });
+
+  it('shows both original Avalanche instruction lines and keeps single-line input rules', async () => {
+    const { doc, diagnostics } = await parse(readFileSync('flasharchive/Avalanche.swf'));
+    const { symbolTable } = decode(doc, diagnostics);
+    const id = 96;
+    const edit = symbolTable.get(id);
+    expect(edit).toMatchObject({ readOnly: false, multiline: false, wordWrap: false });
+    const first = 'Move: Left/Right';
+    const second = 'Jump/Wall Jump: Up';
+    expect(edit.initialText).toBe(first + '\r' + second);
+    const selected = new SymbolTable();
+    selected.set(id, edit);
+    selected.set(edit.fontId, symbolTable.get(edit.fontId));
+    const { characters } = buildDisplayList([], selected, diagnostics, { swfVersion: doc.header.version });
+    const { root, timeline, document, controls } = mountMovie(true, {
+      characters,
+      frames: [{ places: [{ characterId: id, depth: 1, name: 'instructions' }] }],
+    });
+    timeline.enter();
+    const model = root.instructions;
+    const [editor] = controls();
+    const instructions = first + '\n' + second;
+    expect(model.multiline).toBe(false);
+    expect(editor.tag).toBe('textarea');
+    expect(editor.wrap).toBe('off');
+    expect(editor.style.whiteSpace).toBe('pre');
+    expect(editor.value).toBe(instructions);
+
+    const transform = () => editor.style.transform.slice(7, -1).split(',').map(Number);
+    const [a, b, c, d, x, y] = transform();
+    root._x = 30;
+    root._y = 15;
+    root._xscale = 150;
+    root._yscale = 200;
+    timeline.render();
+    expect(controls()[0]).toBe(editor);
+    expect(transform()).toEqual([a * 1.5, b * 2, c * 1.5, d * 2, x * 1.5 + 30, y * 2 + 15]);
+
+    editor.focus();
+    editor.setSelectionRange(instructions.length, instructions.length);
+    expect(editor.dispatch('beforeinput', { inputType: 'insertLineBreak' }).defaultPrevented).toBe(true);
+    expect(model.text).toBe(instructions);
+    const paste = editor.dispatch('beforeinput', { inputType: 'insertFromPaste', data: '!\r\nOK' });
+    expect(paste.defaultPrevented).toBe(true);
+    timeline.render();
+    expect(controls()[0]).toBe(editor);
+    expect(document.activeElement).toBe(editor);
+    expect(model.text).toBe(instructions + '!OK');
+    expect(editor.value).toBe(model.text);
+    expect(editor.selectionStart).toBe(model.text.length);
+  });
+
+  it.each([true, false])('samples the original Avalanche text field through its AVM1 camera with pointer events=%s', async pointerEvents => {
+    const { doc, diagnostics } = await parse(readFileSync('flasharchive/Avalanche.swf'));
+    const { symbolTable, tags } = decode(doc, diagnostics);
+    const id = 96;
+    const selected = new SymbolTable();
+    for (const characterId of [id, symbolTable.get(id).fontId, 107, 112]) {
+      selected.set(characterId, symbolTable.get(characterId));
+    }
+    const { frames, characters } = buildDisplayList(tags, selected, diagnostics, { swfVersion: doc.header.version });
+    const camera = frames[6].places.find(place => place.characterId === 112);
+    const { root, timeline, controls, dispatchCanvas, document, runtime, member, getProperty } = mountMovie(true, {
+      characters, frames: [{ places: [camera] }],
+    }, { pointerEvents });
+    timeline.enter();
+    root._x = 20;
+    root._y = 70;
+    root._xscale = 90;
+    root._yscale = 115;
+    timeline.render();
+
+    const editor = controls().find(control => control.value.includes('Jump/Wall Jump'));
+    const field = editor._swoofTextField;
+    expect(field._swoofCharacterId).toBe(id);
+    expect(field.parent._swoofCharacterId).toBe(107);
+    expect(field.parent.parent).toBe(root.vcam);
+    const [a, b, c, d, tx, ty] = editor.style.transform.slice(7, -1).split(',').map(Number);
+    const { x, y } = characters[id].bounds;
+    const { Point, Matrix } = runtime.builtins;
+    const local = new Point(x + 5, y + 5);
+    const stage = new Point((a + c) * 5 + tx, (b + d) * 5 + ty);
+    function expectPoint(actual, expected) {
+      expect(actual).toBeInstanceOf(Point);
+      expect(actual.x).toBeCloseTo(expected.x, 8);
+      expect(actual.y).toBeCloseTo(expected.y, 8);
+    }
+    const moveEvent = pointerEvents ? 'pointermove' : 'mousemove';
+    dispatchCanvas(moveEvent, { clientX: stage.x, clientY: stage.y });
+    expectPoint(field.localToGlobal(local), stage);
+    expectPoint(field.globalToLocal(stage), local);
+    expect(member(field, '_xmouse')).toBeCloseTo(local.x, 8);
+    expect(member(field, '_ymouse')).toBeCloseTo(local.y, 8);
+    expect(getProperty(field, 20)).toBeCloseTo(local.x, 8);
+    expect(getProperty(field, 21)).toBeCloseTo(local.y, 8);
+
+    editor.focus();
+    editor.setSelectionRange(0, 3);
+    let broadcasts = 0;
+    root.onMouseMove = () => { broadcasts++; };
+    root.onMouseDown = () => { broadcasts++; };
+    const editorPoint = new Point(stage.x + a * 10 + c * 5, stage.y + b * 10 + d * 5);
+    editor.dispatch(moveEvent, { clientX: editorPoint.x, clientY: editorPoint.y });
+    expect(member(field, '_xmouse')).toBeCloseTo(local.x + 10, 8);
+    expect(member(field, '_ymouse')).toBeCloseTo(local.y + 5, 8);
+    const rootPoint = root.globalToLocal({ x: editorPoint.x, y: editorPoint.y });
+    expect(member(root, '_xmouse')).toBeCloseTo(rootPoint.x, 8);
+    expect(member(root, '_ymouse')).toBeCloseTo(rootPoint.y, 8);
+
+    editor.dispatch(moveEvent, { isPrimary: false, clientX: stage.x, clientY: stage.y });
+    expect(member(field, '_xmouse')).toBeCloseTo(local.x + 10, 8);
+    const down = editor.dispatch(pointerEvents ? 'pointerdown' : 'mousedown', {
+      button: 0, clientX: stage.x, clientY: stage.y,
+    });
+    expect(down.defaultPrevented).toBe(false);
+    expect(member(field, '_xmouse')).toBeCloseTo(local.x, 8);
+    expect(member(field, '_ymouse')).toBeCloseTo(local.y, 8);
+    expect(broadcasts).toBe(0);
+    expect(document.activeElement).toBe(editor);
+    expect([editor.selectionStart, editor.selectionEnd]).toEqual([0, 3]);
+
+    const created = root.vcam.createTextField('created', 100, 2, 3, 20, 20);
+    const skew = new Matrix(1, 0.3, 0.4, 1.2, 2, 3);
+    created.transform.matrix = skew;
+    const expected = root.vcam.localToGlobal(skew.transformPoint(local));
+    expectPoint(created.localToGlobal(local), expected);
+    expectPoint(created.globalToLocal(expected), local);
+    expectPoint(local, new Point(x + 5, y + 5));
   });
 
   it.each([true, false])('accepts line breaks after switching a Plazma Burst 2 input to multiline with AVM1=%s', async avm1 => {
@@ -506,6 +1489,92 @@ describe('programmatic editable text overlays', () => {
     expect(multiline.style.lineHeight).toBe(height + 'px');
     expect(singleLine.style.lineHeight || '').toBe('');
     expect(multiline.style.height).toBe(info.bounds.h + 'px');
+  });
+
+  it.each([true, false])('applies live Raze 3 text leading to native and Canvas rows with AVM1=%s', async avm1 => {
+    const { doc, diagnostics } = await parse(readFileSync('Swf/raze-3.swf'));
+    const { symbolTable } = decode(doc, diagnostics);
+    const selected = new SymbolTable();
+    const id = 3668;
+    selected.set(id, symbolTable.get(id));
+    const { characters } = buildDisplayList([], selected, diagnostics, { swfVersion: doc.header.version });
+    const { root, timeline, controls, document, ctx } = mountMovie(avm1, {
+      characters,
+      frames: [{ places: [{ characterId: id, depth: 1, name: 'txt_inputname' }] }],
+    });
+    timeline.enter();
+    const field = root.txt_inputname;
+    Object.assign(field, { text: 'one\ntwo\nthree', width: 120, height: 25 });
+    timeline.render();
+    const [textarea] = controls();
+    expect(textarea.style.lineHeight).toBe('15.25px');
+    textarea.focus();
+    textarea.setSelectionRange(1, 5, 'backward');
+    const applyLeading = leading => field.setTextFormat(Object.assign(field.getTextFormat(), { leading }));
+
+    applyLeading(8);
+    Object.assign(textarea, { clientHeight: 25, scrollHeight: 76 });
+    timeline.render();
+    expect(textarea.style.lineHeight).toBe('25.25px');
+    const scroll = avm1 ? 'scroll' : 'scrollV';
+    field[scroll] = 2;
+    timeline.render();
+    expect(textarea.scrollTop).toBe(25.25);
+
+    applyLeading(0);
+    textarea.scrollHeight = 52;
+    timeline.render();
+    expect(textarea.style.lineHeight).toBe('17.25px');
+    expect([field[scroll], textarea.scrollTop]).toEqual([2, 17.25]);
+    expect(controls()[0] === textarea).toBe(true);
+    expect(document.activeElement === textarea).toBe(true);
+    expect([textarea.selectionStart, textarea.selectionEnd, textarea.selectionDirection]).toEqual([1, 5, 'backward']);
+
+    const rows = [];
+    ctx.fillText = (text, x, y) => rows.push([text, y]);
+    Object.assign(field, { type: 'dynamic', height: 100 });
+    applyLeading(8);
+    timeline.render();
+    expect(rows.splice(0)).toEqual([['one', 0], ['two', 26], ['three', 52]]);
+    applyLeading(0);
+    timeline.render();
+    expect(rows).toEqual([['one', 0], ['two', 18], ['three', 36]]);
+  });
+
+  it.each([true, false])('keeps live textColor on the authored Plazma Burst 2 nickname field with AVM1=%s', async avm1 => {
+    const { doc, diagnostics } = await parse(readFileSync('Swf/plazma-burst-2.swf'));
+    const { symbolTable } = decode(doc, diagnostics);
+    const selected = new SymbolTable();
+    const id = 1151;
+    selected.set(id, symbolTable.get(id));
+    const { characters } = buildDisplayList([], selected, diagnostics, { swfVersion: doc.header.version });
+    const { root, timeline, controls, document, ctx } = mountMovie(avm1, {
+      characters,
+      frames: [{ places: [{ characterId: id, depth: 1, name: 'nickname' }] }],
+    });
+    timeline.enter();
+    const field = root.nickname;
+    field.text = 'Coder';
+    timeline.render();
+    const [editor] = controls();
+    expect(editor.style.color).toBe('rgba(255,255,255,1)');
+    editor.focus();
+    editor.setSelectionRange(1, 4, 'backward');
+    field.textColor = 0;
+    timeline.render();
+    expect(editor.style.color).toBe('#000000');
+    field.textColor = 0x445566;
+    timeline.render();
+    expect(editor.style.color).toBe('#445566');
+    expect(controls()[0] === editor).toBe(true);
+    expect(document.activeElement === editor).toBe(true);
+    expect([editor.selectionStart, editor.selectionEnd, editor.selectionDirection]).toEqual([1, 4, 'backward']);
+
+    const paints = [];
+    ctx.fillText = text => paints.push([text, ctx.fillStyle]);
+    field.type = 'dynamic';
+    timeline.render();
+    expect(paints).toEqual([['Coder', '#445566']]);
   });
 
   it('applies authored horizontal margins within a Plazma Burst 2 native input’s bounds', async () => {

@@ -27,7 +27,7 @@ function createCanvas() {
   return canvas;
 }
 
-it('binds the QWOP document view before its constructor runs and advances physics with keyboard input', async () => {
+it('starts QWOP from empty Stage space and advances physics with keyboard input', async () => {
   const fixture = 'flasharchive/QWOP.swf';
   const { doc, diagnostics } = await parse(new Uint8Array(readFileSync(fixture)));
   const { tags, symbolTable } = decode(doc, diagnostics);
@@ -76,13 +76,19 @@ it('binds the QWOP document view before its constructor runs and advances physic
 
     timeline.tick();
     timeline.tick();
+    const point = { x: 522, y: 2 };
+    expect(timeline.pickAuthoredPointer(point.x, point.y, false)).toBeFalsy();
+    expect(sandbox.__swoof_swflib.canvasPointerTargetAt(point.x, point.y)).toBeFalsy();
+    const clickTargets = [];
+    main.stage.addEventListener('click', event => clickTargets.push(event.target));
     for (const [type, buttons] of [['pointerdown', 1], ['pointerup', 0]]) {
-      const event = { clientX: 320, clientY: 215, button: 0, buttons, pointerId: 1,
+      const event = { clientX: point.x, clientY: point.y, button: 0, buttons, pointerId: 1,
         pointerType: 'mouse', isPrimary: true, target: stage, preventDefault() {} };
       for (const fn of stage.listeners[type] ?? []) fn(event);
       for (const fn of windowListeners[type] ?? []) fn(event);
     }
     expect(main.GotFocus).toBe(true);
+    expect(clickTargets).toEqual([main.stage]);
     expect(main.Intro_mc.parent).toBeNull();
     expect(world.paused).toBe(false);
 

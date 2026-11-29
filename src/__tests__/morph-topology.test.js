@@ -1,12 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'fs';
+import { runInNewContext } from 'node:vm';
 import * as acorn from 'acorn';
 import { alignMorphDraws, decodeMorphShape } from '../decoder/shape-decoder.js';
 import { parse } from '../parser/swf-parser.js';
-import { decode } from '../decoder/tag-decoder.js';
+import { decode, decodeTag } from '../decoder/tag-decoder.js';
+import { TAG } from '../decoder/tag-types.js';
+import { SymbolTable } from '../decoder/symbol-table.js';
 import { buildDisplayList } from '../transpiler/timeline/display-list.js';
+import { AVM1_RUNTIME_STUB, SWFLIB_SOURCE } from '../runtime/index.js';
 import { hitTestAvm1ShapeGeometry } from '../runtime/avm1-runtime.js';
-import { generateTimelineEngine, hitTestButtonGeometry, morphDrawsFor } from '../transpiler/timeline/timeline-codegen.js';
+import { generateTimelineEngine, hitTestButtonGeometry, morphBoundsFor, morphDrawsFor } from '../transpiler/timeline/timeline-codegen.js';
 
 const signature = (path) => path.map((command) => [command[0], command.length]);
 
@@ -119,6 +123,88 @@ describe('morph contour alignment', () => {
 
 describe('live morph geometry', () => {
   const rectangle = (x, width) => [['M', x, 0], ['L', x + width, 0], ['L', x + width, 10], ['L', x, 10], ['Z']];
+
+  it.each([
+    {
+      file: 'flasharchive/Super Mario 63.swf', sprite: 6420, morph: 6417, avm1: true,
+      startFrame: 5, finishFrame: 64, originalWidth: 53, widthAtFinish: 671.4751916, point: [250, -8],
+      hitsAtStart: false,
+    },
+    {
+      file: 'Swf/age-of-war.swf', sprite: 69, morph: 63, avm1: true,
+      startFrame: 383, finishFrame: 606, originalWidth: 55.55, widthAtFinish: 27.8, point: [20, 0],
+      hitsAtStart: true,
+    },
+    {
+      file: 'Swf/plazma-burst-2.swf', sprite: 932, morph: 931, avm1: false,
+      startFrame: 1, finishFrame: 26, originalWidth: 332, widthAtFinish: 195.4602884, point: [120, 0],
+      hitsAtStart: true,
+    },
+  ])('uses live bounds and bounds hits for $file morph $morph', async ({
+    file, sprite, morph, avm1, startFrame, finishFrame, originalWidth, widthAtFinish, point, hitsAtStart,
+  }) => {
+    const { doc, diagnostics } = await parse(readFileSync(file));
+    const symbols = new SymbolTable();
+    for (const raw of doc.tags) {
+      const id = raw.data[0] | (raw.data[1] << 8);
+      if ((id === sprite && raw.code === TAG.DefineSprite) ||
+          (id === morph && [TAG.DefineMorphShape, TAG.DefineMorphShape2].includes(raw.code))) {
+        symbols.set(id, decodeTag(raw, doc, diagnostics));
+      }
+    }
+    const { characters } = buildDisplayList([], symbols, diagnostics);
+    const decoded = decodeMorphShape(symbols.get(morph).rawData, symbols.get(morph).version);
+    expect(characters[morph].morph.endBounds).toEqual({
+      x: decoded.endBounds.xMin / 20, y: decoded.endBounds.yMin / 20,
+      w: (decoded.endBounds.xMax - decoded.endBounds.xMin) / 20,
+      h: (decoded.endBounds.yMax - decoded.endBounds.yMin) / 20,
+    });
+    const engine = generateTimelineEngine({
+      frames: [{ places: [{ depth: 1, characterId: sprite, name: 'artwork' }] }], characters,
+    }, { frameCount: 1 });
+    const context = { requestAnimationFrame: () => 1, ctx: null, loaded: {} };
+    context.window = context;
+    const clip = runInNewContext(`
+      ${SWFLIB_SOURCE}
+      ${engine}
+      ${avm1 ? AVM1_RUNTIME_STUB : 'var root = __swoof_swflib.stage.addChild(new MovieClip());'}
+      var __swoof_root = timeline;
+      window.__swoof = { root, timeline };
+      timeline.enter();
+      root.artwork;
+    `, context);
+
+    const width = () => avm1 ? clip._width : clip.width;
+    const boundsWidth = () => {
+      const bounds = clip.getBounds(clip);
+      return avm1 ? bounds.xMax - bounds.xMin : bounds.width;
+    };
+    const hit = () => avm1 ? clip.hitTest(...point, false) : clip.hitTestPoint(...point, false);
+    clip.gotoAndStop(startFrame);
+    expect(width()).toBeCloseTo(originalWidth);
+    expect(boundsWidth()).toBeCloseTo(originalWidth);
+    expect(hit()).toBe(hitsAtStart);
+    clip.gotoAndStop(finishFrame);
+    expect(width()).toBeCloseTo(widthAtFinish);
+    expect(boundsWidth()).toBeCloseTo(widthAtFinish);
+    expect(hit()).toBe(!hitsAtStart);
+    clip.gotoAndStop(startFrame);
+    expect(width()).toBeCloseTo(originalWidth);
+    expect(hit()).toBe(hitsAtStart);
+  });
+
+  it('uses quadratic extrema between the authored endpoint rectangles', () => {
+    const fill = { type: 'solid', color: '#000000' };
+    const startDraws = [{ fill, path: [['M', 0, 0], ['Q', 5, 10, 10, 0], ['Z']] }];
+    const endDraws = [{ fill, path: [['M', 20, 0], ['Q', 25, 30, 30, 0], ['Z']] }];
+    const bounds = { x: -1, y: -1, w: 12, h: 7 };
+    const endBounds = { x: 19, y: -1, w: 12, h: 17 };
+    const info = { bounds, morph: { startDraws, endDraws, endBounds } };
+
+    expect(morphBoundsFor(info, 0)).toEqual(bounds);
+    expect(morphBoundsFor(info, 65535 / 2)).toEqual({ x: 10, y: 0, w: 10, h: 10 });
+    expect(morphBoundsFor(info, 65535)).toEqual(endBounds);
+  });
 
   it('preserves focal and gradient modes for interpolated fills and strokes', () => {
     function draw(x, focal, color, width) {

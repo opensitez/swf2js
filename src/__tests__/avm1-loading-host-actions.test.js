@@ -83,6 +83,35 @@ describe('AVM1 loading and host actions', () => {
     expect(scheduled.size).toBe(0);
   });
 
+  it('clears a movie-owned timer from its unbound function callback', () => {
+    const body = [...read('timerId'), ...push(1, 'clearInterval'), OP.CallFunction, OP.Pop];
+    const define = action(OP.DefineFunction, [...bytesOf('finishPreload'), 0, 0, body.length, 0]);
+    const diagnostics = new DiagnosticsCollector();
+    const js = transpileAvm1(Uint8Array.of(...define, ...body, OP.End), diagnostics);
+    expect(diagnostics.all()).toEqual([]);
+    const callbacks = [];
+    const managedClears = [], hostClears = [];
+    runInNewContext(`
+      ${AVM1_RUNTIME_STUB}
+      (function () {
+        'use strict';
+        ${js}
+      }).call(root);
+      root.timerId = globals.setInterval(root.finishPreload, 50);
+    `, {
+      clearInterval(id) { hostClears.push(id); },
+      __swoof_swflib: { packages: { utils: {
+        setInterval(callback) { callbacks.push(callback); return 17; },
+        clearInterval(id) { managedClears.push(id); },
+      } } },
+    });
+
+    expect(callbacks).toHaveLength(1);
+    callbacks[0]();
+    expect(managedClears).toEqual([17]);
+    expect(hostClears).toEqual([]);
+  });
+
   it('resolves member names and function captures from the pool on the executed branch', () => {
     const pool = name => action(OP.ConstantPool, [1, 0, ...bytesOf(name)]);
     const pooledName = action(OP.Push, [8, 0]);
@@ -378,6 +407,35 @@ describe('AVM1 loading and host actions', () => {
     expect(movie.root.x).toBe(40);
   });
 
+  it.each([false, true])('uses the defining timeline for indexed callback properties (SetTarget = %s)', usesSetTarget => {
+    const readProperty = (target, index) => [...push(target, index), OP.GetProperty, OP.Trace];
+    const body = [
+      ...readProperty('', 20),
+      ...readProperty('aim', 0),
+      ...(usesSetTarget ? [
+        ...action(OP.SetTarget, bytesOf('aim')),
+        ...readProperty('', 20),
+      ] : []),
+      ...push('', 0, 33), OP.SetProperty,
+      ...read('this'), OP.Return,
+    ];
+    const define = action(OP.DefineFunction, [...bytesOf('update'), 0, 0, body.length, 0]);
+    const movie = compile([...define, ...body, ...push(0, 'listener'), OP.CallFunction], `
+      avm1MouseX = 78;
+      root.aim = root.createEmptyMovieClip('aim', 1);
+      root.aim.x = 12;
+      root.listener = function () {
+        var receiver = { x: 9, update: root.update };
+        root.sameReceiver = receiver.update() === receiver;
+        root.receiverX = receiver.x;
+      };
+    `, { SWF_VERSION: 8 });
+    expect(movie.run()).toEqual(usesSetTarget ? [78, 12, 66] : [78, 12]);
+    expect([movie.root.x, movie.root.aim.x]).toEqual(usesSetTarget ? [0, 33] : [33, 12]);
+    expect(movie.root.sameReceiver).toBe(true);
+    expect(movie.root.receiverX).toBe(9);
+  });
+
   it('routes immediate URLs and GET form operands to the browser and keeps FSCommand on the host bridge', () => {
     const opened = [], commands = [];
     const movie = compile([
@@ -489,10 +547,12 @@ describe('AVM1 loading and host actions', () => {
     const trace = value => bytecode(...push(value), OP.Trace);
     const diagnostics = new DiagnosticsCollector();
     const generated = transpileActionScript([
-      { type: 'DoAction', bytecode: bytecode(...call(2), ...call('/child:work'), ...call('missing'), ...push('after'), OP.Trace) },
+      { type: 'DoAction', bytecode: bytecode(...call(2), ...call('2'), ...call('/child:work'), ...call('/child:start'), ...call('missing'), ...push('after'), OP.Trace) },
       { type: 'ShowFrame' },
       { type: 'PlaceObject2', name: 'late', characterId: 7, clipActions: [{ eventFlags: 1, bytecode: trace('late onLoad') }] },
       { type: 'DoAction', bytecode: trace('root frame 2') },
+      { type: 'ShowFrame' },
+      { type: 'DoAction', bytecode: trace('root label 2') },
       { type: 'Sprite', characterId: 7, tags: [
         { code: TAG.ShowFrame },
         { code: TAG.DoAction, data: bytecode(...read('_name'), OP.Trace) },
@@ -507,14 +567,14 @@ describe('AVM1 loading and host actions', () => {
       };
       var __swoof_root, EXPORT_ASSETS = [];
       var FRAME_SCRIPTS = [], SPRITE_FRAME_SCRIPTS = {}, displayList = {}, spritePlay = {};
-      var ensureSpritePlay, runSpriteFrameScripts, FRAMES = [{}, {}];
-      var CHARACTERS = { 7: { type: 'sprite', frames: [{}, { label: 'work' }] } };
+      var ensureSpritePlay, runSpriteFrameScripts, FRAMES = [{}, {}, { label: 'run', labels: ['2', 'run'] }];
+      var CHARACTERS = { 7: { type: 'sprite', frames: [{}, { label: 'work', labels: ['start', 'work'] }] } };
       ${generated.fullJs}
       var child = _ensureNamedClip('child', 7);
       FRAME_SCRIPTS[0][0].call(root);
       [root.currentFrame, child.currentFrame, 'late' in root];
     `, { console: { log(value) { observed.push(value); } } });
-    expect(observed).toEqual(['root frame 2', 'child', 'after']);
+    expect(observed).toEqual(['root frame 2', 'root label 2', 'child', 'child', 'after']);
     expect(result).toEqual([1, 1, false]);
   });
 

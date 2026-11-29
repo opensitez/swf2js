@@ -8,6 +8,155 @@ import { decodeTag } from '../decoder/tag-decoder.js';
 import { TAG } from '../decoder/tag-types.js';
 import { buildDisplayList } from '../transpiler/timeline/display-list.js';
 
+describe('AS3 bitmap cursors', () => {
+  it('registers and animates snapshots on the stage with the authored hotspot', () => {
+    const canvas = { style: {}, addEventListener() {} };
+    const wrap = { style: {} };
+    const body = { style: {} };
+    const timers = new Map();
+    let nextTimer = 0, nextImage = 0;
+    const sandbox = {
+      document: {
+        body,
+        getElementById: id => id === 'stage' ? canvas : id === 'stage-wrap' ? wrap : null,
+        createElement() {
+          const image = ++nextImage;
+          return { getContext: () => ({}), toDataURL: () => `data:image/png;base64,frame${image}` };
+        },
+      },
+      addEventListener() {},
+      CSS: { supports: () => true },
+      matchMedia: () => ({ matches: true }),
+      setInterval(callback, delay) {
+        const id = ++nextTimer;
+        timers.set(id, { callback, delay });
+        return id;
+      },
+      clearInterval: id => timers.delete(id),
+    };
+    sandbox.window = sandbox;
+    runInNewContext(SWFLIB_SOURCE, sandbox);
+    const { packages: { ui: { Mouse, MouseCursorData } }, builtins: { BitmapData, Point, Vector } } = sandbox.__swoof_swflib;
+    const cursor = new MouseCursorData();
+    cursor.hotSpot = new Point(4, 6);
+    cursor.data = new Vector(0, false);
+    cursor.data.push(new BitmapData(20, 20), new BitmapData(20, 20));
+    cursor.frameRate = 8;
+    const first = 'url("data:image/png;base64,frame1") 4 6, auto';
+    const second = 'url("data:image/png;base64,frame2") 4 6, auto';
+
+    expect(Mouse.supportsNativeCursor).toBe(true);
+    Mouse.registerCursor('spinner', cursor);
+    expect(canvas.style.cursor).toBe('auto');
+    Mouse.cursor = 'spinner';
+    expect(canvas.style.cursor).toBe(first);
+    expect(wrap.style.cursor).toBe(first);
+    expect(body.style.cursor).toBeUndefined();
+    const [timer] = timers.values();
+    expect(timer.delay).toBe(125);
+    cursor.data[0].dispose();
+    cursor.hotSpot.x = 1;
+    timer.callback();
+    expect(canvas.style.cursor).toBe(second);
+    timer.callback();
+    expect(canvas.style.cursor).toBe(first);
+
+    const oversized = new MouseCursorData();
+    oversized.data = [new BitmapData(33, 10)];
+    expect(() => Mouse.registerCursor('spinner', oversized)).toThrow(/32 by 32/);
+    expect(canvas.style.cursor).toBe(first);
+    Mouse.hide();
+    expect(canvas.style.cursor).toBe('none');
+    expect(timers.size).toBe(0);
+    Mouse.show();
+    expect(canvas.style.cursor).toBe(first);
+    expect(timers.size).toBe(1);
+    Mouse.unregisterCursor('spinner');
+    expect([Mouse.cursor, canvas.style.cursor, wrap.style.cursor, timers.size]).toEqual(['auto', 'auto', 'auto', 0]);
+    timer.callback();
+    expect(canvas.style.cursor).toBe('auto');
+  });
+});
+
+describe('browser Stage activation', () => {
+  it('publishes each window or tab activation change without reacting to control focus', () => {
+    const windowListeners = {}, pageListeners = {};
+    const document = {
+      activeElement: null, hidden: false, hasFocus: () => true, getElementById: () => null,
+      addEventListener(type, listener) { (pageListeners[type] ||= []).push(listener); },
+    };
+    const sandbox = {
+      document,
+      addEventListener(type, listener, capture) { (windowListeners[type] ||= []).push({ listener, capture }); },
+    };
+    sandbox.window = sandbox;
+    runInNewContext(SWFLIB_SOURCE, sandbox);
+    const { stage, builtins: { Event, TextField } } = sandbox.__swoof_swflib;
+    const seen = [];
+    for (const type of [Event.ACTIVATE, Event.DEACTIVATE]) {
+      stage.addEventListener(type, e => seen.push([e.type, e.target === stage, e.bubbles, e.cancelable]));
+    }
+    const windowEvent = (type, target = sandbox) => {
+      for (const { listener, capture } of windowListeners[type] ?? []) {
+        if (target === sandbox || capture) listener({ type, target });
+      }
+    };
+    const setHidden = hidden => {
+      document.hidden = hidden;
+      for (const listener of pageListeners.visibilitychange ?? []) listener({ type: 'visibilitychange' });
+    };
+    const field = stage.addChild(new TextField());
+    stage.focus = field;
+    windowEvent('blur', { tagName: 'CANVAS' });
+    windowEvent('focus', { tagName: 'INPUT' });
+    windowEvent('focus');
+    expect(seen).toEqual([]);
+
+    setHidden(true);
+    windowEvent('blur');
+    windowEvent('focus');
+    expect(seen).toEqual([['deactivate', true, false, false]]);
+    setHidden(false);
+    windowEvent('blur');
+    windowEvent('blur');
+    windowEvent('focus');
+    expect(seen).toEqual([
+      ['deactivate', true, false, false], ['activate', true, false, false],
+      ['deactivate', true, false, false], ['activate', true, false, false],
+    ]);
+    expect(stage.focus).toBe(field);
+  });
+});
+
+describe('Stage render invalidation', () => {
+  it('coalesces requests into a Stage render event before the next actual root paint', () => {
+    const engine = generateTimelineEngine({ frames: [{ places: [] }], characters: {} }, { frameCount: 1 });
+    const sandbox = { ctx: null, FRAME_RATE: 24, STAGE_WIDTH: 20, STAGE_HEIGHT: 10, BACKGROUND: '#000', loaded: {} };
+    const { stage, timeline, Event } = runInNewContext(`${SWFLIB_SOURCE}\n${engine}\n({
+      stage: __swoof_swflib.stage, timeline, Event: __swoof_swflib.builtins.Event
+    });`, sandbox);
+    const visits = [];
+    const paint = () => visits.push(['paint']);
+    stage.addEventListener(Event.RENDER, event => {
+      visits.push([event.type, event.target === stage, event.bubbles, event.cancelable]);
+      if (visits.length === 1) stage.invalidate();
+    });
+
+    stage.invalidate();
+    stage.invalidate();
+    timeline.render();
+    expect(visits).toEqual([]);
+    sandbox.ctx = { setTransform() {}, fillRect: paint, save() {}, restore() {}, transform() {} };
+    timeline.render();
+    timeline.render();
+    timeline.render();
+    expect(visits).toEqual([
+      ['render', true, false, false], ['paint'],
+      ['render', true, false, false], ['paint'], ['paint'],
+    ]);
+  });
+});
+
 describe('browser keyboard input', () => {
   it('consumes native Tab when ActionScript cancels or redirects a focus change', () => {
     const listeners = {};

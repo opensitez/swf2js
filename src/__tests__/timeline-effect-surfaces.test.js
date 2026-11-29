@@ -10,7 +10,7 @@ const white = [255, 255, 255, 255];
 const transform = (x = 0, y = 0) => ({ a: 1, b: 0, c: 0, d: 1, tx: x * 20, ty: y * 20 });
 const row = (colors) => ({ width: colors.length, height: 1, pixels: Uint8ClampedArray.from(colors.flat()) });
 
-function fakeCanvas(readbacks) {
+function fakeCanvas(readbacks, readError) {
   const stack = [];
   let pixels, width = WIDTH, height = HEIGHT;
   const canvas = {
@@ -54,6 +54,14 @@ function fakeCanvas(readbacks) {
               const base = pixels[to + channel];
               pixels[to + channel] = base * (1 - alpha) + Math.abs(base - source.pixels[from + channel]) * alpha;
             }
+          } else if (this.globalAlpha !== 1 && this.globalCompositeOperation === 'source-over') {
+            const alpha = source.pixels[from + 3] / 255 * this.globalAlpha;
+            if (!alpha) continue;
+            const base = pixels[to + 3] / 255 * (1 - alpha);
+            for (let channel = 0; channel < 3; channel++) {
+              pixels[to + channel] = (source.pixels[from + channel] * alpha + pixels[to + channel] * base) / (alpha + base);
+            }
+            pixels[to + 3] = (alpha + base) * 255;
           } else if (source.pixels[from + 3] || this.globalCompositeOperation === 'copy') {
             pixels.set(source.pixels.subarray(from, from + 4), to);
           }
@@ -62,6 +70,7 @@ function fakeCanvas(readbacks) {
     },
     getImageData(x, y, w, h) {
       readbacks.push([x, y, w, h]);
+      if (readError) throw Object.assign(new Error('Bitmap pixels unavailable'), { name: readError });
       const data = new Uint8ClampedArray(w * h * 4);
       for (let row = 0; row < h; row++) {
         const from = ((row + y) * width + x) * 4;
@@ -110,6 +119,64 @@ function renderMaskedBlend(blendMode, base, source, colorTransform) {
 }
 
 describe('authored effect scratch surfaces', () => {
+  it('composites alpha-only groups without reading pixels or multiplying overlapping children separately', () => {
+    const readbacks = [];
+    const dest = fakeCanvas(readbacks);
+    const data = {
+      frames: [{ places: [{ depth: 1, characterId: 1, colorTransform: { aMult: 128 } }] }],
+      characters: {
+        1: { type: 'sprite', frames: [{ places: [
+          { depth: 1, characterId: 2 },
+          { depth: 2, characterId: 2, matrix: transform(1, 0) },
+        ] }] },
+        2: { type: 'bitmap' },
+      },
+    };
+    const sandbox = {
+      document: { getElementById: () => null, createElement: () => fakeCanvas(readbacks) },
+      ctx: dest.getContext(), loaded: { 2: row([white, white]) },
+      STAGE_WIDTH: WIDTH, STAGE_HEIGHT: HEIGHT, BACKGROUND: '#000', FRAME_RATE: 24,
+    };
+    runInNewContext(`${SWFLIB_SOURCE}\n${generateTimelineEngine(data, {})}\ntimeline.render();`, sandbox);
+
+    expect(readbacks).toEqual([]);
+    expect([0, 1, 2].map(x => dest.pixel(x, 0))).toEqual(Array(3).fill([128, 128, 128, 255]));
+    expect(dest.pixel(3, 0)).toEqual([0, 0, 0, 255]);
+  });
+
+  it.each([
+    ['applies RGB and alpha with readable pixels', {}, undefined, undefined, [0, 189, 255, 13]],
+    ['retains group alpha with a tainted bitmap', {}, 'SecurityError', undefined, [13, 13, 13, 255]],
+    ['keeps the ordinary error path', {}, 'InvalidStateError', undefined, white],
+    ['leaves alpha offsets to pixel compositing', { aAdd: 4 }, 'SecurityError', undefined, white],
+    ['leaves out-of-range alpha to pixel compositing', { aMult: -13 }, 'SecurityError', undefined, white],
+    ['keeps filter ordering with a tainted bitmap', {}, 'SecurityError', [{ type: 'blur', blurX: 2, blurY: 2, passes: 1 }], white],
+  ])('%s', (name, color, readError, filters, expected) => {
+    const readbacks = [];
+    const dest = fakeCanvas(readbacks);
+    const colorTransform = { rMult: 0, gMult: 113, bMult: 256, aMult: 13, gAdd: 76, bAdd: 112, ...color };
+    const data = {
+      frames: [{ places: [{ depth: 1, characterId: 1, colorTransform, filters }] }],
+      characters: {
+        1: { type: 'sprite', frames: [{ places: [
+          { depth: 1, characterId: 2 },
+          { depth: 2, characterId: 2, matrix: transform(1, 0) },
+        ] }] },
+        2: { type: 'bitmap' },
+      },
+    };
+    const sandbox = {
+      document: { getElementById: () => null, createElement: () => fakeCanvas(readbacks, readError) },
+      ctx: dest.getContext(), loaded: { 2: row([white, white]) },
+      STAGE_WIDTH: WIDTH, STAGE_HEIGHT: HEIGHT, BACKGROUND: '#000', FRAME_RATE: 24,
+    };
+    runInNewContext(`${SWFLIB_SOURCE}\n${generateTimelineEngine(data, {})}\ntimeline.render();`, sandbox);
+
+    expect(readbacks[0]).toEqual([0, 0, WIDTH, HEIGHT]);
+    expect([0, 1, 2].map(x => dest.pixel(x, 0))).toEqual(Array(3).fill(expected));
+    expect(dest.pixel(3, 0)).toEqual([0, 0, 0, 255]);
+  });
+
   it('inverts the backdrop through authored alpha and clip-depth coverage', () => {
     const base = [10, 20, 30, 255];
     const dest = renderMaskedBlend(10, Array(4).fill(base),

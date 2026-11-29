@@ -1,11 +1,122 @@
+import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { describe, expect, it } from 'vitest';
+import { SymbolTable } from '../decoder/symbol-table.js';
+import { decodeTag } from '../decoder/tag-decoder.js';
+import { TAG } from '../decoder/tag-types.js';
 import { embeddedSwfFactorySource } from '../emitter/embedded-swf.js';
+import { parse } from '../parser/swf-parser.js';
 import { createEmbeddedMovieRuntime } from '../runtime/embedded-movie-runtime.js';
 import { SWFLIB_SOURCE } from '../runtime/index.js';
+import { buildDisplayList } from '../transpiler/timeline/display-list.js';
 import { generateTimelineEngine, timelineEngineFactorySource, timelineHelpersSource } from '../transpiler/timeline/timeline-codegen.js';
 
 describe('embedded timeline input', () => {
+  it('routes native clicks to the imported Age of War 2 tutorial artwork on the host stage', async () => {
+    const { doc } = await parse(readFileSync('Swf/age-of-war-2.swf'));
+    const hudPayload = doc.tags.find(tag => tag.code === TAG.DefineBinaryData && tag.data[0] === 81 && tag.data[1] === 0);
+    const { doc: hud, diagnostics } = await parse(hudPayload.data.subarray(6));
+    const symbolTable = new SymbolTable();
+    for (const id of [332, 331, 291, 40]) {
+      const tag = hud.tags.find(entry => [TAG.DefineSprite, TAG.DefineShape, TAG.DefineShape2, TAG.DefineShape3, TAG.DefineShape4].includes(entry.code) &&
+        (entry.data[0] | (entry.data[1] << 8)) === id);
+      symbolTable.set(id, decodeTag(tag, hud, diagnostics));
+    }
+    const { characters } = buildDisplayList([], symbolTable, diagnostics, { swfVersion: hud.header.version });
+    const canvasListeners = {}, windowListeners = {};
+    const canvas = {
+      width: 800, height: 620, style: {},
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 620 }),
+      addEventListener: (name, listener) => { (canvasListeners[name] ||= []).push(listener); },
+    };
+    const ctx = new Proxy({
+      canvas, globalAlpha: 1,
+      getTransform: () => ({ a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }),
+    }, { get: (obj, key) => obj[key] ?? (() => {}) });
+    const sandbox = {
+      ctx,
+      PointerEvent: class {}, Path2D: class { moveTo() {} lineTo() {} quadraticCurveTo() {} closePath() {} },
+      addEventListener: (name, listener) => { (windowListeners[name] ||= []).push(listener); },
+      document: {
+        readyState: 'complete', getElementById: id => id === 'stage' ? canvas : null,
+        createElement: () => ({ getContext: () => null }),
+      },
+    };
+    sandbox.window = sandbox;
+    const { host, clip, blocker, events, onClick, runtime } = runInNewContext(`
+      ${SWFLIB_SOURCE}
+      const runtime = __swoof_swflib;
+      runtime.timelineHelpers = ${timelineHelpersSource()};
+      const factory = ${timelineEngineFactorySource()};
+      function makeTimeline(main, characters, symbolClasses) {
+        const namespace = { __swoof: { main } };
+        const engine = factory({ characters, frames: [{}], frameCount: 1 },
+          { symbolClasses, frameRate: 30, assets: [] },
+          { global: namespace, window: namespace, runtime, loaded: {} }, {});
+        main._swoofHostTimeline = true;
+        main._swoofTimeline = engine.timeline;
+        return namespace;
+      }
+      const host = runtime.stage.addChild(new MovieClip());
+      makeTimeline(host, {}, []);
+      host.x = 40;
+      host.y = 25;
+      host.scaleX = 0.5;
+      const library = makeTimeline(new MovieClip(), ${JSON.stringify(characters)}, [{ id: 332, name: 'HudFixture' }]);
+      class HudFixture extends MovieClip {
+        constructor() {
+          super();
+          library.__swoof_bindAs3SymbolInstance(this);
+        }
+      }
+      HudFixture.__swoofQualifiedName = 'HudFixture';
+      const clip = host.addChild(new HudFixture());
+      const blocker = clip.tutorial.clickBlocker;
+      const events = [];
+      const onClick = event => {
+        events.push(event);
+        clip.tutorial.mouseChildren = false;
+      };
+      blocker.addEventListener('click', onClick);
+      runtime.renderDisplayTree(ctx, host);
+      ({ host, clip, blocker, events, onClick, runtime });
+    `, sandbox);
+    expect(blocker._swoofCharacterId).toBe(291);
+    expect(blocker.hitTestPoint(220, 265, true)).toBe(true);
+    function click(x, y) {
+      for (const type of ['pointerdown', 'pointerup']) {
+        const handlers = type === 'pointerup' ? windowListeners : canvasListeners;
+        for (const listener of handlers[type] || []) {
+          listener({ clientX: x, clientY: y, pointerId: 1, pointerType: 'mouse', isPrimary: true,
+            button: 0, buttons: type === 'pointerdown' ? 1 : 0, preventDefault() {} });
+        }
+      }
+    }
+    click(220, 265);
+    expect(events.map(event => [event.type, event.stageX, event.stageY, event.localX, event.localY]))
+      .toEqual([['click', 220, 265, 360, 240]]);
+    expect(events[0].target).toBe(blocker);
+    // A live change suppresses descendant hits before another render pulse.
+    click(220, 265);
+    expect(events).toHaveLength(1);
+    expect(runtime.canvasPointerTargetAt(220, 265)).not.toBe(blocker);
+
+    clip.tutorial.mouseChildren = true;
+    blocker.removeEventListener('click', onClick);
+    blocker.addEventListener('mouseWheel', event => events.push(event));
+    runtime.renderDisplayTree(ctx, host);
+    expect(runtime.canvasPointerTargetAt(220, 265)).not.toBe(blocker);
+    for (const listener of canvasListeners.wheel || []) {
+      listener({ clientX: 220, clientY: 265, deltaMode: 1, deltaY: -2, preventDefault() {} });
+    }
+    expect(events).toHaveLength(2);
+    expect(events[1]).toMatchObject({ type: 'mouseWheel', target: blocker, stageX: 220, stageY: 265, delta: 2 });
+    expect(events[1].localX).toBeCloseTo(360);
+    expect(events[1].localY).toBeCloseTo(240);
+    host.removeChild(clip);
+    expect(runtime.canvasPointerTargetAt(220, 265)).toBeNull();
+  });
+
   it('picks transformed authored mouse and touch targets and cancels capture on unload', async () => {
     const translate = (x, y) => ({ a: 1, b: 0, c: 0, d: 1, tx: 20 * x, ty: 20 * y });
     const timelineJs = generateTimelineEngine({
@@ -66,7 +177,30 @@ describe('embedded timeline input', () => {
     loader.loadBytes(bytes);
     await completed;
     const main = loader.content, inner = main.outer.inner;
+    const wheelEvents = [];
+    const recordWheel = event => wheelEvents.push(event);
+    inner.addEventListener('mouseWheel', recordWheel);
+    main._swoofTimeline.render();
+    expect(runtime.canvasPointerTargetAt(58, 98)).toBeNull();
+    for (const listener of canvasHandlers.wheel || []) {
+      listener({ clientX: 58, clientY: 98, deltaMode: 1, deltaY: 2, preventDefault() {} });
+    }
+    expect(wheelEvents).toHaveLength(1);
+    expect(wheelEvents[0]).toMatchObject({ target: inner, stageX: 58, stageY: 98, delta: -2 });
+    expect(wheelEvents[0].localX).toBeCloseTo(4);
+    expect(wheelEvents[0].localY).toBeCloseTo(2);
+    inner.removeEventListener('mouseWheel', recordWheel);
     inner.buttonMode = true;
+    stage.frameRate = 24;
+    runtime.pulseFrameEvents();
+    const attachedTick = main._swoofTimeline._ticks;
+    expect(attachedTick).toBe(1);
+    wrapper.removeChild(loader);
+    runtime.pulseFrameEvents();
+    expect(main._swoofTimeline._ticks).toBe(attachedTick);
+    wrapper.addChild(loader);
+    runtime.pulseFrameEvents();
+    expect(main._swoofTimeline._ticks).toBe(attachedTick + 1);
     const events = [];
     for (const type of ['mouseDown', 'mouseUp', 'click', 'releaseOutside', 'touchBegin', 'touchMove', 'touchEnd']) {
       inner.addEventListener(type, event => events.push(event));

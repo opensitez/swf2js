@@ -5,6 +5,114 @@ function makeRuntime() {
   return new Function(`${SWFLIB_SOURCE}\nreturn __swoof_swflib;`)();
 }
 
+describe('native DisplayObject geometry initialization', () => {
+  it('initializes visibility without calling a subclass setter before construction', () => {
+    const { builtins: { MovieClip } } = makeRuntime();
+    class PriceTag extends MovieClip {
+      constructor() {
+        super();
+        this.visibilityChanges = [];
+      }
+      get visible() { return super.visible; }
+      set visible(value) {
+        this.visibilityChanges.push(value);
+        super.visible = value;
+      }
+    }
+
+    const price = new PriceTag();
+    price.graphics.beginFill(0);
+    price.graphics.drawRect(0, 0, 10, 10);
+    price.graphics.endFill();
+    expect(price.visible).toBe(true);
+    expect(price.visibilityChanges).toEqual([]);
+    expect(price.hitTestPoint(5, 5, true)).toBe(true);
+
+    price.visible = false;
+    expect(price.visible).toBe(false);
+    expect(price.visibilityChanges).toEqual([false]);
+    expect(price.hitTestPoint(5, 5, true)).toBe(false);
+    expect(new PriceTag().visible).toBe(true);
+  });
+
+  it('seeds native geometry before subclass setters while keeping their scripted calls live', () => {
+    const { builtins: { Point, Sprite } } = makeRuntime();
+    class Component extends Sprite {
+      constructor() {
+        super();
+        this.layoutChanges = [];
+      }
+      get x() { return super.x; }
+      set x(value) {
+        this.layoutChanges.push(['x', value]);
+        super.x = value;
+      }
+      get scaleX() { return super.scaleX; }
+      set scaleX(value) {
+        this.layoutChanges.push(['scaleX', value]);
+        super.scaleX = value;
+      }
+      get width() { return super.width; }
+      set width(value) {
+        this.layoutChanges.push(['width', value]);
+        super.width = value;
+      }
+    }
+    class Skin extends Component {}
+    const skin = new Skin();
+    const anotherSkin = new Skin();
+    expect([skin.x, skin.y, skin.scaleX, skin.scaleY, skin.width, skin.height]).toEqual([0, 0, 1, 1, 0, 0]);
+    expect(skin.layoutChanges).toEqual([]);
+    Object.assign(skin, { x: 4, scaleX: 2, width: 20 });
+    expect(skin.layoutChanges).toEqual([['x', 4], ['scaleX', 2], ['width', 20]]);
+    expect([skin.x, skin.scaleX, skin.width]).toEqual([4, 2, 20]);
+    expect([anotherSkin.x, anotherSkin.scaleX, anotherSkin.width]).toEqual([0, 1, 0]);
+    expect(skin.localToGlobal(new Point(3, 2))).toMatchObject({ x: 10, y: 2 });
+
+    const sprite = new Sprite();
+    expect(Object.getOwnPropertyDescriptor(sprite, 'width')).toMatchObject({ value: 0, writable: true });
+    expect(Object.getOwnPropertyDescriptor(sprite, 'scaleX')).toMatchObject({ value: 1, writable: true });
+  });
+});
+
+describe('native DisplayObject matrix scale', () => {
+  it('keeps layout scale overrides independent of painting, point conversion, and matrix writes', () => {
+    const runtime = makeRuntime();
+    const { Matrix, Point, Sprite } = runtime.builtins;
+    class LayoutComponent extends Sprite {
+      get scaleX() { return this.layoutScaleX; }
+      set scaleX(value) { this.layoutScaleX = value; }
+      get scaleY() { return this.layoutScaleY; }
+      set scaleY(value) { this.layoutScaleY = value; }
+      setNativeScaleX(value) { super.scaleX = value; }
+    }
+
+    const component = new LayoutComponent();
+    component.scaleX = 2;
+    component.scaleY = 3;
+    expect(component.transform.matrix).toMatchObject({ a: 1, d: 1 });
+    expect(component.localToGlobal(new Point(3, 2))).toMatchObject({ x: 3, y: 2 });
+    const appliedScales = [];
+    runtime.renderDisplayTree({
+      globalAlpha: 1, save() {}, restore() {}, translate() {},
+      scale(...args) { appliedScales.push(args); },
+    }, component);
+    expect(appliedScales).toEqual([]);
+
+    component.transform.matrix = new Matrix(4, 0, 0, 5, 10, 20);
+    expect(component.transform.matrix).toMatchObject({ a: 4, b: 0, c: 0, d: 5, tx: 10, ty: 20 });
+    expect(component.localToGlobal(new Point(3, 2))).toMatchObject({ x: 22, y: 30 });
+    expect([component.scaleX, component.scaleY]).toEqual([2, 3]);
+
+    component.transform.matrix.a = 6;
+    expect(component.transform.matrix.a).toBe(6);
+    expect(component.scaleX).toBe(2);
+    component.setNativeScaleX(7);
+    expect(component.transform.matrix.a).toBe(7);
+    expect(component.scaleX).toBe(2);
+  });
+});
+
 describe('DisplayObject.stage', () => {
   it('inherits stage through nested display-list parents and clears on detachment', () => {
     const runtime = makeRuntime();
@@ -37,6 +145,53 @@ describe('DisplayObject.stage', () => {
     expect(child.stage).toBe(otherStage);
     child.stage = null;
     expect(child.stage).toBe(stage);
+  });
+});
+
+describe('DisplayObject enterFrame broadcasts', () => {
+  it('delivers one direct frame event to a detached Shape through attachment and removal', () => {
+    const runtime = makeRuntime();
+    const { stage, builtins: { Event, EventDispatcher, Shape, Sprite } } = runtime;
+    const parent = new Sprite();
+    const clock = parent.addChild(new Shape());
+    const plain = new EventDispatcher();
+    const clockEvents = [], parentEvents = [], capturedEvents = [], plainEvents = [];
+    const onClock = event => clockEvents.push([event.target === clock, event.currentTarget === clock, event.eventPhase]);
+    clock.addEventListener(Event.ENTER_FRAME, onClock, false, 0, true);
+    parent.addEventListener(Event.ENTER_FRAME, event => parentEvents.push(event.target === parent));
+    parent.addEventListener(Event.ENTER_FRAME, event => capturedEvents.push(event), true);
+    plain.addEventListener(Event.ENTER_FRAME, event => plainEvents.push(event));
+
+    runtime.pulseFrameEvents();
+    stage.addChild(parent);
+    runtime.pulseFrameEvents();
+    stage.removeChild(parent);
+    runtime.pulseFrameEvents();
+    clock.removeEventListener(Event.ENTER_FRAME, onClock);
+    runtime.pulseFrameEvents();
+
+    expect(clockEvents).toEqual(Array(3).fill([true, true, Event.AT_TARGET]));
+    expect(parentEvents).toEqual([true, true, true, true]);
+    expect(capturedEvents).toHaveLength(0);
+    expect(plainEvents).toHaveLength(0);
+  });
+
+  it('clears held descendant listeners when the Loader unloads and stops', () => {
+    const runtime = makeRuntime();
+    const { stage, builtins: { Event, Loader, MovieClip, Shape } } = runtime;
+    const loader = stage.addChild(new Loader());
+    const content = new MovieClip();
+    const clock = content.addChild(new Shape());
+    let pulses = 0;
+    clock.addEventListener(Event.ENTER_FRAME, () => pulses++);
+    loader._attachLoadedContent(content, loader._loadGeneration);
+
+    runtime.pulseFrameEvents();
+    loader.unloadAndStop(false);
+    runtime.pulseFrameEvents();
+
+    expect(clock.hasEventListener(Event.ENTER_FRAME)).toBe(false);
+    expect(pulses).toBe(1);
   });
 });
 

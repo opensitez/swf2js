@@ -281,7 +281,7 @@ it.each([false, true])('rasterizes AVM1 clip and root contents in source-local c
     externalMask.x = 3;
     externalMask.scaleX = 100;
     source.x = 1; source.alpha = 100; source.visible = true;
-    root.x = 99;
+    root.x = 50; root.y = 10; root.scaleX = 200; root.scaleY = 200;
     root.beginFill(0xffffff); root.drawRect(0, 5, 1, 1); root.endFill();
     const wholeMovie = new globals.flash.display.BitmapData(16, 10);
     __swoof_swflib.renderTimelineStage = () => { throw new Error('The stage tree must stay out of an AVM1 root capture'); };
@@ -316,11 +316,12 @@ it.each([false, true])('rasterizes AVM1 clip and root contents in source-local c
       states.push([whole.getPixel32(12, 0), local.getPixel32(13, 1), button.getPixel32(0, 0)]);
     }
     captureButton();
-    pointer('pointermove', {clientX: 13, clientY: 1, buttons: 0});
+    // The browser sends stage coordinates even though BitmapData samples local pixels.
+    pointer('pointermove', {clientX: 76, clientY: 12, buttons: 0});
     captureButton();
-    pointer('pointerdown', {clientX: 13, clientY: 1, buttons: 1, button: 0});
+    pointer('pointerdown', {clientX: 76, clientY: 12, buttons: 1, button: 0});
     captureButton();
-    pointer('pointerup', {clientX: 13, clientY: 1, buttons: 0, button: 0});
+    pointer('pointerup', {clientX: 76, clientY: 12, buttons: 0, button: 0});
     captureButton();
     const backdrop = source.createEmptyMovieClip('filterBackdrop', 8 - 16384);
     backdrop.x = 11;

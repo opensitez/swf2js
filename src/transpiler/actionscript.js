@@ -97,6 +97,7 @@ export function transpileActionScript(tags, diagnostics, opts = {}) {
       const meta = transpileAvm1WithMeta(bytecode, diagnostics, {
         entryOffset,
         timelineDeclarations: true,
+        spriteFrameScope: opts.swfVersion >= 6,
         sharedAvm1Runtime,
         nameSpellings,
         useRuntimeNumbers: true,
@@ -119,9 +120,10 @@ export function transpileActionScript(tags, diagnostics, opts = {}) {
         scopeLookup: true,
         label: `sprite_${tag.spriteId}`,
       });
-      // DoInitAction (#initclip) runs once at load / first define.
+      // A root DoInitAction runs before the referenced sprite is instantiated.
+      // Its definitions belong to the movie timeline that contains the tag.
       const wrapped = wrapAvm1Script(`sprite ${tag.spriteId} DoInitAction`, meta.js, {
-        spriteId: tag.spriteId,
+        frameIndex,
         sharedAvm1Runtime,
         init: true,
       });
@@ -270,14 +272,22 @@ function linkedActionSource(bytecode, previousTag, bodyOffset = 0, bodyLength = 
  * @param {number} [opts.frameIndex]
  * @param {number|null} [opts.spriteId]
  * @param {boolean} [opts.sharedAvm1Runtime]
- * @param {boolean} [opts.init] - DoInitAction: run once at load
- * @param {boolean} [opts.clipRegistration] - installs timeline clip actions
+ * @param {boolean} [opts.init] - DoInitAction initializer
+ * @param {number} [opts.clipRegistration] - timeline clip event flags
+ * @param {number|null} [opts.placementDepth] - depth of the clip event placement
  * @returns {string}
  */
 function wrapAvm1Script(label, body, opts = {}) {
-  const { frameIndex = 0, spriteId = null, init = false, sharedAvm1Runtime, clipRegistration } = opts;
-  const bodyFunction = `function () {\n${indent(body)}\n}`;
-  const fn = clipRegistration ? `_avm1MarkClipRegistration(${bodyFunction})` : bodyFunction;
+  const { frameIndex = 0, spriteId = null, init = false, sharedAvm1Runtime, clipRegistration, placementDepth } = opts;
+  const parameters = clipRegistration ? 'initializeOnly, cloneSource, clone' : '';
+  const bodyFunction = `function (${parameters}) {\n${indent(body)}\n}`;
+  const fn = clipRegistration
+    ? `_avm1MarkClipRegistration(${bodyFunction}, ${clipRegistration}, ${placementDepth})`
+    : bodyFunction;
+
+  if (init && spriteId == null) {
+    return `/* ${label} */\ntimeline.registerRootInitializer(${frameIndex}, ${fn});`;
+  }
 
   if (sharedAvm1Runtime) {
     const registration = init
@@ -286,10 +296,9 @@ function wrapAvm1Script(label, body, opts = {}) {
     return `/* ${label} */\n${registration}`;
   }
 
-  // Init clips execute immediately when the bundle loads.
+  // Sprite-internal initializers still use their symbol's init clip.
   if (init) {
-    const mc = spriteId != null ? `_clip(${spriteId})` : `root`;
-    return `/* ${label} */\nrunClipScript(${mc}, ${fn});`;
+    return `/* ${label} */\nrunClipScript(_clip(${spriteId}), ${fn});`;
   }
 
   // Root timeline: register for playhead enter (FPS keyframe).
@@ -364,15 +373,16 @@ function wrapClipActions(place, frameIndex, hostSpriteId, diagnostics, sharedAvm
     }
 
     const body =
-      `var mc = _resolveAvm1ActionClip(this, ${hostSpriteId}, ${depth}, ${nameLit}, ${charId});\n` +
+      `var mc = _resolveAvm1ActionClip(this, ${hostSpriteId}, ${depth}, ${nameLit}, ${charId}, cloneSource, clone);\n` +
       `if (!mc) return;\n` +
       `var _fn = function () {\n${indent(meta.js)}\n};\n` +
-      `_avm1InstallClipAction(mc, ${ca.eventFlags | 0}, ${JSON.stringify(`${keyCode}:${frameIndex}:${i}`)}, _fn);`;
+      `_avm1InstallClipAction(mc, ${ca.eventFlags | 0}, ${JSON.stringify(`${keyCode}:${frameIndex}:${i}`)}, _fn, initializeOnly);`;
 
     const wrapped = wrapAvm1Script(label, body, {
       frameIndex,
       spriteId: hostSpriteId,
-      clipRegistration: true,
+      clipRegistration: ca.eventFlags | 0,
+      placementDepth: depth,
     });
     out.push(wrapped);
   }

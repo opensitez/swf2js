@@ -1,8 +1,10 @@
+import { readFileSync } from 'node:fs';
 import { deflateSync, inflateSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import { decodeTag } from '../decoder/tag-decoder.js';
 import { TAG } from '../decoder/tag-types.js';
 import { encodeBitmap, encodePng } from '../emitter/asset-encoder.js';
+import { parse } from '../parser/swf-parser.js';
 
 function lossless2(format, width, pixelData, paletteSize) {
   const header = Buffer.from([1, 0, format, width, 0, 1, 0]);
@@ -85,5 +87,22 @@ describe('DefineBitsLossless2', () => {
     ], 2);
 
     expect(bitmap.rawData).toEqual(Uint8Array.of(0, 0, 0, 0, 240, 80, 24, 255));
+  });
+
+  it('exports the original Tron indexed contour colors with independent alpha', async () => {
+    const { doc } = await parse(readFileSync('flasharchive/Tron.swf'));
+    for (const { id, x, y, edge, opaque } of [
+      { id: 189, x: 10, y: 1, edge: [201, 201, 201, 103], opaque: [204, 204, 204, 255] },
+      { id: 200, x: 47, y: 1, edge: [240, 240, 240, 35], opaque: [255, 255, 255, 255] },
+    ]) {
+      const tag = doc.tags.find(raw => raw.code === TAG.DefineBitsLossless2 && (raw.data[0] | (raw.data[1] << 8)) === id);
+      const bitmap = decodeTag(tag, doc);
+      const png = Buffer.from(encodeBitmap(bitmap).data);
+      const rows = inflateSync(png.subarray(41, 41 + png.readUInt32BE(33)));
+      const stride = bitmap.width * 4 + 1;
+      const offset = y * stride + x * 4 + 1;
+      expect([...rows.subarray(offset, offset + 4)]).toEqual(edge);
+      expect([...rows.subarray(offset + stride, offset + stride + 4)]).toEqual(opaque);
+    }
   });
 });

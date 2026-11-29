@@ -109,11 +109,15 @@ function decodeTagInner(raw, doc, diagnostics) {
     case TAG.SetBackgroundColor:
       return { type: 'SetBackgroundColor', color: r.readRGB() };
 
-    case TAG.FrameLabel:
-      return { type: 'FrameLabel', name: r.readString() };
+    case TAG.FrameLabel: {
+      const utf8 = doc?.header?.version >= 6;
+      const label = { type: 'FrameLabel', name: r.readString(utf8) };
+      if (utf8 && !r.eof && r.readUI8() !== 0) label.namedAnchor = true;
+      return label;
+    }
 
     case TAG.DefineSceneAndFrameLabelData:
-      return decodeSceneAndFrameLabels(r);
+      return decodeSceneAndFrameLabels(r, doc?.header?.version >= 6);
 
     case TAG.FileAttributes:
       return { type: 'FileAttributes', flags: r.readUI32() };
@@ -288,7 +292,7 @@ function decodeTagInner(raw, doc, diagnostics) {
       return decodeDefineText(r, raw.data, 2);
 
     case TAG.DefineEditText:
-      return decodeDefineEditText(r, raw.data);
+      return decodeDefineEditText(r, raw.data, doc?.header?.version >= 6);
 
     // --- Button ---
     case TAG.DefineButton:
@@ -942,13 +946,13 @@ function decodeDefineText(r, rawData, version) {
   return { type: 'Text', characterId, version, bounds, matrix, records, rawData };
 }
 
-function decodeSceneAndFrameLabels(r) {
+function decodeSceneAndFrameLabels(r, utf8) {
   const sceneCount = readEncodedU32(r);
   const scenes = [];
-  for (let i = 0; i < sceneCount; i++) scenes.push({ offset: readEncodedU32(r), name: r.readString() });
+  for (let i = 0; i < sceneCount; i++) scenes.push({ offset: readEncodedU32(r), name: r.readString(utf8) });
   const labelCount = readEncodedU32(r);
   const labels = [];
-  for (let i = 0; i < labelCount; i++) labels.push({ frame: readEncodedU32(r), name: r.readString() });
+  for (let i = 0; i < labelCount; i++) labels.push({ frame: readEncodedU32(r), name: r.readString(utf8) });
   return { type: 'SceneAndFrameLabels', scenes, labels };
 }
 
@@ -962,7 +966,7 @@ function readEncodedU32(r) {
   return value >>> 0;
 }
 
-function decodeDefineEditText(r, rawData) {
+function decodeDefineEditText(r, rawData, utf8) {
   // EditTextFlag uses the low bits for the first fields in the SWF tag:
   // HasFont is bit 0 and HasText is bit 7; higher bits carry layout flags.
   const characterId = r.readUI16();
@@ -1012,7 +1016,7 @@ function decodeDefineEditText(r, rawData) {
     leading = r.readSI16();
   }
   const variableName = r.readString();
-  const initialText = hasText ? r.readString() : '';
+  const initialText = hasText ? r.readString(utf8) : '';
   return {
     type: 'EditText',
     characterId,
@@ -1076,6 +1080,10 @@ function decodeDefineBitsLossless(r, rawData, version, diagnostics) {
   };
 }
 
+function straightColorChannel(channel, alpha) {
+  return Math.min(255, Math.round(channel * 255 / alpha));
+}
+
 /**
  * Convert DefineBitsLossless pixel data to a flat RGBA Uint8Array.
  * @param {Uint8Array} data
@@ -1099,7 +1107,10 @@ function losslessToRGBA(data, width, height, format, colorTableSize, losslessVer
       const g = data[c * bytesPerColor + 1];
       const b = data[c * bytesPerColor + 2];
       const a = losslessVersion === 2 ? data[c * bytesPerColor + 3] : 255;
-      palette.push([r, g, b, a]);
+      // Lossless2 palettes also store premultiplied color, as in Tron's indexed artwork.
+      palette.push(a > 0 && a < 255
+        ? [straightColorChannel(r, a), straightColorChannel(g, a), straightColorChannel(b, a), a]
+        : [r, g, b, a]);
     }
     const indexOffset = colorTableSize * bytesPerColor;
     // indices are padded to 4-byte row alignment
@@ -1134,7 +1145,7 @@ function losslessToRGBA(data, width, height, format, colorTableSize, losslessVer
       if (alpha > 0 && alpha < 255) {
         // PNG stores RGB independently of alpha.
         for (let channel = 1; channel <= 3; channel++) {
-          out[i++] = Math.min(255, Math.round(data[base + channel] * 255 / alpha));
+          out[i++] = straightColorChannel(data[base + channel], alpha);
         }
       } else {
         out[i++] = data[base + 1];

@@ -88,8 +88,11 @@ it('paints and steers the original Snake using visible clones with numeric targe
     for (const [x, artworkX] of [[52, 45], [139, 131], [240, 231]]) {
       fills.length = 0;
       pointer('pointermove', x, 216, 0);
+      expect(stage.style.cursor).toBe('pointer');
       tickUntil(() => paintedSegment(artworkX, 208));
     }
+    pointer('pointermove', 0, 0, 0);
+    expect(stage.style.cursor).toBe('auto');
     pointer('pointerdown', 139, 216, 1);
     pointer('pointerup', 139, 216, 0);
     expect([root.level, root.levName]).toEqual([2, 'WORM']);
@@ -116,6 +119,19 @@ it('paints and steers the original Snake using visible clones with numeric targe
     expect(root[head + 1]._alpha).toBe(33);
     key(' ', 32);
     expect(root[head + 1]._alpha).toBe(100);
+
+    tickUntil(() => root._currentframe === 57);
+    expect(root[root.head]._alpha).toBe(33);
+    pointer('pointermove', 160, 160, 0);
+    expect(stage.style.cursor).toBe('pointer');
+    pointer('pointerdown', 160, 160, 1);
+    pointer('pointerup', 160, 160, 0);
+    tickUntil(() => root._currentframe === 4);
+    expect(Object.keys(root).filter(name => /^\d+$/.test(name))).toEqual([]);
+    pointer('pointerdown', 139, 216, 1);
+    pointer('pointerup', 139, 216, 0);
+    tickUntil(() => root.head === 4);
+    expect([root.score, root[4]._x, root[4]._y]).toEqual([0, 160, 110]);
     expect(warnings).toEqual([]);
   } finally {
     rmSync(output, { recursive: true, force: true });

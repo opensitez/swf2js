@@ -141,6 +141,21 @@ export function createAvm2Runtime(globalThis, swflib) {
     Object.defineProperty(type, _avm2ClassMarker, { value: true });
   }
 
+  function _inheritAvm2Accessor(prototype, key) {
+    var own = Object.getOwnPropertyDescriptor(prototype, key);
+    if (!own || 'value' in own || (own.get && own.set)) return;
+    for (var base = Object.getPrototypeOf(prototype); base; base = Object.getPrototypeOf(base)) {
+      var inherited = Object.getOwnPropertyDescriptor(base, key);
+      if (!inherited) continue;
+      // ABC overrides each accessor separately. A JS accessor descriptor shadows both.
+      var get = own.get || inherited.get, set = own.set || inherited.set;
+      if (get !== own.get || set !== own.set) {
+        Object.defineProperty(prototype, key, { ...own, get: get, set: set });
+      }
+      return;
+    }
+  }
+
   function _registerAvm2Class(type, classTable, classIndex, name, traits = {}) {
     _markAvm2Class(type);
     if (traits.definitionKey) Object.defineProperty(type, 'name', { value: name, configurable: true });
@@ -182,7 +197,11 @@ export function createAvm2Runtime(globalThis, swflib) {
         if (protectedName) automaticProtectedSlots[protectedName] = slot;
         if (kind === 1) automatic[slot] = type.prototype[method];
       }
-      if (kind !== 1) continue;
+      if (kind !== 1) {
+        // Protected namespace families are linked separately after registration.
+        if (!protectedName) _inheritAvm2Accessor(type.prototype, method);
+        continue;
+      }
       if (protectedName) {
         // Each class has its own protected namespace. Follow the declared
         // override family through its superclass rather than comparing QNames.

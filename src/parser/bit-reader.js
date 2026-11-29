@@ -3,6 +3,8 @@
  * Handles the SWF format's variable-width bit fields (RECT, Matrix, etc.)
  */
 
+const utf8Decoder = new TextDecoder('utf-8', { ignoreBOM: true });
+
 export class BitReader {
   /**
    * @param {Uint8Array} bytes
@@ -134,10 +136,18 @@ export class BitReader {
 
   /**
    * Read a null-terminated string (STRING).
+   * @param {boolean} [utf8=false] - Decode as UTF-8 for SWF 6 or later.
    * @returns {string}
    */
-  readString() {
+  readString(utf8 = false) {
     this.align();
+    if (utf8) {
+      const start = this._bytePos;
+      const terminator = this._bytes.indexOf(0, start);
+      const end = terminator < 0 ? this._bytes.length : terminator;
+      this._bytePos = terminator < 0 ? end : end + 1;
+      return utf8Decoder.decode(this._bytes.subarray(start, end));
+    }
     let str = '';
     while (this._bytePos < this._bytes.length) {
       const ch = this._bytes[this._bytePos++];

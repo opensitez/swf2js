@@ -30,6 +30,8 @@ import { DiagnosticsCollector } from '../../util/diagnostics.js';
  * @property {number[]} removes - Unconditional removals before the ordered mutations
  * @property {Array<{soundId?:number,soundClassName?:string,soundInfo:object}>} [sounds] - Event sounds for this frame
  * @property {string} [label]
+ * @property {string[]} [labels] - All names when more than one names the same frame
+ * @property {string[]} [namedAnchors]
  */
 
 /**
@@ -66,7 +68,8 @@ export function buildDisplayList(tags, symbolTable, diagnostics = null, opts = {
     numFrames: Math.max(0, (rawScenes[index + 1]?.offset ?? frames.length) - (scene.offset | 0)),
   }));
   for (const label of sceneTag?.labels || []) {
-    if (frames[label.frame | 0]) frames[label.frame | 0].label = label.name;
+    const frame = frames[label.frame | 0];
+    if (frame) addFrameLabel(frame, label.name);
   }
   /** @type {Record<string, CharacterInfo>} */
   const characters = {};
@@ -145,6 +148,14 @@ export function buildDisplayList(tags, symbolTable, diagnostics = null, opts = {
   return { frames, characters, scenes };
 }
 
+function addFrameLabel(frame, name) {
+  if (frame.label != null && frame.label !== name) {
+    const labels = frame.labels ?? (frame.labels = [frame.label]);
+    if (!labels.includes(name)) labels.push(name);
+  }
+  frame.label = name;
+}
+
 /**
  * @param {object[]} tags
  * @returns {TimelineFrame[]}
@@ -160,14 +171,15 @@ export function buildFramesFromTags(tags) {
   let sounds = [];
   let streamHead = null;
   let streamBlocks = [];
-  /** @type {string|undefined} */
-  let label;
+  let frameLabels = { label: undefined };
+  let namedAnchors = [];
 
   for (const tag of tags) {
     if (!tag || !tag.type) continue;
 
     if (tag.type === 'FrameLabel') {
-      label = tag.name;
+      addFrameLabel(frameLabels, tag.name);
+      if (tag.namedAnchor && tag.name) namedAnchors.push(tag.name);
       continue;
     }
 
@@ -234,8 +246,9 @@ export function buildFramesFromTags(tags) {
         frameIndex: frames.length,
         places,
         removes,
-        label,
+        ...frameLabels,
       };
+      if (namedAnchors.length) frame.namedAnchors = namedAnchors;
       if (sounds.length) frame.sounds = sounds;
       if (streamHead) frame.streamHead = streamHead;
       if (streamBlocks.length) {
@@ -250,20 +263,22 @@ export function buildFramesFromTags(tags) {
       removes = [];
       sounds = [];
       streamBlocks = [];
-      label = undefined;
+      frameLabels = { label: undefined };
+      namedAnchors = [];
     }
   }
 
   // Trailing mutations without ShowFrame — still one frame (common for single-frame SWFs)
   if (places.length || removes.length || sounds.length || frames.length === 0) {
-    if (places.length || removes.length || sounds.length || label) {
+    if (places.length || removes.length || sounds.length || frameLabels.label) {
       /** @type {TimelineFrame} */
       const frame = {
         frameIndex: frames.length,
         places,
         removes,
-        label,
+        ...frameLabels,
       };
+      if (namedAnchors.length) frame.namedAnchors = namedAnchors;
       if (sounds.length) frame.sounds = sounds;
       if (streamHead) frame.streamHead = streamHead;
       if (streamBlocks.length) {
@@ -400,8 +415,11 @@ function characterInfoFromDefine(char, diagnostics, symbolTable, opts, fontClass
         const morph = decodeMorphShape(char.rawData, char.version || 1);
         return {
           type: 'shape',
-          bounds: boundsToPixels(morph.startBounds),
-          morph: { startDraws: morph.startDraws, endDraws: morph.endDraws },
+          bounds: boundsToPixels(morph.startBounds, 0),
+          morph: {
+            startDraws: morph.startDraws, endDraws: morph.endDraws,
+            endBounds: boundsToPixels(morph.endBounds, 0),
+          },
           draws: morph.startDraws,
         };
       } catch (err) {
@@ -410,9 +428,10 @@ function characterInfoFromDefine(char, diagnostics, symbolTable, opts, fontClass
       }
     }
     case 'Sprite': {
+      const labelContext = opts.swfVersion == null ? null : { header: { version: opts.swfVersion } };
       const decoded = (char.tags || []).map((raw) => {
         try {
-          return decodeTag(raw, null, diagnostics);
+          return decodeTag(raw, raw.code === TAG.FrameLabel ? labelContext : null, diagnostics);
         } catch (err) {
           diagnostics?.warn?.(
             `Failed to decode sprite ${char.characterId} child tag: ${err.message}`,
@@ -592,12 +611,12 @@ function characterInfoFromDefine(char, diagnostics, symbolTable, opts, fontClass
  * @param {import('../../model/swf-document.js').Rect|undefined} bounds
  * @returns {{ x: number, y: number, w: number, h: number }|undefined}
  */
-function boundsToPixels(bounds) {
+function boundsToPixels(bounds, minimum = 1) {
   if (!bounds) return undefined;
   const x = (bounds.xMin || 0) / 20;
   const y = (bounds.yMin || 0) / 20;
-  const w = Math.max(1, ((bounds.xMax || 0) - (bounds.xMin || 0)) / 20);
-  const h = Math.max(1, ((bounds.yMax || 0) - (bounds.yMin || 0)) / 20);
+  const w = Math.max(minimum, ((bounds.xMax || 0) - (bounds.xMin || 0)) / 20);
+  const h = Math.max(minimum, ((bounds.yMax || 0) - (bounds.yMin || 0)) / 20);
   return { x, y, w, h };
 }
 

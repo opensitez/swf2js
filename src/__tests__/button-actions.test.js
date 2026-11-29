@@ -206,6 +206,31 @@ describe('DefineButton2 actions', () => {
     expect(events).toEqual(['push:p', 'push:P', 'push:Delete']);
   });
 
+  it('skips disabled AVM1 button actions and clears a press disabled before release', () => {
+    const { events, pointer, keyDown, root, timeline, visualState } = buttonTrackingMovie();
+    pointer('pointerdown', 5, 1);
+    events.length = 0;
+    root.push.enabled = false;
+
+    pointer('pointerup', 5, 0);
+    pointer('pointerdown', 5, 1);
+    pointer('pointerup', 5, 0);
+    keyDown('p', 80);
+    expect(timeline.hasAvm1ButtonKeyPress(112)).toBe(false);
+    expect(timeline.activateAvm1FocusedButton(root.push)).toBe(false);
+    expect(events).toEqual([]);
+    expect(visualState('push')).toBe('up');
+
+    root.push.enabled = true;
+    pointer('pointerdown', 5, 1);
+    pointer('pointerup', 5, 0);
+    keyDown('p', 80);
+    expect(events).toEqual([
+      'push:RollOver', 'push:idleToOverUp', 'push:Press', 'push:overUpToOverDown',
+      'push:Release', 'push:overDownToOverUp', 'push:p',
+    ]);
+  });
+
   it('keeps push-button capture over neighbors and delivers drag callbacks when leaving and reentering', () => {
     const { events, pointer } = buttonTrackingMovie();
     pointer('pointermove', 5, 0);
@@ -217,6 +242,24 @@ describe('DefineButton2 actions', () => {
       'push:RollOver', 'push:idleToOverUp', 'push:Press', 'push:overUpToOverDown',
       'push:DragOut', 'push:overDownToOutDown', 'push:DragOver', 'push:outDownToOverDown',
       'push:Release', 'push:overDownToOverUp',
+    ]);
+  });
+
+  it('applies live AVM1 menu tracking changes during a held press', () => {
+    const { events, pointer, root } = buttonTrackingMovie();
+    pointer('pointerdown', 5, 1);
+    events.length = 0;
+    root.push.trackAsMenu = true;
+    root.menuA.trackAsMenu = false;
+    pointer('pointermove', 25, 1);
+    expect(events).toEqual(['push:DragOut', 'push:overDownToIdle']);
+
+    root.menuA.trackAsMenu = true;
+    pointer('pointermove', 25, 1);
+    pointer('pointerup', 25, 0);
+    expect(events).toEqual([
+      'push:DragOut', 'push:overDownToIdle',
+      'menuA:DragOver', 'menuA:idleToOverDown', 'menuA:Release', 'menuA:overDownToOverUp',
     ]);
   });
 

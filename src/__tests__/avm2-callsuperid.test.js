@@ -85,10 +85,13 @@ function buildDispatchBlock(classes) {
   for (const name of names) { bytes.push(0x07, 1); qname(name); }
 
   const methods = classes.flatMap(({ traits }) => [
-    [0x47], [0xd0, 0x49, 0, 0x47], ...traits.map(({ code }) => code),
+    { code: [0x47] }, { code: [0xd0, 0x49, 0, 0x47] }, ...traits,
   ]);
   u30(methods.length);
-  for (let i = 0; i < methods.length; i++) bytes.push(0, 0, 0, 0);
+  for (const { kind } of methods) {
+    if (kind === 3) bytes.push(1, 0, 0, 0, 0); // One untyped setter parameter.
+    else bytes.push(0, 0, 0, 0);
+  }
   bytes.push(0); // metadata
   u30(classes.length);
   let methodOffset = 0;
@@ -106,8 +109,8 @@ function buildDispatchBlock(classes) {
   for (const { traits } of classes) { u30(methodOffset); bytes.push(0); methodOffset += 2 + traits.length; }
   bytes.push(0); // scripts
   u30(methods.length);
-  for (const [index, code] of methods.entries()) {
-    u30(index); bytes.push(2, 1, 0, 0); u30(code.length); bytes.push(...code, 0, 0);
+  for (const [index, { code, kind }] of methods.entries()) {
+    u30(index); bytes.push(3, kind === 3 ? 2 : 1, 0, 0); u30(code.length); bytes.push(...code, 0, 0);
   }
   return Uint8Array.from(bytes);
 }
@@ -192,4 +195,37 @@ it('retains explicit IDs without guessing the method count of an unrecognized na
   expect(callById(leaf, 41, [])).toBe(11);
   expect(callById(leaf, 4, [])).toBeUndefined();
   expect(callById(leaf, 5, [])).toBeUndefined();
+});
+
+it('inherits the complementary instance accessor when a subclass overrides one half across ABCs', () => {
+  const diagnostics = new DiagnosticsCollector();
+  const setMarker = [0xd0, 0xd1, 0x61, 6, 0x47];
+  const base = transpileAvm2(buildDispatchBlock([{ name: 'DispatchBase', parent: 'NativeBase', traits: [
+    { name: 'access', id: 0, kind: 2, override: true, code: [0xd0, 0x66, 6, 0x24, 10, 0xa0, 0x48] },
+  ] }]), diagnostics);
+  const derived = transpileAvm2(buildDispatchBlock([
+    { name: 'DispatchMiddle', parent: 'DispatchBase', traits: [] },
+    { name: 'DispatchLeaf', parent: 'DispatchMiddle', traits: [
+      { name: 'access', id: 0, kind: 3, override: true, code: setMarker },
+      { name: 'fresh', id: 0, kind: 2, code: [0x24, 42, 0x48] },
+    ] },
+  ]), diagnostics);
+  expect(diagnostics.errors()).toEqual([]);
+  expect(diagnostics.warnings()).toEqual([]);
+  const { Base, Leaf, read, write } = new Function(`${AVM2_RUNTIME_STUB}
+    _classes.NativeBase = class NativeBase {
+      get access() { return this.marker; }
+      set access(value) { this.marker = value * 2; }
+    };
+    ${base}
+    ${derived}
+    return { Base: DispatchBase, Leaf: DispatchLeaf, read: _avm2GetProperty, write: _avm2SetProperty };
+  `)();
+  const baseOnly = new Base(), leaf = new Leaf();
+  write(baseOnly, 'access', 5, ['access']);
+  expect(read(baseOnly, 'access')).toBe(20);
+  write(leaf, 'access', 5, ['access']);
+  expect(read(leaf, 'access')).toBe(15);
+  expect(read(leaf, 'fresh')).toBe(42);
+  expect(() => write(leaf, 'fresh', 5, ['fresh'])).toThrow(TypeError);
 });

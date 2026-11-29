@@ -26,6 +26,22 @@ function makeRuntime(bytes, timelineSource = '', version, options = {}) {
 }
 
 describe('AVM1 target paths', () => {
+  it('keeps script name values separate from the native instance name', () => {
+    const { root, globals, traces, run } = makeRuntime([
+      ...push('_name'), ...push('instance'), 0x1d,
+      ...push('name'), 0x96, 1, 0, 3, 0x1d,
+      ...push('name'), 0x1c, 0x26,
+      ...push('name'), ...push(12), 0x1d,
+      ...push('name'), 0x1c, 0x26,
+      ...push('_name'), 0x1c, 0x26,
+      ...push(''), ...push(13), 0x22, 0x26,
+    ], '', 7);
+    for (const clip of [root, new globals.MovieClip()]) {
+      run.call(clip);
+      expect(traces.splice(0)).toEqual([undefined, 12, 'instance', 'instance']);
+    }
+  });
+
   it('keeps authored x and y independent from movie clip display coordinates', () => {
     const receiver = [...push('this'), 0x1c];
     const { root, globals, traces, run } = makeRuntime([
@@ -199,6 +215,45 @@ describe('AVM1 target paths', () => {
     clip._width = 0;
     run.call(clip);
     expect(traces).toEqual([0, 20, 0, 20]);
+  });
+
+  it.each([5, 8])('reads drawing-only native dimensions without overwriting script members in SWF %i', version => {
+    const receiver = [...push('this'), 0x1c];
+    const { root, traces, run } = makeRuntime([
+      ...push('width'), ...push('layout width'), 0x1d,
+      ...receiver, ...push('height'), ...push(123), 0x4f,
+      ...receiver, ...push('_width'), 0x4e, 0x26,
+      ...push('_height'), 0x1c, 0x26,
+      ...push(''), ...push(8), 0x22, 0x26,
+      ...push(''), ...push(9), 0x22, 0x26,
+      ...push('this:width'), 0x1c, 0x26,
+      ...receiver, ...push('height'), 0x4e, 0x26,
+    ], '', version);
+    const parent = root.createEmptyMovieClip('holder', 1);
+    parent._xscale = 300;
+    parent._yscale = 400;
+    const clip = parent.createEmptyMovieClip('layer', 1);
+    clip._xscale = 150;
+    clip._yscale = 200;
+    const child = clip.createEmptyMovieClip('child', 1);
+    child._x = 20;
+    child._y = 6;
+    clip.beginFill(0);
+    clip.drawRect(5, 10, 10, 4);
+    clip.endFill();
+    child.beginFill(0);
+    child.drawRect(0, 0, 4, 3);
+    child.endFill();
+
+    run.call(clip);
+    expect(traces.splice(0)).toEqual([28.5, 16, 28.5, 16, 'layout width', 123]);
+    expect([clip._width, clip._height]).toEqual([28.5, 16]);
+    clip.clear();
+    run.call(clip);
+    expect(traces.splice(0)).toEqual([6, 6, 6, 6, 'layout width', 123]);
+    child.clear();
+    run.call(clip);
+    expect(traces).toEqual([0, 0, 0, 0, 'layout width', 123]);
   });
 
   it('sizes placed and attached sprite artwork through AVM1 members and indexed properties', () => {

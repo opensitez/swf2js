@@ -56,6 +56,27 @@ function drawingContext() {
 }
 
 describe('AVM1 attachMovie', () => {
+  it('inherits movie clip prototype mixins without overwriting authored accessor storage', () => {
+    const { root, factoryCalls, provider } = runInNewContext(`
+      ${AVM1_RUNTIME_STUB}
+      var factoryCalls = [];
+      Avm1MovieClip.prototype.createClassObject = function (klass) { factoryCalls.push([this.name, klass]); };
+      var created = root.createEmptyMovieClip('created', 1);
+      root.createClassObject('Menu');
+      created.createClassObject('Menu');
+      var provider = { entries: ['File'] };
+      created.__dataProvider = ['row'];
+      created.addProperty('dataProvider',
+        function () { return this.menuDataProvider; },
+        function (value) { this.menuDataProvider = value; });
+      created.dataProvider = provider;
+      ({ root, factoryCalls, provider });
+    `);
+    expect(factoryCalls).toEqual([['root', 'Menu'], ['created', 'Menu']]);
+    expect(root.created.dataProvider).toBe(provider);
+    expect(root.created.__dataProvider).toEqual(['row']);
+  });
+
   it('dispatches authored unload and script-defined descendant unloads after display-list removal', () => {
     const operands = [0, ...Buffer.from('unloaded'), 0, 5, 1];
     const bytecode = [0x96, operands.length, 0, ...operands, 0x1d, 0];
@@ -192,10 +213,14 @@ describe('AVM1 attachMovie', () => {
       function Linked() {
         globals.MovieClip.call(this);
         events.push(['constructor', this.parent.player === this, this.parent.hint.name]);
+        this.constructed = true;
       }
       Linked.prototype = Object.create(Base.prototype);
       globals.Object.registerClass('linked.Symbol', Linked);
-      FRAME_SCRIPTS[0] = [function () { this.started = true; }];
+      FRAME_SCRIPTS[0] = [function () {
+        events.push(['root frame', this.player.constructed, this.player.ready]);
+        this.started = true;
+      }];
       SPRITE_FRAME_SCRIPTS[7] = [ [function () { this.ready = true; }] ];
       timeline.enter();
       timeline.stop();
@@ -204,15 +229,17 @@ describe('AVM1 attachMovie', () => {
     const first = root.player;
     expect(first).toBeInstanceOf(Linked);
     expect(typeof first.gotoAndStop).toBe('function');
-    expect(events).toEqual([['constructor', true, 'hint'], ['load', 12, 'hint', true, true]]);
+    expect(events).toEqual([
+      ['constructor', true, 'hint'], ['root frame', true, undefined], ['load', 12, 'hint', true, true],
+    ]);
     engine.tick();
-    expect(events).toHaveLength(2);
+    expect(events).toHaveLength(3);
     engine.gotoAndStop(2);
     engine.gotoAndStop(3);
     expect(root.player).toBeInstanceOf(Linked);
     expect(root.player).not.toBe(first);
     expect(events).toEqual([
-      ['constructor', true, 'hint'], ['load', 12, 'hint', true, true],
+      ['constructor', true, 'hint'], ['root frame', true, undefined], ['load', 12, 'hint', true, true],
       ['constructor', true, 'hint'], ['load', 12, 'hint', true, true],
     ]);
   });
@@ -251,6 +278,66 @@ describe('AVM1 attachMovie', () => {
     expect(events).toEqual([[true, 'copy', 24, 7], [7, 0, true]]);
     expect(child._swoofCharacterId).toBe(7);
     expect(displayList[2]._clip).toBe(child);
+  });
+
+  it('measures registered linked sprites with script-created artwork and retains explicit dimensions', () => {
+    const { root, panel, fixed, drawRectangle, addChildArtwork, readSize, setMember, setProperty } =
+      new Function('EXPORT_ASSETS', 'CHARACTERS', `
+        var displayList = {}, SWF_VERSION = 7;
+        ${AVM1_RUNTIME_STUB}
+        function Panel() {}
+        Panel.prototype = new globals.MovieClip();
+        function Fixed() { this.height = 15; }
+        Fixed.prototype = new globals.MovieClip();
+        globals.Object.registerClass('panel', Panel);
+        globals.Object.registerClass('fixed', Fixed);
+        function drawRectangle(clip, x, y, width, height) {
+          clip.beginFill(0x123456);
+          clip.drawRect(x, y, width, height);
+          clip.endFill();
+        }
+        function addChildArtwork(parent) {
+          var child = parent.createEmptyMovieClip('branch', 1);
+          child.x = 20;
+          child.y = 6;
+          drawRectangle(child, 0, 0, 6, 4);
+          return child;
+        }
+        function readSize(clip) {
+          return [_member(clip, '_width'), _member(clip, '_height'), _getProperty(clip, 8), _getProperty(clip, 9)];
+        }
+        return {
+          root, drawRectangle, addChildArtwork, readSize, setMember: _setMember, setProperty: _setProperty,
+          panel: root.attachMovie('panel', 'panel', 1),
+          fixed: root.attachMovie('fixed', 'fixed', 2, { _width: 0 }),
+        };
+      `)([{ id: 7, name: 'panel' }, { id: 8, name: 'fixed' }], {
+        7: { type: 'sprite', frames: [{}] }, 8: { type: 'sprite', frames: [{}] },
+      });
+    expect(readSize(panel)).toEqual([0, 0, 0, 0]);
+    drawRectangle(panel, 2, -3, 12, 8);
+    const child = addChildArtwork(panel);
+    expect(readSize(panel)).toEqual([24, 13, 24, 13]);
+    setMember(root, '_yscale', 300);
+    expect(readSize(panel)).toEqual([24, 13, 24, 13]);
+    setMember(panel, '_xscale', -150);
+    setMember(panel, '_yscale', 200);
+    expect(readSize(panel)).toEqual([36, 26, 36, 26]);
+    setMember(panel, '_rotation', 90);
+    expect(readSize(panel)).toEqual([26, 36, 26, 36]);
+    child.removeMovieClip();
+    expect(readSize(panel)).toEqual([16, 18, 16, 18]);
+
+    setMember(panel, '_width', 0);
+    expect(readSize(panel)).toEqual([0, 18, 0, 18]);
+    setProperty(panel, 9, 11);
+    addChildArtwork(panel);
+    expect(readSize(panel)).toEqual([0, 11, 0, 11]);
+    setProperty(panel, 8, 17);
+    setMember(panel, '_height', 0);
+    expect(readSize(panel)).toEqual([17, 0, 17, 0]);
+    drawRectangle(fixed, 0, 0, 50, 30);
+    expect(readSize(fixed)).toEqual([0, 15, 0, 15]);
   });
 
   it('binds attached sprite children before its constructor and runs their actions in order', () => {
