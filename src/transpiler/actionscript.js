@@ -6,32 +6,12 @@
 
 import { TAG } from '../decoder/tag-types.js';
 import { decodeTag } from '../decoder/tag-decoder.js';
+import { decodeButton } from '../decoder/button-decoder.js';
 import { BitReader } from '../parser/bit-reader.js';
-import { transpileAvm1WithMeta, AVM1_RUNTIME_STUB } from './avm1/avm1-transpiler.js';
-import { transpileAvm2, AVM2_RUNTIME_STUB } from './avm2/avm2-transpiler.js';
-
-/** CLIPEVENTFLAGS bit → AVM1 handler property name */
-const CLIP_EVENT_HANDLERS = [
-  [0x00001, 'onLoad'],
-  [0x00002, 'onEnterFrame'],
-  [0x00004, 'onUnload'],
-  [0x00008, 'onMouseMove'],
-  [0x00010, 'onMouseDown'],
-  [0x00020, 'onMouseUp'],
-  [0x00040, 'onKeyDown'],
-  [0x00080, 'onKeyUp'],
-  [0x00100, 'onData'],
-  [0x00200, 'onInitialize'],
-  [0x00400, 'onPress'],
-  [0x00800, 'onRelease'],
-  [0x01000, 'onReleaseOutside'],
-  [0x02000, 'onRollOver'],
-  [0x04000, 'onRollOut'],
-  [0x08000, 'onDragOver'],
-  [0x10000, 'onDragOut'],
-  [0x20000, 'onKeyPress'],
-  [0x40000, 'onConstruct'],
-];
+import { OP } from './avm1/avm1-opcodes.js';
+import { transpileAvm1WithMeta } from './avm1/avm1-transpiler.js';
+import { AVM1_RUNTIME_BOOTSTRAP, AVM1_RUNTIME_STUB, CLIP_EVENT_HANDLERS } from '../runtime/avm1-runtime.js';
+import { transpileAvm2, AVM2_RUNTIME_BOOTSTRAP, AVM2_RUNTIME_STUB } from './avm2/avm2-transpiler.js';
 
 /** @import { DiagnosticsCollector } from '../util/diagnostics.js' */
 
@@ -41,6 +21,7 @@ const CLIP_EVENT_HANDLERS = [
  * @property {Array<{ name: string, flags: number, jsSource: string }>} avm2Blocks
  * @property {string[]} jsFragments
  * @property {string} fullJs
+ * @property {Map<number, string[]>} legacyButtonScripts - button handlers compiled in movie tag order
  * @property {boolean} needsSwflib - true when bundle should load swflib.js
  */
 
@@ -52,6 +33,10 @@ const CLIP_EVENT_HANDLERS = [
  * @param {object} [opts]
  * @param {boolean} [opts.skeletonOnly=false]
  * @param {number} [opts.maxAbcMethods=Infinity]
+ * @param {boolean} [opts.deferAvm2Initializers=false]
+ * @param {boolean} [opts.sharedAvm1Runtime=false]
+ * @param {boolean} [opts.sharedAvm2Runtime=false]
+ * @param {number} [opts.swfVersion]
  * @returns {CompiledActionScript}
  */
 export function transpileActionScript(tags, diagnostics, opts = {}) {
@@ -61,10 +46,19 @@ export function transpileActionScript(tags, diagnostics, opts = {}) {
   const avm2Blocks = [];
   /** @type {string[]} */
   const jsFragments = [];
+  let avm2BlockIndex = 0;
+  const sharedAvm1Runtime = opts.sharedAvm1Runtime;
+  const decodingContext = { header: { version: opts.swfVersion } };
+  // Unversioned bytecode retains the historical function lookup heuristic.
+  let nameSpellings;
+  if (opts.swfVersion > 0) nameSpellings = opts.swfVersion < 7 ? new Map() : null;
+  const legacyButtonScripts = new Map();
+  let hasButtonActions = false;
 
   let frameIndex = 0;
 
-  for (const tag of tags) {
+  for (const [index, tag] of tags.entries()) {
+    const previousTag = tags[index - 1];
     if (tag.type === 'ShowFrame') {
       frameIndex++;
       continue;
@@ -74,50 +68,77 @@ export function transpileActionScript(tags, diagnostics, opts = {}) {
     if (
       (tag.type === 'PlaceObject2' || tag.type === 'PlaceObject3') &&
       tag.clipActions &&
-      tag.clipActions.length &&
-      tag.name
+      tag.clipActions.length
     ) {
-      const bound = wrapClipActions(tag, frameIndex, null, diagnostics);
+      const bound = wrapClipActions(tag, frameIndex, null, diagnostics, sharedAvm1Runtime, nameSpellings, previousTag);
       for (const w of bound) {
         avm1Scripts.push({ frameIndex, jsSource: w });
         jsFragments.push(w);
       }
     }
 
-    if (tag.type === 'DoAction') {
-      const meta = transpileAvm1WithMeta(tag.bytecode, diagnostics, {
+    if (tag.type === 'Button' && tag.rawData) {
+      let actions;
+      try { actions = decodeButton(tag.rawData, tag.version || 2).actions; }
+      catch (_) { continue; } // The display-list compiler reports malformed buttons.
+      hasButtonActions ||= actions.length > 0;
+      if ((nameSpellings || sharedAvm1Runtime || previousTag?.code === 253) && actions.length) {
+        // Compile in tag order so button scripts can also contribute companion URLs.
+        legacyButtonScripts.set(tag.characterId, actions.map((action, index) => {
+          const { bytecode, entryOffset } = linkedActionSource(action.bytecode, previousTag, action.bytecodeOffset ?? null, tag.rawData.length);
+          return transpileAvm1WithMeta(bytecode, diagnostics, {
+            entryOffset, timelineDeclarations: true,
+            sharedAvm1Runtime, nameSpellings, useRuntimeNumbers: true, label: `button_${tag.characterId}_action_${index}`,
+          }).js;
+        }));
+      }
+    } else if (tag.type === 'DoAction') {
+      const { bytecode, entryOffset } = linkedActionSource(tag.bytecode, previousTag);
+      const meta = transpileAvm1WithMeta(bytecode, diagnostics, {
+        entryOffset,
+        timelineDeclarations: true,
+        sharedAvm1Runtime,
+        nameSpellings,
+        useRuntimeNumbers: true,
         label: `frame_${frameIndex}`,
       });
       // Root DoAction runs when the playhead enters this frame — not at load.
       const wrapped = wrapAvm1Script(`frame ${frameIndex} DoAction`, meta.js, {
         frameIndex,
-        seedProps: meta.seedProps,
+        sharedAvm1Runtime,
       });
       avm1Scripts.push({ frameIndex, jsSource: wrapped });
       jsFragments.push(wrapped);
     } else if (tag.type === 'DoInitAction') {
-      const meta = transpileAvm1WithMeta(tag.bytecode, diagnostics, {
+      const { bytecode, entryOffset } = linkedActionSource(tag.bytecode, previousTag, 2);
+      const meta = transpileAvm1WithMeta(bytecode, diagnostics, {
+        entryOffset,
+        sharedAvm1Runtime,
+        nameSpellings,
+        useRuntimeNumbers: true,
+        scopeLookup: true,
         label: `sprite_${tag.spriteId}`,
       });
       // DoInitAction (#initclip) runs once at load / first define.
       const wrapped = wrapAvm1Script(`sprite ${tag.spriteId} DoInitAction`, meta.js, {
         spriteId: tag.spriteId,
-        seedProps: meta.seedProps,
+        sharedAvm1Runtime,
         init: true,
       });
       avm1Scripts.push({ frameIndex, spriteId: tag.spriteId, jsSource: wrapped });
       jsFragments.push(wrapped);
     } else if (tag.type === 'Sprite' && Array.isArray(tag.tags)) {
       let spriteFrame = 0;
-      for (const raw of tag.tags) {
+      for (const [spriteTagIndex, raw] of tag.tags.entries()) {
+        const previousSpriteTag = tag.tags[spriteTagIndex - 1];
         if (raw.code === TAG.ShowFrame) {
           spriteFrame++;
         } else if (raw.code === TAG.PlaceObject2 || raw.code === TAG.PlaceObject3) {
           // Sprite-internal PlaceObject may carry on(release) handlers.
           try {
-            const placed = decodeTag(raw, null, diagnostics);
-            if (placed && placed.clipActions && placed.clipActions.length && placed.name) {
-              const bound = wrapClipActions(placed, spriteFrame, tag.characterId, diagnostics);
+            const placed = decodeTag(raw, decodingContext, diagnostics);
+            if (placed && placed.clipActions && placed.clipActions.length) {
+              const bound = wrapClipActions(placed, spriteFrame, tag.characterId, diagnostics, sharedAvm1Runtime, nameSpellings, previousSpriteTag);
               for (const w of bound) {
                 avm1Scripts.push({ frameIndex: spriteFrame, spriteId: tag.characterId, jsSource: w });
                 jsFragments.push(w);
@@ -125,7 +146,14 @@ export function transpileActionScript(tags, diagnostics, opts = {}) {
             }
           } catch (_) {}
         } else if (raw.code === TAG.DoAction) {
-          const meta = transpileAvm1WithMeta(raw.data, diagnostics, {
+          const { bytecode, entryOffset } = linkedActionSource(raw.data, previousSpriteTag);
+          const meta = transpileAvm1WithMeta(bytecode, diagnostics, {
+            entryOffset,
+            timelineDeclarations: true,
+            spriteFrameScope: opts.swfVersion >= 6,
+            sharedAvm1Runtime,
+            nameSpellings,
+            useRuntimeNumbers: true,
             label: `sprite_${tag.characterId}`,
           });
           // Nested sprite frame scripts: register for that sprite's playhead (not root load).
@@ -135,19 +163,25 @@ export function transpileActionScript(tags, diagnostics, opts = {}) {
             {
               spriteId: tag.characterId,
               frameIndex: spriteFrame,
-              seedProps: meta.seedProps,
+              sharedAvm1Runtime,
             }
           );
           avm1Scripts.push({ frameIndex: spriteFrame, spriteId: tag.characterId, jsSource: wrapped });
           jsFragments.push(wrapped);
         } else if (raw.code === TAG.DoInitAction && raw.data.length >= 2) {
           const spriteId = raw.data[0] | (raw.data[1] << 8);
-          const meta = transpileAvm1WithMeta(raw.data.slice(2), diagnostics, {
+          const { bytecode, entryOffset } = linkedActionSource(raw.data.subarray(2), previousSpriteTag, 2);
+          const meta = transpileAvm1WithMeta(bytecode, diagnostics, {
+            entryOffset,
+            sharedAvm1Runtime,
+            nameSpellings,
+            useRuntimeNumbers: true,
+            scopeLookup: true,
             label: `sprite_${spriteId}`,
           });
           const wrapped = wrapAvm1Script(`sprite ${spriteId} DoInitAction`, meta.js, {
             spriteId,
-            seedProps: meta.seedProps,
+            sharedAvm1Runtime,
             init: true,
           });
           avm1Scripts.push({ frameIndex: spriteFrame, spriteId, jsSource: wrapped });
@@ -160,6 +194,7 @@ export function transpileActionScript(tags, diagnostics, opts = {}) {
           const jsSource = transpileAvm2(abcData, diagnostics, {
             skeletonOnly: opts.skeletonOnly,
             maxMethods: opts.maxAbcMethods,
+            blockId: avm2BlockIndex++,
           });
           avm2Blocks.push({ name, flags, jsSource });
           jsFragments.push(jsSource);
@@ -169,6 +204,7 @@ export function transpileActionScript(tags, diagnostics, opts = {}) {
       const jsSource = transpileAvm2(tag.abcData, diagnostics, {
         skeletonOnly: opts.skeletonOnly,
         maxMethods: opts.maxAbcMethods,
+        blockId: avm2BlockIndex++,
       });
       avm2Blocks.push({ name: tag.name ?? '', flags: tag.flags ?? 0, jsSource });
       jsFragments.push(jsSource);
@@ -177,18 +213,54 @@ export function transpileActionScript(tags, diagnostics, opts = {}) {
 
   // AVM glue + game scripts only — swflib.js is emitted as a separate file by the bundle emitter
   const headerStubs = [];
-  if (avm1Scripts.length > 0) headerStubs.push(AVM1_RUNTIME_STUB);
-  if (avm2Blocks.length > 0) headerStubs.push(AVM2_RUNTIME_STUB);
+  if (avm1Scripts.length > 0 || hasButtonActions) {
+    if (!sharedAvm1Runtime && opts.swfVersion) headerStubs.push(`var SWF_VERSION = ${Number(opts.swfVersion) || 0};`);
+    headerStubs.push(sharedAvm1Runtime ? AVM1_RUNTIME_BOOTSTRAP : AVM1_RUNTIME_STUB);
+  }
+  if (avm2Blocks.length > 0) {
+    headerStubs.push(opts.sharedAvm2Runtime ? AVM2_RUNTIME_BOOTSTRAP : AVM2_RUNTIME_STUB);
+  }
 
-  const fullJs = [...headerStubs, ...jsFragments].join('\n\n');
+  const fullJs = [
+    ...headerStubs,
+    ...jsFragments,
+    ...(avm2Blocks.length > 0 && !opts.deferAvm2Initializers ? ['_runAvm2Initializers();'] : []),
+  ].join('\n\n');
 
   return {
     avm1Scripts,
     avm2Blocks,
     jsFragments,
     fullJs,
-    needsSwflib: avm1Scripts.length > 0 || avm2Blocks.length > 0,
+    legacyButtonScripts,
+    needsSwflib: avm1Scripts.length > 0 || hasButtonActions || avm2Blocks.length > 0,
   };
+}
+
+function bridgeJumpTarget(bytes, offset) {
+  if (bytes[offset] !== OP.Jump || bytes[offset + 1] !== 2 || bytes[offset + 2] !== 0) return null;
+  const displacement = bytes[offset + 3] | (bytes[offset + 4] << 8);
+  return offset + 5 + ((displacement << 16) >> 16);
+}
+
+function linkedActionSource(bytecode, previousTag, bodyOffset = 0, bodyLength = bodyOffset + bytecode.length) {
+  const prefix = previousTag?.code === 253 ? previousTag.data : null;
+  if (!prefix || prefix.length < 10 || bodyLength < 0x3f || !Number.isInteger(bodyOffset) ||
+      bodyOffset < 0 || bodyOffset + bytecode.length > bodyLength) return { bytecode, entryOffset: 0 };
+  // Obfuscated long-form action carriers can branch into the adjacent tag 253.
+  // The final two Jump records bridge in both directions across the tag header.
+  const bridge = prefix.length - 10;
+  const bodyStart = prefix.length + 6;
+  const entryOffset = bodyStart + bodyOffset;
+  const returnTarget = bridgeJumpTarget(prefix, bridge);
+  const hiddenTarget = bridgeJumpTarget(prefix, bridge + 5);
+  if (returnTarget == null || returnTarget < bodyStart || returnTarget >= bodyStart + bodyLength ||
+      hiddenTarget == null || hiddenTarget < 0 || hiddenTarget >= bridge) return { bytecode, entryOffset: 0 };
+
+  const source = new Uint8Array(entryOffset + bytecode.length);
+  source.set(prefix);
+  source.set(bytecode, entryOffset);
+  return { bytecode: source, entryOffset };
 }
 
 /**
@@ -197,19 +269,26 @@ export function transpileActionScript(tags, diagnostics, opts = {}) {
  * @param {object} [opts]
  * @param {number} [opts.frameIndex]
  * @param {number|null} [opts.spriteId]
- * @param {string[]} [opts.seedProps]
+ * @param {boolean} [opts.sharedAvm1Runtime]
  * @param {boolean} [opts.init] - DoInitAction: run once at load
+ * @param {boolean} [opts.clipRegistration] - installs timeline clip actions
  * @returns {string}
  */
 function wrapAvm1Script(label, body, opts = {}) {
-  const { frameIndex = 0, spriteId = null, seedProps, init = false } = opts;
-  const seedLit =
-    seedProps && seedProps.length > 0 ? `, ${JSON.stringify(seedProps.slice(0, 80))}` : '';
-  const fn = `function () {\n${indent(body)}\n}`;
+  const { frameIndex = 0, spriteId = null, init = false, sharedAvm1Runtime, clipRegistration } = opts;
+  const bodyFunction = `function () {\n${indent(body)}\n}`;
+  const fn = clipRegistration ? `_avm1MarkClipRegistration(${bodyFunction})` : bodyFunction;
+
+  if (sharedAvm1Runtime) {
+    const registration = init
+      ? `_avm1InitScript(${spriteId}, ${fn});`
+      : `_avm1FrameScript(${spriteId}, ${frameIndex}, ${fn});`;
+    return `/* ${label} */\n${registration}`;
+  }
 
   // Init clips execute immediately when the bundle loads.
   if (init) {
-    const mc = spriteId != null ? `_clip(${spriteId}${seedLit})` : `root`;
+    const mc = spriteId != null ? `_clip(${spriteId})` : `root`;
     return `/* ${label} */\nrunClipScript(${mc}, ${fn});`;
   }
 
@@ -222,14 +301,11 @@ function wrapAvm1Script(label, body, opts = {}) {
   }
 
   // Sprite timeline: register on that character's frame list (run when sprite playhead enters).
-  const seedLine =
-    seedProps && seedProps.length > 0 ? `  _clip(${spriteId}${seedLit});\n` : '';
   return (
     `/* ${label} */\n` +
     `(function () {\n` +
     `  var _ss = SPRITE_FRAME_SCRIPTS[${spriteId}] || (SPRITE_FRAME_SCRIPTS[${spriteId}] = []);\n` +
     `  (_ss[${frameIndex}] || (_ss[${frameIndex}] = [])).push(${fn});\n` +
-    seedLine +
     `})();`
   );
 }
@@ -239,16 +315,20 @@ function indent(src) {
 }
 
 /**
- * Bind PlaceObject CLIPACTIONS onto a named instance when the host frame is entered.
- * @param {object} place - decoded PlaceObject2/3 with name + clipActions
+ * Bind PlaceObject clip actions onto the live placement when the host frame is entered.
+ * @param {object} place - decoded PlaceObject2/3 with depth and clipActions
  * @param {number} frameIndex
  * @param {number|null} hostSpriteId - null = root timeline
  * @param {DiagnosticsCollector} diagnostics
+ * @param {boolean} sharedAvm1Runtime
+ * @param {Map<string, string>|null|undefined} nameSpellings
+ * @param {object} [previousTag]
  * @returns {string[]}
  */
-function wrapClipActions(place, frameIndex, hostSpriteId, diagnostics) {
+function wrapClipActions(place, frameIndex, hostSpriteId, diagnostics, sharedAvm1Runtime, nameSpellings, previousTag) {
   const name = String(place.name || '');
-  if (!name || !place.clipActions || !place.clipActions.length) return [];
+  const depth = Number.isInteger(place.depth) ? place.depth : null;
+  if ((!name && depth == null) || !place.clipActions?.length) return [];
   const nameLit = JSON.stringify(name);
   const charId = place.characterId != null ? (place.characterId | 0) : null;
   /** @type {string[]} */
@@ -260,29 +340,39 @@ function wrapClipActions(place, frameIndex, hostSpriteId, diagnostics) {
     const handlers = CLIP_EVENT_HANDLERS.filter(([bit]) => (ca.eventFlags & bit) !== 0).map(([, n]) => n);
     if (!handlers.length) continue;
 
-    const meta = transpileAvm1WithMeta(ca.bytecode, diagnostics, {
-      label: `${name}_${handlers.join('_')}`,
+    const { bytecode, entryOffset } = linkedActionSource(ca.bytecode, previousTag, ca.bytecodeOffset ?? null, place.clipActionTagLength);
+    const meta = transpileAvm1WithMeta(bytecode, diagnostics, {
+      entryOffset,
+      timelineDeclarations: true,
+      clipActionScope: true,
+      sharedAvm1Runtime,
+      nameSpellings,
+      useRuntimeNumbers: true,
+      label: `${name || `depth_${depth}`}_${handlers.join('_')}`,
     });
     if (!meta.js || !meta.js.trim()) continue;
 
-    const assignLines = handlers
-      .map((h) => {
-        if (h === 'onLoad' || h === 'onInitialize' || h === 'onConstruct') {
-          return `  mc.${h} = _fn;\n  try { _fn.call(mc); } catch (_e) {}`;
-        }
-        return `  mc.${h} = _fn;`;
-      })
-      .join('\n');
+    const label = `clip ${name || `depth ${depth}`} ${handlers.join('+')} @${frameIndex}`;
+    const keyCode = ca.keyCode != null ? (ca.keyCode | 0) : 0;
+    if (sharedAvm1Runtime) {
+      const fn = `function () {\n${indent(meta.js)}\n}`;
+      out.push(
+        `/* ${label} */\n` +
+        `_avm1ClipAction(${hostSpriteId}, ${frameIndex}, ${nameLit}, ${charId}, ${ca.eventFlags | 0}, ${keyCode}, ${i}, ${fn}, ${depth});`
+      );
+      continue;
+    }
 
     const body =
-      `var mc = _ensureNamedClip(${nameLit}${charId != null ? `, ${charId}` : ''});\n` +
+      `var mc = _resolveAvm1ActionClip(this, ${hostSpriteId}, ${depth}, ${nameLit}, ${charId});\n` +
+      `if (!mc) return;\n` +
       `var _fn = function () {\n${indent(meta.js)}\n};\n` +
-      assignLines;
+      `_avm1InstallClipAction(mc, ${ca.eventFlags | 0}, ${JSON.stringify(`${keyCode}:${frameIndex}:${i}`)}, _fn);`;
 
-    const label = `clip ${name} ${handlers.join('+')} @${frameIndex}`;
     const wrapped = wrapAvm1Script(label, body, {
       frameIndex,
       spriteId: hostSpriteId,
+      clipRegistration: true,
     });
     out.push(wrapped);
   }

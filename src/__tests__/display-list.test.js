@@ -38,4 +38,43 @@ describe('display-list', () => {
     expect(engine).toContain('enter: function');
     expect(() => acorn.parse(engine, { ecmaVersion: 2020 })).not.toThrow();
   });
+
+  it('decodes static text and EditText flags for Pacman and Learn to Fly', async () => {
+    const fixtures = [
+      {
+        file: 'flasharchive/Pacman.swf',
+        staticText: ['29', 'PLAY GAME'],
+        editText: { id: '22', variableName: 'kval', wordWrap: false, multiline: false, html: false, hasText: false },
+      },
+      {
+        file: 'Swf/learn-to-fly.swf',
+        staticText: ['33', 'LEARN TO FLY'],
+        editText: { id: '329', variableName: '_root.casha', wordWrap: true, multiline: true, html: true, hasText: true },
+      },
+    ];
+
+    for (const fixture of fixtures) {
+      const diag = new DiagnosticsCollector();
+      const bytes = new Uint8Array(readFileSync(fixture.file));
+      const { doc } = await parse(bytes, diag);
+      const { tags, symbolTable } = decode(doc, diag);
+      const { characters } = buildDisplayList(tags, symbolTable, diag);
+
+      const [staticId, staticText] = fixture.staticText;
+      expect(characters[staticId].kind).toBe('static');
+      expect(characters[staticId].text).toBe(staticText);
+
+      const field = characters[fixture.editText.id];
+      expect(field.kind).toBe('edit');
+      expect(field.variableName).toBe(fixture.editText.variableName);
+      expect(field.readOnly).toBe(true);
+      expect(field.editable).toBe(false);
+      expect(field.border).toBe(false);
+      expect(field.multiline).toBe(fixture.editText.multiline);
+      expect(field.wordWrap).toBe(fixture.editText.wordWrap);
+      expect(field.html).toBe(fixture.editText.html);
+      expect(field.hasText).toBe(fixture.editText.hasText);
+      if (fixture.editText.html) expect(field.text).toContain('<font');
+    }
+  });
 });

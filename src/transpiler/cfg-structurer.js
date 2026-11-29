@@ -26,10 +26,13 @@
  *
  * @param {BasicBlock[]} blocks - Ordered by ascending `id`
  * @param {number} [entryId]
+ * @param {string} [implicitExit] - Statement that leaves the bytecode region
+ * @param {() => string[]} [emitDispatcher] - Fallback when branches cannot be emitted without dropping a transfer
  * @returns {string[]}
  */
-export function structureCfg(blocks, entryId) {
+export function structureCfg(blocks, entryId, implicitExit, emitDispatcher) {
   if (blocks.length === 0) return [];
+  if (implicitExit) blocks = connectImplicitExits(blocks, implicitExit);
 
   const startId = entryId ?? blocks[0].id;
   /** @type {Map<number, BasicBlock>} */
@@ -51,11 +54,41 @@ export function structureCfg(blocks, entryId) {
   // For very large/complex CFGs, cap dominator cost; iterative doms on <=2000 blocks is ~1ms
   const doms = computeDominators(startId, rBlocks, preds);
   const naturalLoops = findNaturalLoops(rBlocks, succs, preds, doms, orderIndex);
+  if (emitDispatcher) {
+    // The structured loop emitter picks one follow block. With multiple exits
+    // inside nested loops it can inline an exit in the wrong loop and re-run a latch.
+    for (const [outerHeader, outer] of naturalLoops) {
+      for (const [innerHeader, inner] of naturalLoops) {
+        if (outer.body.has(innerHeader) && !inner.body.has(outerHeader) &&
+            (outer.exits.size > 1 || inner.exits.size > 1)) return emitDispatcher();
+      }
+    }
+  }
   const postDoms = computePostDominators(rBlocks, succs, preds, orderIndex);
   const fwdReach = computeForwardReachable(rBlocks, succs, orderIndex);
 
   const out = [];
   const emitted = new Set();
+  const loopRegions = [];
+  let nextJoinLabel = 0;
+  let unresolvedTransfer = false;
+
+  function emitRegion(id, stopId, loopHeader, loopExit, scopeVisited, depth) {
+    if (loopHeader === null || stopId === null) {
+      emitRegionBody(id, stopId, loopHeader, loopExit, scopeVisited, depth);
+      return;
+    }
+    const region = { stopId, loopHeader, label: null };
+    const start = out.length;
+    loopRegions.push(region);
+    emitRegionBody(id, stopId, loopHeader, loopExit, scopeVisited, depth);
+    loopRegions.pop();
+    if (region.label) {
+      for (let index = start; index < out.length; index++) out[index] = '  ' + out[index];
+      out.splice(start, 0, `${region.label}: {`);
+      out.push('}');
+    }
+  }
 
   /**
    * Emit structured code starting at `id`, stopping before `stopId` (merge point).
@@ -66,7 +99,7 @@ export function structureCfg(blocks, entryId) {
    * @param {Set<number>} scopeVisited
    * @param {number} depth
    */
-  function emitRegion(id, stopId, loopHeader, loopExit, scopeVisited, depth) {
+  function emitRegionBody(id, stopId, loopHeader, loopExit, scopeVisited, depth) {
     let cur = id;
     while (cur !== null && cur !== undefined && cur !== stopId) {
       if (depth > 80) {
@@ -84,15 +117,24 @@ export function structureCfg(blocks, entryId) {
         return;
       }
 
+      // An inner arm can skip its join and go straight to an enclosing join,
+      // such as the increment shared by hits and misses in a collision loop.
+      const join = loopHeader === null ? null
+        : loopRegions.find(region => region.loopHeader === loopHeader && region.stopId === cur);
+      if (join) {
+        join.label ??= `_cfgJoin${nextJoinLabel++}`;
+        out.push(`break ${join.label};`);
+        return;
+      }
+
       if (scopeVisited.has(cur) || emitted.has(cur)) {
-        // Shared tail or irreducible jump: if not yet emitted anywhere, we wouldn't be here;
-        // if already emitted, jump target can't be re-emitted cleanly inline without duplication.
-        // For small shared return/tail blocks (<= 4 stmts, terminates), inline cleanly!
         const shared = blockMap.get(cur);
         if (shared && (shared.term === 'return' || shared.term === 'throw') && shared.stmts.length <= 4) {
           for (const s of shared.stmts) out.push(s);
           return;
         }
+        // A transfer to code already placed in a different arm requires the original graph.
+        unresolvedTransfer = true;
         return;
       }
 
@@ -152,13 +194,27 @@ export function structureCfg(blocks, entryId) {
           continue;
         }
 
-        // Find merge point (immediate post-dominator or earliest common forward node, bounded by stopId)
-        let mergeId = findMergeNode(cur, tId, fId, stopId, postDoms, fwdReach, blockMap, orderIndex);
+        // A missing successor ends this activation. It is a possible exit,
+        // so the other successor cannot be a post-dominator of this branch.
+        if (tId === null || fId === null) {
+          if (tId === fId) {
+            out.push(`if (${cond}) return;`);
+            out.push('return;');
+            return;
+          }
+          out.push(`if (${tId === null ? cond : negateExpr(cond)}) return;`);
+          cur = tId === null ? fId : tId;
+          continue;
+        }
 
         if (tId === fId) {
+          out.push(`void (${cond});`);
           cur = tId;
           continue;
         }
+
+        // Find merge point (immediate post-dominator or earliest common forward node, bounded by stopId)
+        const mergeId = findBranchMerge(cur, tId, fId, stopId, loopHeader);
 
         // Pattern: if (cond) { then } -> merge
         if (fId === mergeId && tId !== null) {
@@ -215,30 +271,39 @@ export function structureCfg(blocks, entryId) {
       if (block.term === 'switch') {
         const cases = block.switchCases ?? [];
         const defId = block.switchDefault ?? null;
-        // Find post-dominator merge after switch
-        const mergeId = findSwitchMerge(cur, cases, defId, stopId, postDoms);
+        const mergeId = findSwitchMerge(cur, cases, defId, stopId, postDoms, orderIndex);
+        const beforeSwitch = new Set(emitted);
+        const armBlocks = new Set();
+        const emitArm = target => {
+          // One dispatch may run through another arm's entry before reaching
+          // the common continuation. Each arm needs its own copy of that code.
+          out.push('  {');
+          const bodyStart = out.length;
+          emitRegion(target, mergeId ?? stopId, loopHeader, loopExit, new Set(scopeVisited), depth + 1);
+          for (let k = bodyStart; k < out.length; k++) out[k] = '    ' + out[k];
+          const term = blockMap.get(target)?.term;
+          if (term !== 'return' && term !== 'throw') out.push('    break;');
+          out.push('  }');
+          for (const id of emitted) {
+            if (beforeSwitch.has(id)) continue;
+            armBlocks.add(id);
+            emitted.delete(id);
+          }
+        };
 
         out.push(`switch (${block.switchExpr ?? '0'}) {`);
         for (const c of cases) {
           for (const v of c.values) {
             out.push(`  case ${v}:`);
           }
-          const bodyStart = out.length;
-          emitRegion(c.target, mergeId ?? stopId, loopHeader, loopExit, new Set(scopeVisited), depth + 1);
-          for (let k = bodyStart; k < out.length; k++) out[k] = '    ' + out[k];
-          const cBlock = blockMap.get(c.target);
-          if (!cBlock || (cBlock.term !== 'return' && cBlock.term !== 'throw')) {
-            out.push(`    break;`);
-          }
+          emitArm(c.target);
         }
         if (defId !== null && defId !== mergeId) {
           out.push(`  default:`);
-          const defStart = out.length;
-          emitRegion(defId, mergeId ?? stopId, loopHeader, loopExit, new Set(scopeVisited), depth + 1);
-          for (let k = defStart; k < out.length; k++) out[k] = '    ' + out[k];
-          out.push(`    break;`);
+          emitArm(defId);
         }
         out.push(`}`);
+        for (const id of armBlocks) emitted.add(id);
         cur = mergeId;
         continue;
       }
@@ -253,6 +318,41 @@ export function structureCfg(blocks, entryId) {
     for (let k = startIdx; k < out.length; k++) {
       out[k] = '  ' + out[k];
     }
+  }
+
+  function findBranchMerge(id, trueTarget, falseTarget, stopId, loopHeader) {
+    const merge = findMergeNode(id, trueTarget, falseTarget, stopId, postDoms, fwdReach, blockMap, orderIndex, loopHeader);
+    const loop = naturalLoops.get(loopHeader);
+    if (merge !== stopId) return merge;
+
+    // A lookupswitch can dispatch to case bodies earlier in the bytecode.
+    // The forward graph misses such paths to a shared tail. Only hoist a
+    // direct branch target when every path through the other arm reaches it.
+    const stopOrder = stopId === loopHeader ? Infinity : orderIndex.get(stopId) ?? Infinity;
+    for (const [target, alternate] of [[trueTarget, falseTarget], [falseTarget, trueTarget]]) {
+      const targetOrder = orderIndex.get(target);
+      if ((loop && !loop.body.has(target)) || target === loopHeader ||
+          targetOrder <= orderIndex.get(id) || targetOrder > stopOrder) continue;
+      const path = new Set();
+      const confirmed = new Set([target]);
+      const reachesTarget = blockId => {
+        if (confirmed.has(blockId)) return true;
+        if (blockId === stopId || blockId === loopHeader || (loop && !loop.body.has(blockId)) ||
+            path.has(blockId) || path.size > 80) return false;
+        const block = blockMap.get(blockId);
+        const edges = succs.get(blockId);
+        if (!edges?.length || (block.term === 'branch' &&
+            (!blockMap.has(block.trueTarget) || !blockMap.has(block.falseTarget))) ||
+            (block.term === 'switch' && !blockMap.has(block.switchDefault))) return false;
+        path.add(blockId);
+        if (!edges.every(reachesTarget)) return false;
+        path.delete(blockId);
+        confirmed.add(blockId);
+        return true;
+      };
+      if (reachesTarget(alternate)) return target;
+    }
+    return merge;
   }
 
   /**
@@ -273,19 +373,32 @@ export function structureCfg(blocks, entryId) {
     if (exitId === null) exitId = outerStopId;
 
     // 1. Standard while-loop at header: `header` is a branch with one arm in loop and one arm = exit
-    if (header.term === 'branch' && header.stmts.length === 0) {
+    const headerContainsOnlyBudgetChecks = header.stmts.every((stmt) => /^_avm[12]CheckBudget\(\d*\);$/.test(stmt));
+    if (header.term === 'branch' && headerContainsOnlyBudgetChecks) {
       const tIn = header.trueTarget !== null && body.has(header.trueTarget);
       const fIn = header.falseTarget !== null && body.has(header.falseTarget);
       if (tIn && !fIn) {
         emitted.add(headerId);
-        out.push(`while (${header.cond}) {`);
+        if (header.stmts.length === 0) {
+          out.push(`while (${header.cond}) {`);
+        } else {
+          out.push(`while (true) {`);
+          for (const s of header.stmts) out.push('  ' + s);
+          out.push(`  if (${negateExpr(header.cond)}) break;`);
+        }
         emitIndented(header.trueTarget, headerId, headerId, header.falseTarget, new Set(scopeVisited), depth + 1);
         out.push(`}`);
         return header.falseTarget;
       }
       if (fIn && !tIn) {
         emitted.add(headerId);
-        out.push(`while (${negateExpr(header.cond)}) {`);
+        if (header.stmts.length === 0) {
+          out.push(`while (${negateExpr(header.cond)}) {`);
+        } else {
+          out.push(`while (true) {`);
+          for (const s of header.stmts) out.push('  ' + s);
+          out.push(`  if (${header.cond}) break;`);
+        }
         emitIndented(header.falseTarget, headerId, headerId, header.trueTarget, new Set(scopeVisited), depth + 1);
         out.push(`}`);
         return header.trueTarget;
@@ -389,7 +502,7 @@ export function structureCfg(blocks, entryId) {
       out.push(`  if (${negateExpr(cond)}) break;`);
       emitIndented(tId, stopId, loopHeader, loopExit, new Set(scopeVisited), depth);
     } else {
-      const mergeId = findMergeNode(header.id, tId, fId, stopId, postDoms, fwdReach, blockMap, orderIndex);
+      const mergeId = findBranchMerge(header.id, tId, fId, stopId, loopHeader);
       out.push(`  if (${cond}) {`);
       const s1 = out.length;
       emitRegion(tId, mergeId ?? stopId, loopHeader, loopExit, new Set(scopeVisited), depth + 1);
@@ -453,10 +566,30 @@ export function structureCfg(blocks, entryId) {
   }
 
   emitRegion(startId, null, null, null, new Set(), 0);
-  return out;
+  return unresolvedTransfer && emitDispatcher ? emitDispatcher() : out;
 }
 
 // ---- Graph analysis helpers ----
+
+function connectImplicitExits(blocks, statement) {
+  // A terminal transfer must be a graph edge. Otherwise an exit reached by a
+  // jump in a loop can look like an empty arm that falls through to its latch.
+  const exitId = blocks[blocks.length - 1].id + 1;
+  let used = false;
+  const connected = blocks.map(block => {
+    if ((block.term === 'jump' || block.term === 'fallthrough') && block.next == null) {
+      used = true;
+      return { ...block, next: exitId };
+    }
+    if (block.term === 'branch' && (block.trueTarget == null || block.falseTarget == null)) {
+      used = true;
+      return { ...block, trueTarget: block.trueTarget ?? exitId, falseTarget: block.falseTarget ?? exitId };
+    }
+    return block;
+  });
+  if (used) connected.push({ id: exitId, stmts: [statement], term: 'return' });
+  return connected;
+}
 
 function computeGraph(startId, blockMap) {
   const reachable = new Set();
@@ -630,9 +763,12 @@ function computeForwardReachable(rBlocks, succs, orderIndex) {
   return reach;
 }
 
-function findMergeNode(branchId, tId, fId, stopId, postDoms, fwdReach, blockMap, orderIndex) {
+function findMergeNode(branchId, tId, fId, stopId, postDoms, fwdReach, blockMap, orderIndex, loopHeader = null) {
   const bOrd = orderIndex.get(branchId) ?? 0;
-  const stopOrd = stopId !== null ? (orderIndex.get(stopId) ?? Infinity) : Infinity;
+  const boundaryOrd = orderIndex.get(stopId) ?? Infinity;
+  // A loop header behind the branch ends an iteration on a back edge.
+  // Forward shared tails (including the latch) are still inside this region.
+  const stopOrd = stopId === loopHeader && boundaryOrd <= bOrd ? Infinity : boundaryOrd;
 
   const pds = postDoms.get(branchId);
   if (pds) {
@@ -671,10 +807,14 @@ function findMergeNode(branchId, tId, fId, stopId, postDoms, fwdReach, blockMap,
   return stopId;
 }
 
-function findSwitchMerge(switchId, cases, defId, stopId, postDoms) {
-  const pds = postDoms.get(switchId);
-  if (!pds) return stopId;
-  const candidates = Array.from(pds).filter(id => id !== switchId).sort((a, b) => a - b);
+function findSwitchMerge(switchId, cases, defId, stopId, postDoms, orderIndex) {
+  const targets = [defId, ...cases.map(entry => entry.target)];
+  // AVM2 compilers can place the dispatch after its arms. The forward graph
+  // drops those backward edges, but each arm still has its own post-dominators.
+  const candidates = Array.from(postDoms.get(defId) ?? [])
+    .filter(id => id !== switchId && (stopId === null || orderIndex.get(id) <= orderIndex.get(stopId)) &&
+      targets.every(target => postDoms.get(target)?.has(id)))
+    .sort((a, b) => orderIndex.get(a) - orderIndex.get(b));
   return candidates.length > 0 ? candidates[0] : stopId;
 }
 

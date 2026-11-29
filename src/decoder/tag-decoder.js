@@ -7,6 +7,7 @@ import { BitReader } from '../parser/bit-reader.js';
 import { SymbolTable } from './symbol-table.js';
 import { TAG } from './tag-types.js';
 import { inflateSync } from 'zlib';
+import { decodeGlyphShape } from './shape-decoder.js';
 
 /** @import { SwfDocument, RawTag } from '../model/swf-document.js' */
 /** @import { DiagnosticsCollector } from '../util/diagnostics.js' */
@@ -44,13 +45,26 @@ export function decode(doc, diagnostics) {
     }
   }
 
-  // FontInfo tags carry the code table for older DefineFont fonts and may also
-  // supplement DefineFont2/3. Resolve them after all character definitions.
+  // Resolve supplementary font and text data after all character definitions.
   for (const tag of tags) {
-    if (tag && tag.type === 'FontSupplementary' && tag.fontId != null && tag.codes?.length) {
-      const font = symbolTable.get(tag.fontId);
-      if (font && (!font.codes || !font.codes.length)) font.codes = tag.codes;
-      if (font && !font.name && tag.name) font.name = tag.name;
+    if (tag?.type === 'CSMTextSettings' && tag.csmTextSettings) {
+      const text = symbolTable.get(tag.textId);
+      if (text?.type === 'Text' || text?.type === 'EditText') text.csmTextSettings = tag.csmTextSettings;
+      continue;
+    }
+    if (tag?.type !== 'FontSupplementary' || tag.fontId == null) continue;
+    const font = symbolTable.get(tag.fontId);
+    if (font?.type !== 'Font') continue;
+    if (tag.code === TAG.DefineFontName && tag.fullName != null) {
+      font.fullName = tag.fullName;
+      font.copyright = tag.copyright;
+    } else if (tag.code === TAG.DefineFontAlignZones && tag.alignmentZones && font.version === 3) {
+      if (tag.alignmentZones.records.length === font.glyphs.length) font.alignmentZones = tag.alignmentZones;
+      else diagnostics?.warn('DefineFontAlignZones record count does not match the font', 'decode', { fontId: tag.fontId });
+    } else if (tag.codes) {
+      if (tag.codes.length && !font.codes?.length) font.codes = tag.codes;
+      if (!font.name && tag.name) font.name = tag.name;
+      if (font.version === 1) font.fontInfoFlags = tag.flags;
     }
   }
 
@@ -60,7 +74,7 @@ export function decode(doc, diagnostics) {
 /** Tag types that define reusable characters (eligible for SymbolTable). */
 const CHARACTER_TYPES = new Set([
   'Shape', 'MorphShape', 'Bitmap', 'Sound', 'Sprite', 'Font',
-  'Text', 'EditText', 'Button', 'VideoStream',
+  'Text', 'EditText', 'Button', 'VideoStream', 'DefineBinaryData',
 ]);
 
 /**
@@ -204,14 +218,32 @@ function decodeTagInner(raw, doc, diagnostics) {
       return decodeDefineSound(r, raw.data);
 
     case TAG.StartSound:
-      return { type: 'StartSound', soundId: r.readUI16(), soundInfo: raw.data.slice(2) };
+      return { type: 'StartSound', soundId: r.readUI16(), soundInfo: decodeSoundInfo(r) };
 
     case TAG.StartSound2:
-      return { type: 'StartSound2', soundClassName: r.readString(), soundInfo: raw.data.slice(r.bytePos) };
+      return { type: 'StartSound2', soundClassName: r.readString(), soundInfo: decodeSoundInfo(r) };
 
     case TAG.SoundStreamHead:
-    case TAG.SoundStreamHead2:
-      return { type: 'SoundStreamHead', rawData: raw.data };
+    case TAG.SoundStreamHead2: {
+      const first = r.readUI8();
+      const second = r.readUI8();
+      const streamCompression = second >> 4;
+      const sampleCount = r.readUI16();
+      const latencySeek = streamCompression === 2 ? r.readSI16() : null;
+      return {
+        type: 'SoundStreamHead',
+        playbackRate: (first >> 2) & 3,
+        playback16bit: !!(first & 2),
+        playbackStereo: !!(first & 1),
+        streamCompression,
+        streamRate: (second >> 2) & 3,
+        stream16bit: !!(second & 2),
+        streamStereo: !!(second & 1),
+        sampleCount,
+        latencySeek,
+        rawData: raw.data,
+      };
+    }
 
     case TAG.SoundStreamBlock:
       return { type: 'SoundStreamBlock', rawData: raw.data };
@@ -222,25 +254,31 @@ function decodeTagInner(raw, doc, diagnostics) {
 
     // --- Font ---
     case TAG.DefineFont:
-      return { type: 'Font', characterId: r.readUI16(), version: 1, rawData: raw.data };
+      return decodeDefineFont1(r, raw.data);
 
     case TAG.DefineFont2:
-      return decodeDefineFont2(r, raw.data, 2);
+      return decodeDefineFont2(r, raw.data, 2, doc?.header?.version || 6);
 
     case TAG.DefineFont3:
-      return decodeDefineFont2(r, raw.data, 3);
+      return decodeDefineFont2(r, raw.data, 3, 8);
 
     case TAG.DefineFont4:
-      return { type: 'Font', characterId: r.readUI16(), version: 4, rawData: raw.data };
+      return decodeDefineFont4(r, raw.data, diagnostics);
 
     case TAG.DefineFontInfo:
+      return decodeFontInfo(r, raw.data, false, doc?.header?.version || 6);
+
     case TAG.DefineFontInfo2:
-      return decodeFontInfo(r, raw.data, raw.code === TAG.DefineFontInfo2);
+      return decodeFontInfo(r, raw.data, true, 6);
+
+    case TAG.DefineFontName:
+      return decodeFontNameMetadata(r, raw.data, diagnostics);
 
     case TAG.DefineFontAlignZones:
-    case TAG.DefineFontName:
+      return decodeFontAlignZones(r, raw.data, diagnostics);
+
     case TAG.CSMTextSettings:
-      return { type: 'FontSupplementary', code: raw.code, rawData: raw.data };
+      return decodeCSMTextSettings(raw.data, diagnostics);
 
     // --- Text ---
     case TAG.DefineText:
@@ -260,8 +298,14 @@ function decodeTagInner(raw, doc, diagnostics) {
       return { type: 'Button', characterId: r.readUI16(), version: 2, rawData: raw.data };
 
     case TAG.DefineButtonSound:
-    case TAG.DefineButtonCxform:
-      return { type: 'ButtonSupplementary', code: raw.code, rawData: raw.data };
+      return decodeDefineButtonSound(r);
+
+    case TAG.DefineButtonCxform: {
+      const buttonId = r.readUI16();
+      const colorTransforms = [];
+      while (!r.eof) colorTransforms.push(readColorTransform(r, false));
+      return { type: 'ButtonColorTransforms', buttonId, colorTransforms };
+    }
 
     // --- Video ---
     case TAG.DefineVideoStream: {
@@ -291,8 +335,17 @@ function decodeTagInner(raw, doc, diagnostics) {
       return { type: 'ExportAssets', assets };
     }
     case TAG.ImportAssets:
-    case TAG.ImportAssets2:
-      return { type: 'Assets', code: raw.code, rawData: raw.data };
+    case TAG.ImportAssets2: {
+      const url = r.readString();
+      if (raw.code === TAG.ImportAssets2) {
+        r.readUI8();
+        r.readUI8();
+      }
+      const count = r.readUI16();
+      const assets = [];
+      for (let i = 0; i < count; i++) assets.push({ id: r.readUI16(), name: r.readString() });
+      return { type: raw.code === TAG.ImportAssets2 ? 'ImportAssets2' : 'ImportAssets', url, assets };
+    }
 
     case TAG.SymbolClass:
       return { type: 'SymbolClass', rawData: raw.data };
@@ -301,13 +354,18 @@ function decodeTagInner(raw, doc, diagnostics) {
       return { type: 'DefineSceneAndFrameLabelData', rawData: raw.data };
 
     case TAG.DefineScalingGrid:
-      return { type: 'DefineScalingGrid', rawData: raw.data };
+      return { type: 'DefineScalingGrid', characterId: r.readUI16(), splitter: r.readRect(), rawData: raw.data };
 
-    case TAG.DefineBinaryData:
-      return { type: 'DefineBinaryData', characterId: r.readUI32(), rawData: raw.data.slice(6) };
+    case TAG.DefineBinaryData: {
+      const characterId = r.readUI16();
+      r.readUI32(); // reserved
+      return { type: 'DefineBinaryData', characterId, rawData: r.readBytes(raw.data.length - 6) };
+    }
+
+    case TAG.SetTabIndex:
+      return { type: 'SetTabIndex', depth: r.readUI16(), tabIndex: r.readUI16() };
 
     case TAG.EnableDebugger2:
-    case TAG.SetTabIndex:
     case TAG.EnableTelemetry:
       return { type: 'Misc', code: raw.code, rawData: raw.data };
 
@@ -362,7 +420,10 @@ function decodePlaceObject2(r, swfVersion) {
     catch (_) { clipActions = undefined; }
   }
 
-  return { type: 'PlaceObject2', depth, characterId, matrix, colorTransform, ratio, clipDepth, move, name, clipActions };
+  return {
+    type: 'PlaceObject2', depth, characterId, matrix, colorTransform, ratio, clipDepth, move, name, clipActions,
+    ...(clipActions?.length ? { clipActionTagLength: r.length } : {}),
+  };
 }
 
 function decodePlaceObject3(r, swfVersion) {
@@ -378,31 +439,37 @@ function decodePlaceObject3(r, swfVersion) {
   const hasActions  = !!(flags1 & 0x80);
 
   const depth = r.readUI16();
+  const hasImage = !!(flags2 & 0x10);
+  // Authored bitmap placements can supply the image by character ID.
+  const hasClassName = (flags2 & 0x08) || (hasImage && !hasCharId);
+  const className = hasClassName ? r.readString() : undefined;
   const characterId = hasCharId ? r.readUI16() : undefined;
   const matrix = hasMatrix ? r.readMatrix() : undefined;
   const colorTransform = hasCxform ? readColorTransform(r, true) : undefined;
   const ratio = hasRatio ? r.readUI16() : undefined;
   const name = hasName ? r.readString() : undefined;
   const clipDepth = hasClip ? r.readUI16() : undefined;
-  // PlaceObject3 has extra filter/blend fields before clip actions when flags2 bits set —
-  // skip known optional blocks so we can still reach CLIPACTIONS.
-  if (flags2 & 0x01) r.readString(); // class name
-  if (flags2 & 0x02) { /* surface filter list */ try { skipFilters(r); } catch (_) {} }
-  const blendMode = flags2 & 0x04 ? r.readUI8() : undefined;
-  if (flags2 & 0x08) r.readUI8(); // bitmap cache
-  const visible = flags2 & 0x10 ? !!r.readUI8() : undefined;
-  if (flags2 & 0x20) r.readUI32(); // background color
+  const filters = flags2 & 0x01 ? decodeFilters(r) : undefined;
+  const blendMode = flags2 & 0x02 ? r.readUI8() : undefined;
+  const cacheAsBitmap = flags2 & 0x04 ? !!r.readUI8() : undefined;
+  const visible = flags2 & 0x20 ? !!r.readUI8() : undefined;
+  const opaqueBackground = flags2 & 0x40 ? r.readRGBA() : undefined;
   let clipActions;
   if (hasActions) {
     try { clipActions = decodeClipActions(r, swfVersion); }
     catch (_) { clipActions = undefined; }
   }
 
-  return { type: 'PlaceObject3', depth, characterId, matrix, colorTransform, ratio, clipDepth, blendMode, visible, move, name, clipActions };
+  return {
+    type: 'PlaceObject3', depth, className, hasImage, characterId, matrix, colorTransform, ratio, clipDepth,
+    filters, blendMode, cacheAsBitmap, visible, opaqueBackground, move, name, clipActions,
+    ...(clipActions?.length ? { clipActionTagLength: r.length } : {}),
+  };
 }
 
 /**
- * SWF CLIPACTIONS → [{ eventFlags, keyCode?, bytecode }]
+ * SWF CLIPACTIONS → [{ eventFlags, keyCode?, bytecodeOffset, bytecode }]
+ * bytecodeOffset is relative to the start of the PlaceObject tag body.
  * Event flag bits (SWF6+ UI32): press=0x400, release=0x800, enterFrame=0x2, …
  * @param {BitReader} r
  * @param {number} [swfVersion]
@@ -416,7 +483,7 @@ function decodeClipActions(r, swfVersion) {
     else r.readUI16();
   } catch (_) { return []; } // allEventFlags
 
-  /** @type {{ eventFlags: number, keyCode?: number, bytecode: Uint8Array }[]} */
+  /** @type {{ eventFlags: number, keyCode?: number, bytecodeOffset: number, bytecode: Uint8Array }[]} */
   const out = [];
   for (;;) {
     let eventFlags;
@@ -439,27 +506,77 @@ function decodeClipActions(r, swfVersion) {
     if (end > r.length) break;
     const bytecode = r._bytes.slice(start, end);
     r.seek(end);
-    out.push(keyCode != null ? { eventFlags, keyCode, bytecode } : { eventFlags, bytecode });
+    out.push(keyCode != null ? { eventFlags, keyCode, bytecodeOffset: start, bytecode }
+      : { eventFlags, bytecodeOffset: start, bytecode });
   }
   return out;
 }
 
-/** Best-effort skip of FILTERLIST so PlaceObject3 clip actions stay reachable. */
-function skipFilters(r) {
-  const n = r.readUI8();
-  for (let i = 0; i < n; i++) {
-    const type = r.readUI8();
-    // Incomplete skip — if we mis-parse, clipActions may be empty (safe).
-    if (type === 0) { // DropShadow
-      r.readRGBA(); r.readUI16(); r.readUI16(); r.readUI16(); r.readUI16(); r.readUI16(); r.readUI8();
-    } else if (type === 1) { // Blur
-      r.readUI16(); r.readUI16(); r.readUI8();
-    } else if (type === 2) { // Glow
-      r.readRGBA(); r.readUI16(); r.readUI16(); r.readUI16(); r.readUI8();
-    } else {
-      break;
-    }
+const FILTER_TYPES = ['dropShadow', 'blur', 'glow', 'bevel', 'gradientGlow', 'convolution', 'colorMatrix', 'gradientBevel'];
+
+export function decodeFilters(r) {
+  const count = r.readUI8();
+  return Array.from({ length: count }, () => decodeFilter(r));
+}
+
+function decodeFilter(r) {
+  const id = r.readUI8();
+  const type = FILTER_TYPES[id];
+  if (!type) throw new Error(`Unknown SWF filter type ${id}`);
+
+  if (id === 5 || id === 6) {
+    const floatBuffer = new DataView(new ArrayBuffer(4));
+    const readFloat = () => {
+      floatBuffer.setUint32(0, r.readUI32());
+      return floatBuffer.getFloat32(0);
+    };
+    if (id === 6) return { type, matrix: Array.from({ length: 20 }, readFloat) };
+
+    const matrixX = r.readUI8();
+    const matrixY = r.readUI8();
+    const divisor = readFloat();
+    const bias = readFloat();
+    const matrix = Array.from({ length: matrixX * matrixY }, readFloat);
+    const defaultColor = r.readRGBA();
+    const flags = r.readUI8();
+    return { type, matrixX, matrixY, divisor, bias, matrix, defaultColor, clamp: !!(flags & 2), preserveAlpha: !!(flags & 1) };
   }
+
+  const filter = { type };
+  const gradient = id === 4 || id === 7;
+  if (gradient) {
+    const colorCount = r.readUI8();
+    filter.colors = Array.from({ length: colorCount }, () => r.readRGBA());
+    filter.ratios = Array.from({ length: colorCount }, () => r.readUI8());
+  } else if (id === 3) {
+    filter.shadowColor = r.readRGBA();
+    filter.highlightColor = r.readRGBA();
+  } else if (id !== 1) {
+    filter.color = r.readRGBA();
+  }
+
+  filter.blurX = (r.readUI32() | 0) / 65536;
+  filter.blurY = (r.readUI32() | 0) / 65536;
+  if (id === 1) {
+    filter.passes = r.readUI8() >> 3;
+    return filter;
+  }
+  if (id !== 2) {
+    filter.angle = (r.readUI32() | 0) / 65536;
+    filter.distance = (r.readUI32() | 0) / 65536;
+  }
+  filter.strength = r.readSI16() / 256;
+  const flags = r.readUI8();
+  filter.inner = !!(flags & 0x80);
+  filter.knockout = !!(flags & 0x40);
+  filter.compositeSource = !!(flags & 0x20);
+  if (gradient || id === 3) {
+    filter.onTop = !!(flags & 0x10);
+    filter.passes = flags & 0x0f;
+  } else {
+    filter.passes = flags & 0x1f;
+  }
+  return filter;
 }
 
 function decodeDefineShape(r, rawData, version) {
@@ -478,6 +595,42 @@ function decodeDefineSound(r, rawData) {
   const isStereo  = !!(flags & 0x01);
   const sampleCount = r.readUI32();
   return { type: 'Sound', characterId, codecId, sampleRate, is16bit, isStereo, sampleCount, rawData: rawData.slice(r.bytePos) };
+}
+
+function decodeDefineButtonSound(r) {
+  const buttonId = r.readUI16();
+  const sounds = {};
+  for (const transition of ['overUpToIdle', 'idleToOverUp', 'overUpToOverDown', 'overDownToOverUp']) {
+    const soundId = r.readUI16();
+    if (soundId) sounds[transition] = { soundId, soundInfo: decodeSoundInfo(r) };
+  }
+  return { type: 'ButtonSound', buttonId, sounds };
+}
+
+function decodeSoundInfo(r) {
+  const flags = r.readUI8();
+  const info = {
+    syncStop: !!(flags & 0x20),
+    syncNoMultiple: !!(flags & 0x10),
+    inPoint: null,
+    outPoint: null,
+    loopCount: null,
+    envelope: [],
+  };
+  if (flags & 0x01) info.inPoint = r.readUI32();
+  if (flags & 0x02) info.outPoint = r.readUI32();
+  if (flags & 0x04) info.loopCount = r.readUI16();
+  if (flags & 0x08) {
+    const count = r.readUI8();
+    for (let i = 0; i < count; i++) {
+      info.envelope.push({
+        position: r.readUI32(),
+        leftLevel: r.readUI16(),
+        rightLevel: r.readUI16(),
+      });
+    }
+  }
+  return info;
 }
 
 function decodeDefineSprite(r, rawData, doc) {
@@ -504,24 +657,153 @@ function decodeDefineSprite(r, rawData, doc) {
     r.seek(dataEnd);
   }
 
-  return { type: 'Sprite', characterId, frameCount, tags: spriteTags };
+  return { type: 'Sprite', characterId, frameCount, tags: spriteTags, tagStreamBytes: rawData.length - 4 };
 }
 
-function decodeDefineFont2(r, rawData, version) {
+function decodeDefineFont4(r, rawData, diagnostics) {
+  const characterId = r.readUI16();
+  const flags = r.readUI8();
+  const nameEnd = rawData.indexOf(0, r.bytePos);
+  if (nameEnd < 0) throw new Error('Unterminated DefineFont4 name');
+  const name = new TextDecoder().decode(rawData.subarray(r.bytePos, nameEnd));
+  const hasFontData = !!(flags & 4);
+  let fontData;
+  if (hasFontData) {
+    const bytes = rawData.subarray(nameEnd + 1);
+    if (hasOpenTypeCffTables(bytes)) fontData = bytes;
+    else diagnostics?.warn('Invalid DefineFont4 OpenType CFF data', 'decode', { characterId });
+  }
+  return { type: 'Font', characterId, version: 4, name, flags, hasFontData, fontData, rawData };
+}
+
+// Validate the SFNT directory and the required SWF table structure. The
+// browser's font sanitizer validates the glyph programs when FontFace loads.
+function hasOpenTypeCffTables(bytes) {
+  if (bytes.length < 12) return false;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (view.getUint32(0) !== 0x4f54544f) return false; // OTTO
+  const count = view.getUint16(4);
+  const directoryEnd = 12 + 16 * count;
+  if (directoryEnd > bytes.length) return false;
+  const tables = new Map();
+  for (let entry = 12; entry < directoryEnd; entry += 16) {
+    const tag = String.fromCharCode(...bytes.subarray(entry, entry + 4));
+    const offset = view.getUint32(entry + 8);
+    const length = view.getUint32(entry + 12);
+    if (tables.has(tag) || offset < directoryEnd || offset % 4 || offset + length > bytes.length) return false;
+    tables.set(tag, { offset, length });
+  }
+  const hasTables = names => names.every(name => tables.get(name)?.length);
+  if (!hasTables(['CFF ', 'cmap', 'head', 'maxp', 'OS/2', 'post']) ||
+      !(hasTables(['hhea', 'hmtx']) || hasTables(['vhea', 'vmtx', 'VORG']))) return false;
+  if (tables.get('head').length < 54) return false;
+  const cff = tables.get('CFF ');
+  if (cff.length < 4 || bytes[cff.offset] !== 1 ||
+      bytes[cff.offset + 2] < 4 || bytes[cff.offset + 2] >= cff.length) return false;
+  const { offset, length } = tables.get('cmap');
+  if (length < 4 || view.getUint16(offset) !== 0) return false;
+  const end = 4 + 8 * view.getUint16(offset + 2);
+  if (end > length) return false;
+  for (let entry = 4; entry < end; entry += 8) {
+    const platform = view.getUint16(offset + entry);
+    const encoding = view.getUint16(offset + entry + 2);
+    if (!(platform === 0 && (encoding === 3 || encoding === 4)) &&
+        !(platform === 3 && (encoding === 0 || encoding === 1 || encoding === 10))) continue;
+    const start = view.getUint32(offset + entry + 4);
+    if (start < end || start + 4 > length) continue;
+    const format = view.getUint16(offset + start);
+    if ([0, 2, 4, 6].includes(format)) {
+      const tableLength = view.getUint16(offset + start + 2);
+      if (tableLength >= 6 && start + tableLength <= length) return true;
+    } else if ([8, 10, 12, 13].includes(format) && start + 8 <= length) {
+      const tableLength = view.getUint32(offset + start + 4);
+      if (tableLength >= 12 && start + tableLength <= length) return true;
+    }
+  }
+  return false;
+}
+
+function decodeFontNameMetadata(r, rawData, diagnostics) {
+  const tag = { type: 'FontSupplementary', code: TAG.DefineFontName, rawData };
+  const fontId = rawData.length >= 2 ? r.readUI16() : undefined;
+  const nameEnd = rawData.indexOf(0, r.bytePos);
+  const copyrightEnd = nameEnd < 0 ? -1 : rawData.indexOf(0, nameEnd + 1);
+  if (fontId == null || copyrightEnd < 0) {
+    diagnostics?.warn('Truncated DefineFontName metadata', 'decode', { fontId });
+    return tag;
+  }
+  const utf8 = new TextDecoder();
+  return { ...tag, fontId, fullName: utf8.decode(rawData.subarray(r.bytePos, nameEnd)),
+    copyright: utf8.decode(rawData.subarray(nameEnd + 1, copyrightEnd)) };
+}
+
+function readFontZoneValue(r) {
+  const bits = r.readUI16();
+  const sign = bits & 0x8000 ? -1 : 1;
+  const exponent = (bits >>> 10) & 0x1f;
+  const fraction = (bits & 0x3ff) / 1024;
+  if (exponent === 31) return fraction ? NaN : sign * Infinity;
+  // The SWF FLOAT16 exponent bias is 16.
+  if (exponent === 0) return sign * fraction * 2 ** -15;
+  return sign * (1 + fraction) * 2 ** (exponent - 16);
+}
+
+function decodeFontAlignZones(r, rawData, diagnostics) {
+  const tag = { type: 'FontSupplementary', code: TAG.DefineFontAlignZones, rawData };
+  if (r.length < 3) {
+    diagnostics?.warn('Truncated DefineFontAlignZones header', 'decode');
+    return tag;
+  }
+  const fontId = r.readUI16();
+  const csmTableHint = r.readUI8() >>> 6;
+  const records = [];
+  while (!r.eof) {
+    const count = r.readUI8();
+    if (count !== 2 || r.bytePos + 4 * count + 1 > r.length) {
+      diagnostics?.warn('Invalid DefineFontAlignZones record', 'decode', { fontId, glyphIndex: records.length });
+      return { ...tag, fontId };
+    }
+    const data = Array.from({ length: count }, () => ({ coordinate: readFontZoneValue(r), range: readFontZoneValue(r) }));
+    const mask = r.readUI8();
+    records.push({ data, maskX: !!(mask & 1), maskY: !!(mask & 2) });
+  }
+  return { ...tag, fontId, alignmentZones: { csmTableHint, records } };
+}
+
+function decodeCSMTextSettings(rawData, diagnostics) {
+  const tag = { type: 'CSMTextSettings', code: TAG.CSMTextSettings, rawData };
+  if (rawData.length < 12) {
+    diagnostics?.warn('Truncated CSMTextSettings record', 'decode');
+    return tag;
+  }
+  const view = new DataView(rawData.buffer, rawData.byteOffset, rawData.byteLength);
+  const textId = view.getUint16(0, true);
+  const flags = view.getUint8(2);
+  const thickness = view.getFloat32(3, true);
+  const sharpness = view.getFloat32(7, true);
+  if (!Number.isFinite(thickness) || !Number.isFinite(sharpness)) {
+    diagnostics?.warn('Invalid CSMTextSettings thickness or sharpness', 'decode', { textId });
+    return { ...tag, textId };
+  }
+  return { ...tag, textId, csmTextSettings: { useFlashType: flags >>> 6, gridFit: (flags >>> 3) & 7, thickness, sharpness } };
+}
+
+function decodeDefineFont2(r, rawData, version, swfVersion) {
   const characterId = r.readUI16();
   const flags = r.readUI8();
   const languageCode = r.readUI8();
   const nameLength = r.readUI8();
-  const name = Array.from(r.readBytes(nameLength), (b) => String.fromCharCode(b)).join('').replace(/\0+$/, '');
+  const name = decodeFontName(r.readBytes(nameLength), swfVersion, flags & 0x40, flags & 0x10);
   const glyphCount = r.readUI16();
   // Font subsets with no glyphs end immediately after the count.
-  if (!glyphCount) return { type: 'Font', characterId, version, name, languageCode, flags, codes: [], rawData };
-  // DefineFont2/3 flags are packed LSB first: bits 4/5 select the offset
-  // and code table widths (the low four bits describe font style/encoding).
-  const wideOffsets = !!(flags & 0x10);
-  const wideCodes = !!(flags & 0x20);
+  if (!glyphCount) return { type: 'Font', characterId, version, name, languageCode, flags, codes: [], glyphs: [], rawData };
+  // DefineFont2/3 flags are MSB-first in the spec: WideOffsets is bit 3
+  // (0x08), WideCodes is bit 4 (0x04).
+  const wideOffsets = !!(flags & 0x08);
+  const wideCodes = !!(flags & 0x04);
   const offsetTableStart = r.bytePos;
-  for (let i = 0; i < glyphCount; i++) wideOffsets ? r.readUI32() : r.readUI16();
+  const offsets = [];
+  for (let i = 0; i < glyphCount; i++) offsets.push(wideOffsets ? r.readUI32() : r.readUI16());
   const codeTableOffset = wideOffsets ? r.readUI32() : r.readUI16();
   const codeTableStart = offsetTableStart + codeTableOffset;
   const codes = [];
@@ -531,14 +813,80 @@ function decodeDefineFont2(r, rawData, version) {
       codes.push(wideCodes ? r.readUI16() : r.readUI8());
     }
   }
-  return { type: 'Font', characterId, version, name, languageCode, flags, codes, rawData };
+  let layout;
+  if ((flags & 0x80) && codes.length === glyphCount && r.bytePos + 6 + glyphCount * 2 <= rawData.length) {
+    const ascent = r.readUI16();
+    const descent = r.readUI16();
+    const leading = r.readSI16();
+    // Wide Font3 glyphs can exceed the signed 16-bit range.
+    const advances = Array.from({ length: glyphCount }, () => r.readUI16());
+    const kerning = [];
+    // Some older producers omit the optional bounds and kerning tables.
+    if (!r.eof) {
+      try {
+        for (let i = 0; i < glyphCount; i++) { r.readRect(); r.align(); }
+        if (!r.eof) {
+          const count = r.readUI16();
+          for (let i = 0; i < count; i++) {
+            const left = wideCodes ? r.readUI16() : r.readUI8();
+            const right = wideCodes ? r.readUI16() : r.readUI8();
+            kerning.push([left, right, r.readSI16()]);
+          }
+        }
+      } catch (_) { kerning.length = 0; }
+    }
+    layout = { ascent, descent, leading, advances, kerning };
+  }
+  const glyphs = decodeGlyphTable(rawData, offsetTableStart, offsets, codeTableStart);
+  return { type: 'Font', characterId, version, name, languageCode, flags, codes, glyphs, layout, rawData };
 }
 
-function decodeFontInfo(r, rawData, version2) {
+function decodeDefineFont1(r, rawData) {
+  const characterId = r.readUI16();
+  if (r.bytePos + 2 > rawData.length) return { type: 'Font', characterId, version: 1, codes: [], glyphs: [], rawData };
+  const offsetTableStart = r.bytePos;
+  const firstOffset = r.readUI16();
+  const glyphCount = firstOffset / 2;
+  if (!Number.isInteger(glyphCount) || glyphCount < 1 || glyphCount > 32767) {
+    return { type: 'Font', characterId, version: 1, codes: [], glyphs: [], rawData };
+  }
+  const offsets = [firstOffset];
+  for (let i = 1; i < glyphCount; i++) offsets.push(r.readUI16());
+  return {
+    type: 'Font', characterId, version: 1, codes: [],
+    glyphs: decodeGlyphTable(rawData, offsetTableStart, offsets, rawData.length), rawData,
+  };
+}
+
+function decodeGlyphTable(rawData, offsetTableStart, offsets, endOffset) {
+  const glyphs = [];
+  for (let i = 0; i < offsets.length; i++) {
+    const start = offsetTableStart + offsets[i];
+    const end = i + 1 < offsets.length ? offsetTableStart + offsets[i + 1] : endOffset;
+    if (start < offsetTableStart || end <= start || end > rawData.length) {
+      glyphs.push(null);
+      continue;
+    }
+    try { glyphs.push(decodeGlyphShape(rawData.subarray(start, end))); }
+    catch (_) { glyphs.push(null); }
+  }
+  return glyphs;
+}
+
+function decodeFontName(bytes, swfVersion, shiftJis, ansi) {
+  // Font names are length-prefixed bytes and use UTF-8 from SWF 6 onward.
+  // Earlier movies depend on the authoring code page, with these two hints.
+  const encoding = swfVersion >= 6 ? 'utf-8' : shiftJis ? 'shift_jis' : ansi ? 'windows-1252' : null;
+  const name = encoding ? new TextDecoder(encoding).decode(bytes) : String.fromCharCode(...bytes);
+  return name.replace(/\0+$/, '');
+}
+
+function decodeFontInfo(r, rawData, version2, swfVersion) {
   const fontId = r.readUI16();
   const nameLength = r.readUI8();
-  const name = Array.from(r.readBytes(nameLength), (b) => String.fromCharCode(b)).join('').replace(/\0+$/, '');
+  const nameBytes = r.readBytes(nameLength);
   const flags = r.readUI8();
+  const name = decodeFontName(nameBytes, swfVersion, flags & 0x10, flags & 0x08);
   const languageCode = version2 ? r.readUI8() : 0;
   const wideCodes = !!(flags & 0x01);
   const codes = [];
@@ -561,38 +909,35 @@ function decodeDefineText(r, rawData, version) {
   let x = 0, y = 0;
   while (r.bytePos < rawData.length) {
     const type = r.readUB(1);
-    if (!type) {
-      const flags = r.readUB(5);
-      if (!flags) break;
-      const hasFont = !!(flags & 0x08);
-      const hasColor = !!(flags & 0x04);
-      const hasYOffset = !!(flags & 0x02);
-      const hasXOffset = !!(flags & 0x01);
-      if (hasFont) fontId = r.readUI16();
-      if (hasColor) {
-        const c = version === 2 ? r.readRGBA() : r.readRGB();
-        color = version === 2
-          ? `rgba(${c.r},${c.g},${c.b},${c.a / 255})`
-          : `rgb(${c.r},${c.g},${c.b})`;
-      }
-      if (hasXOffset) x = r.readSI16();
-      if (hasYOffset) y = r.readSI16();
-      if (hasFont) fontHeight = r.readUI16();
-      const runX = x;
-      const count = r.readUI8();
-      const glyphs = [];
-      for (let i = 0; i < count; i++) {
-        const glyphIndex = r.readUB(glyphBits);
-        const advance = r.readSB(advanceBits);
-        glyphs.push({ glyphIndex, advance });
-        x += advance;
-      }
-      r.align();
-      records.push({ fontId, fontHeight, color, x: runX, y, glyphs });
-      continue;
+    // A zero TextRecordType is the EndOfRecordsFlag. Text records always have
+    // type 1; the following three bits are reserved, then come four style flags.
+    if (!type) break;
+    r.readUB(3); // StyleFlagsReserved
+    const hasFont = !!r.readUB(1);
+    const hasColor = !!r.readUB(1);
+    const hasYOffset = !!r.readUB(1);
+    const hasXOffset = !!r.readUB(1);
+    if (hasFont) fontId = r.readUI16();
+    if (hasColor) {
+      const c = version === 2 ? r.readRGBA() : r.readRGB();
+      color = version === 2
+        ? `rgba(${c.r},${c.g},${c.b},${c.a / 255})`
+        : `rgb(${c.r},${c.g},${c.b})`;
     }
-    // Reserved TextRecordType values are malformed; stop instead of desyncing.
-    break;
+    if (hasXOffset) x = r.readSI16();
+    if (hasYOffset) y = r.readSI16();
+    if (hasFont) fontHeight = r.readUI16();
+    const runX = x;
+    const count = r.readUI8();
+    const glyphs = [];
+    for (let i = 0; i < count; i++) {
+      const glyphIndex = r.readUB(glyphBits);
+      const advance = r.readSB(advanceBits);
+      glyphs.push({ glyphIndex, advance });
+      x += advance;
+    }
+    r.align();
+    records.push({ fontId, fontHeight, color, x: runX, y, glyphs });
   }
   return { type: 'Text', characterId, version, bounds, matrix, records, rawData };
 }
@@ -618,32 +963,39 @@ function readEncodedU32(r) {
 }
 
 function decodeDefineEditText(r, rawData) {
-  // SWF DefineEditText: UI16 flags —
-  // bit0 HasText, bit1 WordWrap, bit2 Multiline, bit3 Password, bit4 ReadOnly,
-  // bit5 HasTextColor, bit6 HasMaxLength, bit7 HasFont, bit8 HasFontClass, bit9 AutoSize,
-  // bit10 HasLayout, bit11 NoSelect, bit12 Border, bit13 WasStatic, bit14 HTML, bit15 UseOutlines
+  // EditTextFlag uses the low bits for the first fields in the SWF tag:
+  // HasFont is bit 0 and HasText is bit 7; higher bits carry layout flags.
   const characterId = r.readUI16();
   const bounds = r.readRect();
   r.align();
   const flags = r.readUI16();
-  const hasText = !!(flags & 0x0001);
-  const multiline = !!(flags & 0x0004);
-  const readOnly = !!(flags & 0x0010);
-  const hasTextColor = !!(flags & 0x0020);
-  const hasMaxLength = !!(flags & 0x0040);
-  const hasFont = !!(flags & 0x0080);
-  const hasFontClass = !!(flags & 0x0100);
-  const hasLayout = !!(flags & 0x0400);
-  const html = !!(flags & 0x4000);
+  const hasText = !!(flags & 0x0080);
+  const wordWrap = !!(flags & 0x0040);
+  const multiline = !!(flags & 0x0020);
+  const password = !!(flags & 0x0010);
+  const readOnly = !!(flags & 0x0008);
+  const hasTextColor = !!(flags & 0x0004);
+  const hasMaxLength = !!(flags & 0x0002);
+  const hasFont = !!(flags & 0x0001);
+  const hasFontClass = !!(flags & 0x8000);
+  const autoSize = !!(flags & 0x4000);
+  const hasLayout = !!(flags & 0x2000);
+  const noSelect = !!(flags & 0x1000);
+  const border = !!(flags & 0x0800);
+  const wasStatic = !!(flags & 0x0400);
+  const html = !!(flags & 0x0200);
+  const useOutlines = !!(flags & 0x0100);
 
   let fontId = 0;
+  let fontClass = '';
   let fontHeight = 240; // twips
-  let color = '#ffffff';
-  if (hasFont) {
-    fontId = r.readUI16();
-    fontHeight = r.readUI16();
-  }
-  if (hasFontClass) r.readString();
+  let color = '#000000';
+  let maxLength = 0;
+  let align = 0;
+  let leftMargin = 0, rightMargin = 0, indent = 0, leading = 0;
+  if (hasFont) fontId = r.readUI16();
+  if (hasFontClass) fontClass = r.readString();
+  if (hasFont || hasFontClass) fontHeight = r.readUI16();
   if (hasTextColor) {
     const red = r.readUI8();
     const green = r.readUI8();
@@ -651,13 +1003,13 @@ function decodeDefineEditText(r, rawData) {
     const alpha = r.readUI8();
     color = `rgba(${red},${green},${blue},${alpha / 255})`;
   }
-  if (hasMaxLength) r.readUI16();
+  if (hasMaxLength) maxLength = r.readUI16();
   if (hasLayout) {
-    r.readUI8();
-    r.readUI16();
-    r.readUI16();
-    r.readUI16();
-    r.readUI16();
+    align = r.readUI8();
+    leftMargin = r.readUI16();
+    rightMargin = r.readUI16();
+    indent = r.readSI16();
+    leading = r.readSI16();
   }
   const variableName = r.readString();
   const initialText = hasText ? r.readString() : '';
@@ -667,10 +1019,25 @@ function decodeDefineEditText(r, rawData) {
     bounds,
     variableName,
     initialText,
+    hasText,
+    wordWrap,
+    password,
     readOnly,
+    noSelect,
+    border,
+    wasStatic,
+    autoSize,
+    useOutlines,
+    maxLength,
     fontId,
+    fontClass,
     fontHeight,
     color,
+    align,
+    leftMargin,
+    rightMargin,
+    indent,
+    leading,
     multiline,
     html,
     rawData,
@@ -745,31 +1112,36 @@ function losslessToRGBA(data, width, height, format, colorTableSize, losslessVer
       }
     }
   } else if (format === 4) {
-    // 15-bit RGB (PIX15): each pixel is UI16, 5 bits per channel
-    for (let p = 0; p < width * height; p++) {
-      const pixel = (data[p * 2] << 8) | data[p * 2 + 1];
-      out[i++] = ((pixel >> 10) & 0x1F) << 3;
-      out[i++] = ((pixel >> 5) & 0x1F) << 3;
-      out[i++] = (pixel & 0x1F) << 3;
-      out[i++] = 255;
+    // Two bytes per PIX15, with each row padded to a 32-bit boundary.
+    const rowBytes = Math.ceil(width / 2) * 4;
+    for (let y = 0; y < height; y++) {
+      const rowOffset = y * rowBytes;
+      for (let x = 0; x < width; x++) {
+        const offset = rowOffset + x * 2;
+        const pixel = (data[offset] << 8) | data[offset + 1];
+        out[i++] = ((pixel >> 10) & 0x1F) << 3;
+        out[i++] = ((pixel >> 5) & 0x1F) << 3;
+        out[i++] = (pixel & 0x1F) << 3;
+        out[i++] = 255;
+      }
     }
   } else if (format === 5) {
     // 24-bit (v1): 0RGB — 4 bytes, first byte ignored
-    // 32-bit (v2): ARGB
+    // 32-bit (v2): premultiplied ARGB
     for (let p = 0; p < width * height; p++) {
       const base = p * 4;
-      if (losslessVersion === 2) {
-        // ARGB → RGBA
-        out[i++] = data[base + 1]; // R
-        out[i++] = data[base + 2]; // G
-        out[i++] = data[base + 3]; // B
-        out[i++] = data[base];     // A
+      const alpha = losslessVersion === 2 ? data[base] : 255;
+      if (alpha > 0 && alpha < 255) {
+        // PNG stores RGB independently of alpha.
+        for (let channel = 1; channel <= 3; channel++) {
+          out[i++] = Math.min(255, Math.round(data[base + channel] * 255 / alpha));
+        }
       } else {
         out[i++] = data[base + 1];
         out[i++] = data[base + 2];
         out[i++] = data[base + 3];
-        out[i++] = 255;
       }
+      out[i++] = alpha;
     }
   }
 
@@ -782,7 +1154,7 @@ function losslessToRGBA(data, width, height, format, colorTableSize, losslessVer
  * @param {boolean} withAlpha
  * @returns {import('../model/swf-document.js').ColorTransform}
  */
-function readColorTransform(r, withAlpha) {
+export function readColorTransform(r, withAlpha) {
   const hasAdd  = r.readUB(1);
   const hasMult = r.readUB(1);
   const nbits   = r.readUB(4);

@@ -224,6 +224,8 @@ export const ABC = {
   timestamp:            0xF3,
 };
 
+let _nextAvm2BlockId = 0;
+
 /**
  * Transpile a DoABC tag's abcData buffer to JavaScript.
  * Returns a string of ES2020 class and function declarations.
@@ -235,6 +237,42 @@ export const ABC = {
  * @param {number} [opts.maxMethods=Infinity] - max method bodies to transpile
  * @returns {string}
  */
+function avm2Reflection(abc, instance, cls, classTrait) {
+  const { strings, multinames } = abc.constantPool;
+  function typeName(index) {
+    const name = multinames[index];
+    if (!name) return '*';
+    if (name.typeBaseIndex !== undefined) {
+      return `${typeName(name.typeBaseIndex)}.<${name.typeParameterIndices.map(typeName).join(',')}>`;
+    }
+    return name.ns ? `${name.ns}::${name.localName}` : name.localName || '*';
+  }
+  function annotations(trait) {
+    return (trait?.metadataIndices || []).map(index => abc.metadata[index]).filter(Boolean)
+      .map(({ nameIndex, entries }) => [strings[nameIndex], entries.map(([key, value]) => [strings[key], strings[value]])]);
+  }
+  function parameters(method) {
+    const types = method?.paramTypes || [];
+    const required = types.length - (method?.optionalValues?.length || 0);
+    return types.map((type, index) => [typeName(type), index >= required]);
+  }
+  function members(traits) {
+    return traits.flatMap(trait => {
+      const name = multinames[trait.nameIndex];
+      if (!name || name.nsKind !== 0x16 || name.ns) return [];
+      const method = abc.methods[trait.methodIndex];
+      switch (trait.kind) {
+        case 0: case 6: return [[trait.kind, name.localName, typeName(trait.typeNameIndex), annotations(trait)]];
+        case 1: return [[1, name.localName, typeName(method?.returnType), annotations(trait), parameters(method)]];
+        case 2: return [[2, name.localName, typeName(method?.returnType), annotations(trait)]];
+        case 3: return [[3, name.localName, typeName(method?.paramTypes[0]), annotations(trait)]];
+        default: return [];
+      }
+    });
+  }
+  return [instance.flags, parameters(abc.methods[instance.iinit]), members(instance.traits), members(cls.traits), annotations(classTrait)];
+}
+
 export function transpileAvm2(abcData, diagnostics, opts = {}) {
   let abc;
   try {
@@ -245,16 +283,80 @@ export function transpileAvm2(abcData, diagnostics, opts = {}) {
   }
 
   const cp = abc.constantPool;
+  abc.usesDefaultXmlNamespace = abc.methods.some(method => method.flags & 0x40); // SET_DXNS
+  const blockId = opts.blockId ?? _nextAvm2BlockId++;
+  const blockHash = _hashAbc(abcData);
+  const methodTableName = `_avm2MethodTable_${blockHash}_${blockId}`;
+  // ABC class indices are block-local. Keep their numeric table local to this
+  // ABC instead of sharing `_classes[index]` across unrelated DoABC blocks.
+  const classTableName = `_avm2ClassTable_${blockHash}_${blockId}`;
+  const namespaceKeys = new NamespaceKeyTable(`_ns${blockHash}_${blockId}`, cp, methodTableName);
   const out = [];
+  const classInitializers = [];
+  const classScriptScopes = new Map();
+  const methodScriptScopes = new Map();
+  for (let scriptIndex = 0; scriptIndex < abc.scripts.length; scriptIndex++) {
+    for (const trait of abc.scripts[scriptIndex].traits) {
+      if ([1, 2, 3, 5].includes(trait.kind) && trait.methodIndex !== undefined) {
+        methodScriptScopes.set(trait.methodIndex, scriptIndex);
+      } else if (trait.kind === 4 && trait.classIndex !== undefined) {
+        classScriptScopes.set(trait.classIndex, scriptIndex);
+      }
+    }
+  }
+  for (let classIndex = 0; classIndex < abc.instances.length; classIndex++) {
+    const scriptIndex = classScriptScopes.get(classIndex);
+    if (scriptIndex === undefined) continue;
+    const instance = abc.instances[classIndex];
+    const cls = abc.classes[classIndex];
+    methodScriptScopes.set(instance.iinit, scriptIndex);
+    methodScriptScopes.set(cls.cinit, scriptIndex);
+    for (const trait of [...instance.traits, ...cls.traits]) {
+      if ([1, 2, 3, 5].includes(trait.kind) && trait.methodIndex !== undefined) {
+        methodScriptScopes.set(trait.methodIndex, scriptIndex);
+      }
+    }
+  }
+  // Function traits declared inside a method close over that method's script.
+  for (let methodIndex = 0; methodIndex < abc.methods.length; methodIndex++) {
+    const scriptIndex = methodScriptScopes.get(methodIndex);
+    if (scriptIndex === undefined) continue;
+    for (const trait of abc.methods[methodIndex].body?.traits || []) {
+      if (trait.kind === 5 && trait.methodIndex !== undefined) methodScriptScopes.set(trait.methodIndex, scriptIndex);
+    }
+  }
   const skeletonOnly = Boolean(opts.skeletonOnly);
   const maxMethods = opts.maxMethods ?? Infinity;
   let transpiledMethodCount = 0;
 
+  // A script owns its global traits and global slot-number space. Preserve
+  // that scope separately even when multiple scripts reuse a slot ID.
+  const scriptScopeNames = abc.scripts.map((_, i) => `${methodTableName}_script_${i}`);
+  const scriptTraits = abc.scripts.map(script => script.traits.flatMap(trait => {
+    const multiname = cp.multinames[trait.nameIndex];
+    const name = _avm2PropertyName(multiname, `_trait${trait.nameIndex}`, methodTableName);
+    if (!name) return [];
+    const qualified = _avm2TypeTraitName(multiname, name, methodTableName);
+    if ((trait.kind === 0 || trait.kind === 6) && trait.valueIndex && _isNamespaceKind(trait.valueKind)) {
+      return [`[${JSON.stringify(name)}, ${trait.slotId || 0}, ${trait.kind}, ${JSON.stringify(qualified)}, ${_namespaceLiteral(cp, trait.valueIndex, methodTableName)}]`];
+    }
+    if (!trait.slotId || ![0, 4, 5, 6].includes(trait.kind)) return [JSON.stringify(name)];
+    const slot = [name, trait.slotId, trait.kind];
+    if (trait.kind === 4 && qualified !== name) slot.push(qualified);
+    return [JSON.stringify(slot)];
+  }));
+  if (scriptScopeNames.length) {
+    const scopes = scriptTraits.map(traits => `[${traits.join(',')}]`).join(',');
+    out.push(`var [${scriptScopeNames.join(', ')}] = _createAvm2ScriptScopes(${JSON.stringify(methodTableName)}, [${scopes}]);`);
+  }
+
   // Disambiguate duplicate class names across packages in the same ABC block
   const seenClasses = new Set();
   const classNames = abc.instances.map((inst, i) => {
-    const rawName = cp.multinames[inst.nameIndex]?.localName || `_Class${i}`;
+    const name = cp.multinames[inst.nameIndex];
+    const rawName = name?.localName || `_Class${i}`;
     let safe = _safeClass(rawName);
+    if (_avm2UsesNamespaceIdentity(name)) safe += `_abc_${blockHash}_${blockId}_${i}`;
     if (seenClasses.has(safe)) {
       const ns = cp.multinames[inst.nameIndex]?.ns;
       const pkg = ns ? _safeIdent(ns) : '';
@@ -264,13 +366,15 @@ export function transpileAvm2(abcData, diagnostics, opts = {}) {
     return safe;
   });
 
-    const emitBody = (method, isCtor, hasSuper, instanceSlots = []) => {
+  const emitBody = (method, isCtor, hasSuper, scriptScopeId, isInitializer = false, lexicalClass, ownerClass, instanceMethod = false) => {
     if (!method?.body) return '// native or abstract';
     if (skeletonOnly || transpiledMethodCount >= maxMethods) {
       return '/* body omitted */';
     }
     transpiledMethodCount++;
-    return transpileMethodBody(method, abc, diagnostics, isCtor, hasSuper, instanceSlots);
+    const methodIndex = abc.methods.indexOf(method);
+    const scopeId = scriptScopeId ?? methodScriptScopes.get(methodIndex) ?? 0;
+    return transpileMethodBody(method, abc, diagnostics, isCtor, hasSuper, methodTableName, classTableName, namespaceKeys, scopeId, isInitializer, lexicalClass, ownerClass, false, instanceMethod);
   };
 
   // Emit each class as an ES6 class declaration
@@ -281,47 +385,65 @@ export function transpileAvm2(abcData, diagnostics, opts = {}) {
     const className = classNames[i];
     const superMn = inst.superNameIndex ? cp.multinames[inst.superNameIndex] : null;
     const superRaw = superMn?.localName || null;
-    const hasSuper = Boolean(superRaw && superRaw !== 'Object');
+    const superQualified = _avm2TypeTraitName(superMn, superRaw, methodTableName);
+    const hasSuper = Boolean(superQualified && superQualified !== 'Object');
     // Resolve via _getlex so flash.utils.ByteArray / swflib builtins work even when
     // the bare identifier is not a lexical binding (ReferenceError on `extends ByteArray`).
     const nativeSuperNames = new Set(['Sprite', 'MovieClip', 'Shape', 'Bitmap', 'DisplayObject',
       'DisplayObjectContainer', 'EventDispatcher', 'ByteArray', 'Point', 'Rectangle', 'Matrix', 'TextField']);
+    const superFallback = _avm2UsesNamespaceIdentity(superMn) ? 'Object' : nativeSuperNames.has(superRaw) ? superRaw : `_getlex(${JSON.stringify(superRaw)}) || Object`;
     const extendsClause = hasSuper
-      ? nativeSuperNames.has(superRaw)
-        ? ` extends ${superRaw}`
-        : ` extends (_getlex(${JSON.stringify(superRaw)}) || Object)`
+      ? superQualified !== superRaw
+        ? ` extends (_getDefinition(${JSON.stringify(superQualified)}) || ${superFallback})`
+        : nativeSuperNames.has(superRaw) ? ` extends ${superRaw}` : ` extends (${superFallback})`
       : '';
 
     const classLines = [];
     classLines.push(`class ${className}${extendsClause} {`);
 
-    const instanceSlots = [];
+    const instanceValues = [];
+    const instanceSlotNames = Object.create(null);
+    const instanceConstSlots = Object.create(null);
     const staticSlots = [];
+    const staticSlotNames = Object.create(null);
+    const staticConstSlots = Object.create(null);
     const methodLines = [];
+    const methodBindings = [];
+    const dispatchBindings = [];
+    const lexicalStaticNames = cls.traits
+      .filter(trait => trait.kind <= 3 || trait.kind === 6)
+      .map(trait => _avm2PropertyName(cp.multinames[trait.nameIndex], `_trait${trait.nameIndex}`, methodTableName));
+    const emitInstanceBody = (method, isCtor, hasSuper) =>
+      emitBody(method, isCtor, hasSuper, undefined, false,
+        lexicalStaticNames.length ? className : undefined, className, true);
+
+    const emitStaticBody = (method) => emitBody(method, false, false, undefined, false, undefined, className);
 
     // Instance traits
     for (const trait of inst.traits) {
       if (trait.kind === 0 || trait.kind === 6) {
-        const rawName = cp.multinames[trait.nameIndex]?.localName || `_trait${trait.nameIndex}`;
-        instanceSlots.push(`this${_propAccess(rawName)} = undefined;`);
+        const rawName = _avm2PropertyName(cp.multinames[trait.nameIndex], `_trait${trait.nameIndex}`, methodTableName);
+        instanceValues.push(`[${JSON.stringify(rawName)}, ${_slotDefaultLiteral(cp, trait, methodTableName)}]`);
+        if (trait.slotId) {
+          instanceSlotNames[trait.slotId] = rawName;
+          if (trait.kind === 6) instanceConstSlots[trait.slotId] = true;
+        }
       } else {
-        emitTrait(trait, false, methodLines, abc, cp, emitBody, hasSuper);
+        emitTrait(trait, false, methodLines, abc, cp, emitInstanceBody, hasSuper, methodBindings, dispatchBindings, methodTableName, inst.protectedNsIndex);
       }
     }
 
     // Static traits
     for (const trait of cls.traits) {
       if (trait.kind === 0 || trait.kind === 6) {
-        const rawName = cp.multinames[trait.nameIndex]?.localName || `_trait${trait.nameIndex}`;
-        // JavaScript function/class constructors have a built-in, read-only
-        // `name` property. In ActionScript, `name` is an ordinary static trait
-        // (Strike Force Heroes uses SD.name for the player name), so replace
-        // the configurable JS descriptor with a writable AS3 field.
-        staticSlots.push(rawName === 'name'
-          ? `Object.defineProperty(${className}, "name", { value: undefined, writable: true, configurable: true });`
-          : `${className}${_propAccess(rawName)} = undefined;`);
+        const rawName = _avm2PropertyName(cp.multinames[trait.nameIndex], `_trait${trait.nameIndex}`, methodTableName);
+        if (trait.slotId) {
+          staticSlotNames[trait.slotId] = rawName;
+          if (trait.kind === 6) staticConstSlots[trait.slotId] = true;
+        }
+        staticSlots.push(`[${JSON.stringify(rawName)}, ${_slotDefaultLiteral(cp, trait, methodTableName)}]`);
       } else {
-        emitTrait(trait, true, methodLines, abc, cp, emitBody, false);
+        emitTrait(trait, true, methodLines, abc, cp, emitStaticBody, false, methodBindings, dispatchBindings, methodTableName);
       }
     }
 
@@ -329,30 +451,235 @@ export function transpileAvm2(abcData, diagnostics, opts = {}) {
     const ctorMethod = abc.methods[inst.iinit];
     const ctorParams = buildParamList(ctorMethod);
     classLines.push(`  constructor(${ctorParams}) {`);
-    const ctorBody = emitBody(ctorMethod, true, hasSuper, instanceSlots);
+    const ctorBody = emitInstanceBody(ctorMethod, true, hasSuper);
     classLines.push(indent(ctorBody, 2));
     classLines.push(`  }`);
 
     classLines.push(...methodLines);
     classLines.push(`}`);
-    for (const s of staticSlots) classLines.push(s);
-    classLines.push(`_classes[${i}] = ${className};`);
+    const classMn = cp.multinames[inst.nameIndex];
+    const classRawName = classMn?.localName || className;
+    const classMetadata = [];
+    if (_avm2UsesNamespaceIdentity(classMn)) {
+      classMetadata.push(`definitionKey: ${JSON.stringify(_avm2TypeTraitName(classMn, classRawName, methodTableName))}`);
+      classMetadata.push(`propertyKey: ${JSON.stringify(_avm2PropertyName(classMn, classRawName, methodTableName))}`);
+    }
+    const classTrait = abc.scripts[classScriptScopes.get(i)]?.traits.find(trait => trait.kind === 4 && trait.classIndex === i);
+    classMetadata.push(`reflection: ${JSON.stringify(avm2Reflection(abc, inst, cls, classTrait))}`);
+    if (classMn?.ns) classMetadata.push(`namespace: ${JSON.stringify(classMn.ns)}`);
+    if (inst.flags & 0x01) classMetadata.push('sealed: true');
+    if (instanceValues.length) classMetadata.push(`instanceValues: [${instanceValues.join(', ')}]`);
+    if (staticSlots.length) classMetadata.push(`staticValues: [${staticSlots.join(', ')}]`);
+    if (lexicalStaticNames.length) classMetadata.push(`lexical: ${JSON.stringify(lexicalStaticNames)}`);
+    for (const [key, slots] of Object.entries({ instanceSlotNames, staticSlotNames, instanceConstSlots, staticConstSlots })) {
+      if (Object.keys(slots).length) classMetadata.push(`${key}: ${JSON.stringify(slots)}`);
+    }
+    if (superQualified === 'Object') classMetadata.push('objectDispatchBase: true');
+    if (dispatchBindings.length) classMetadata.push(`dispatch: ${JSON.stringify(dispatchBindings)}`);
+    const metadata = classMetadata.length ? `, { ${classMetadata.join(', ')} }` : '';
+    classLines.push(`_registerAvm2Class(${className}, ${classTableName}, ${i}, ${JSON.stringify(classRawName)}${metadata});`);
+    const protectedNamespace = cp.namespaces[inst.protectedNsIndex];
+    if (protectedNamespace?.kind === 0x18) {
+      const prefix = _avm2PropertyName({
+        nsKind: 0x18, nsIndex: inst.protectedNsIndex, ns: cp.strings[protectedNamespace.nameIndex],
+      }, '', methodTableName);
+      const protectedMembers = new Map();
+      const protectedSlots = [];
+      for (const trait of inst.traits) {
+        const name = cp.multinames[trait.nameIndex];
+        if (!name?.localName || name.nsKind !== 0x18 || !_avm2PropertyName(name, '', methodTableName).startsWith(prefix)) continue;
+        if (trait.kind === 0 || trait.kind === 6) protectedSlots.push(name.localName);
+        else if (trait.kind >= 1 && trait.kind <= 3) {
+          protectedMembers.set(name.localName, Boolean((trait.attrs & 0x02) || protectedMembers.get(name.localName)));
+        }
+      }
+      const slots = protectedSlots.length ? `, ${JSON.stringify(protectedSlots)}` : '';
+      classLines.push(`_registerAvm2ProtectedTraits(${className}, ${JSON.stringify(prefix)}, ${JSON.stringify([...protectedMembers])}${slots});`);
+    }
+    const isInterface = Boolean(inst.flags & 0x04);
+    if (isInterface || inst.interfaces.length) {
+      const interfaces = inst.interfaces.map(index => {
+        const name = cp.multinames[index];
+        return _avm2TypeTraitName(name, name?.localName || `_mn${index}`, methodTableName);
+      });
+      const traits = isInterface ? _avm2InterfaceTraits(inst.traits, cp, methodTableName) : null;
+      classLines.push(`_registerAvm2Interfaces(${className}, ${JSON.stringify(interfaces)}, ${JSON.stringify(traits)});`);
+    }
+    if (methodBindings.length) {
+      classLines.push(`_registerAvm2Methods(${className}, ${methodTableName}, ${JSON.stringify(methodBindings)});`);
+    }
     out.push(classLines.join('\n'));
+    const classInitMethod = abc.methods[cls.cinit];
+    if (classInitMethod?.body) {
+      const body = emitBody(classInitMethod, false, false, undefined, true, undefined, className);
+      classInitializers.push(
+        `_queueAvm2ClassInitializer(/* ${className} cinit */ function() {\n${indent(body, 1)}\n}.bind(${className}));`
+      );
+    }
   }
+
+  // Script Class traits shadow the registry during scope lookup. Populate
+  // them with their ABC class index before a cinit constructs other classes.
+  for (const [scriptIndex, script] of abc.scripts.entries()) {
+    for (const trait of script.traits) {
+      const className = trait.kind === 4 && classNames[trait.classIndex];
+      if (!className) continue;
+      const multiname = cp.multinames[trait.nameIndex];
+      const name = _avm2PropertyName(multiname, `_trait${trait.nameIndex}`, methodTableName);
+      if (!name) continue;
+      const qualified = _avm2TypeTraitName(multiname, name, methodTableName);
+      const scope = scriptScopeNames[scriptIndex];
+      out.push(`_seedScriptTrait(${scope}, ${JSON.stringify(name)}, ${className});`);
+      if (qualified !== name) out.push(`_seedScriptTrait(${scope}, ${JSON.stringify(qualified)}, ${className});`);
+    }
+  }
+
+  // Script method traits are installed by ABC linking, even when their
+  // initializer has no bytecode that assigns the method.
+  for (const [scriptIndex, script] of abc.scripts.entries()) {
+    for (const trait of script.traits) {
+      if (trait.kind !== 1) continue;
+      const method = abc.methods[trait.methodIndex];
+      if (!method?.body) continue;
+      const multiname = cp.multinames[trait.nameIndex];
+      const name = _avm2PropertyName(multiname, `_trait${trait.nameIndex}`, methodTableName);
+      const params = method.paramTypes.map((_, index) => `_l${index + 1}`).join(', ');
+      const body = emitBody(method, false, false, scriptIndex);
+      const scope = scriptScopeNames[scriptIndex];
+      const qualified = multiname?.nsKind === 0x16 && multiname.ns ? `, ${JSON.stringify(multiname.ns + '.' + name)}` : '';
+      out.push(`_registerAvm2ScriptMethod(${scope}, ${JSON.stringify(name)}, function(${params}) {\n${indent(body, 1)}\n}${qualified});`);
+    }
+  }
+
+  // Class declarations and script Class traits now exist before cinit runs.
+  out.push(...classInitializers);
 
   // Script init functions — local0/`this` is the script/global scope in AVM2
   for (let i = 0; i < abc.scripts.length; i++) {
     const script = abc.scripts[i];
     const initMethod = abc.methods[script.init];
     if (initMethod?.body) {
-      const body = emitBody(initMethod, false, false);
+      const body = emitBody(initMethod, false, false, i);
       out.push(
-        `/* script ${i} init */\n(function() {\n${indent(body, 1)}\n}).call(typeof globalThis !== 'undefined' ? globalThis : this);`
+        `_queueAvm2ScriptInitializer(/* script ${i} init */ function() {\n${indent(body, 1)}\n}.bind(${scriptScopeNames[i]}));`
       );
     }
   }
 
-  return out.join('\n\n');
+  return [
+    `var ${methodTableName} = Object.create(null);`,
+    `var ${classTableName} = Object.create(null);`,
+    ...namespaceKeys.declarations(),
+    ...out,
+  ].join('\n\n');
+}
+
+// Multiple multinames can share an ordered namespace set, and each may be used
+// at many call sites. Store its key prefixes and member name once per ABC.
+class NamespaceKeyTable {
+  constructor(name, cp, methodTableName) {
+    this.name = name;
+    this.cp = cp;
+    this.methodTableName = methodTableName;
+    this.references = new Map();
+    this.callReferences = new Map();
+    this.lexicalReferences = new Map();
+    this.typeReferences = new Map();
+    this.sets = new Map();
+    this.entries = new Map();
+  }
+
+  lookup(index) {
+    if (!this.references.has(index)) this.references.set(index, this.buildReference(index));
+    return this.references.get(index);
+  }
+
+  lexical(index) {
+    if (!this.lexicalReferences.has(index)) this.lexicalReferences.set(index, this.buildReference(index, true));
+    return this.lexicalReferences.get(index);
+  }
+
+  exactType(index) {
+    if (this.typeReferences.has(index)) return this.typeReferences.get(index);
+    const multiname = this.cp.multinames[index];
+    const name = multiname?.localName;
+    const namespaces = multiname?.nsSet?.filter(ns => ns.kind)
+      .map(ns => ({ ...ns, nsKind: ns.kind, localName: name }));
+    const exact = namespaces?.some(_avm2UsesNamespaceIdentity) ? namespaces
+      : _avm2UsesNamespaceIdentity(multiname) ? [multiname] : null;
+    const reference = name && exact
+      ? this.reference(name, [...new Set(exact.map(ns => _avm2TypeTraitName(ns, name, this.methodTableName)))])
+      : null;
+    this.typeReferences.set(index, reference);
+    return reference;
+  }
+
+  buildReference(index, lexical = false) {
+    const multiname = this.cp.multinames[index];
+    const name = multiname?.localName;
+    if (!name) return null;
+    const builtinNamespace = 'http://adobe.com/AS3/2006/builtin';
+    if (!multiname.nsSet) {
+      if (multiname.nsKind !== 0x08 || multiname.ns !== builtinNamespace) return null;
+      return this.reference(name, [_avm2PropertyName(multiname, name, this.methodTableName), name]);
+    }
+    const keys = new Set();
+    for (const ns of multiname.nsSet) {
+      if (ns.kind === 0) continue;
+      if (lexical && ns.kind === 0x16 && ns.ns) keys.add(`${ns.ns}.${name}`);
+      keys.add(_avm2PropertyName({ ...ns, nsKind: ns.kind, localName: name }, name, this.methodTableName));
+      if (ns.kind === 0x08 && ns.ns === builtinNamespace) keys.add(name);
+    }
+    return this.reference(name, [...keys]);
+  }
+
+  call(index) {
+    const multiname = this.cp.multinames[index];
+    if (multiname?.nsKind !== 0x16 || !multiname.ns || !multiname.localName) return this.lookup(index);
+    if (!this.callReferences.has(index)) {
+      const name = multiname.localName;
+      this.callReferences.set(index, this.reference(name, [`${multiname.ns}.${name}`, name]));
+    }
+    return this.callReferences.get(index);
+  }
+
+  reference(name, keys) {
+    if (!keys.length) return null;
+    const set = this.prefixSet(keys.map(key => key.slice(0, key.length - name.length)));
+    const entry = JSON.stringify([set, name]);
+    if (!this.entries.has(entry)) this.entries.set(entry, this.entries.size);
+    return `${this.name}(${this.entries.get(entry)})`;
+  }
+
+  prefixSet(prefixes) {
+    const serialized = JSON.stringify(prefixes);
+    if (!this.sets.has(serialized)) this.sets.set(serialized, this.sets.size);
+    return this.sets.get(serialized);
+  }
+
+  lateSet(multiname) {
+    const prefixes = new Set();
+    for (const namespace of multiname.nsSet || []) {
+      if (!namespace.kind) continue;
+      prefixes.add(_avm2PropertyName({ ...namespace, nsKind: namespace.kind }, '', this.methodTableName));
+      if (namespace.kind === 0x08 && namespace.ns === 'http://adobe.com/AS3/2006/builtin') prefixes.add('');
+    }
+    return `${this.name}.prefixes(${this.prefixSet([...prefixes])})`;
+  }
+
+  declarations() {
+    if (!this.sets.size) return [];
+    return [`var ${this.name} = _createAvm2NamespaceKeys(
+  [${[...this.sets.keys()].join(',\n   ')}],
+  [${[...this.entries.keys()].join(',\n   ')}]
+);`];
+  }
+}
+
+function _hashAbc(data) {
+  let hash = 0x811c9dc5;
+  for (const byte of data) hash = Math.imul(hash ^ byte, 0x01000193);
+  return (hash >>> 0).toString(16);
 }
 
 /**
@@ -364,10 +691,10 @@ export function transpileAvm2(abcData, diagnostics, opts = {}) {
  * @param {boolean} hasSuper
  * @returns {string}
  */
-function transpileMethodBody(method, abc, diagnostics, isCtor, hasSuper, instanceSlots = []) {
+function transpileMethodBody(method, abc, diagnostics, isCtor, hasSuper, methodTableName, classTableName, namespaceKeys, scriptScopeId = 0, isInitializer = false, lexicalClass, ownerClass, capturesOuterScope = false, instanceMethod = false) {
   if (!method?.body) return '// native or abstract';
   try {
-    return new Avm2Context(method, abc, diagnostics, isCtor, hasSuper, instanceSlots).transpile();
+    return new Avm2Context(method, abc, diagnostics, isCtor, hasSuper, methodTableName, classTableName, namespaceKeys, scriptScopeId, isInitializer, lexicalClass, ownerClass, capturesOuterScope, instanceMethod).transpile();
   } catch (err) {
     diagnostics.warn(`Method body transpilation failed: ${err.message}`, 'transpile');
     return `// transpilation error: ${err.message}`;
@@ -377,12 +704,12 @@ function transpileMethodBody(method, abc, diagnostics, isCtor, hasSuper, instanc
 /**
  * Emit a single trait (method, getter, setter, slot) into classLines.
  */
-function emitTrait(trait, isStatic, classLines, abc, cp, emitBody, hasSuper) {
+function emitTrait(trait, isStatic, classLines, abc, cp, emitBody, hasSuper, methodBindings, dispatchBindings, methodTableName, protectedNsIndex = 0) {
   const mn = cp.multinames[trait.nameIndex];
   if (mn?.ns) {
     // Package/custom namespace noted for debugging; localName used as JS property
   }
-  const rawName = mn?.localName || `_trait${trait.nameIndex}`;
+  const rawName = _avm2PropertyName(mn, `_trait${trait.nameIndex}`, methodTableName);
   const staticPrefix = isStatic ? 'static ' : '';
 
   if (trait.kind === 1 || trait.kind === 2 || trait.kind === 3) {
@@ -394,6 +721,22 @@ function emitTrait(trait, isStatic, classLines, abc, cp, emitBody, hasSuper) {
     classLines.push(`  ${staticPrefix}${kindPrefix}${propKey}(${params}) {`);
     classLines.push(indent(body, 2));
     classLines.push(`  }`);
+    const key = propKey.startsWith('[') ? rawName : propKey;
+    if (trait.kind === 1) {
+      methodBindings.push(isStatic ? [trait.methodIndex, key, true] : [trait.methodIndex, key]);
+    }
+    if (!isStatic) {
+      const protectedUri = cp.strings[cp.namespaces[protectedNsIndex]?.nameIndex];
+      const protectedMethod = protectedNsIndex && mn?.nsKind === 0x18 &&
+        (mn.nsIndex === protectedNsIndex || (mn.ns && mn.ns === protectedUri));
+      const overrides = Boolean(trait.attrs & 0x02);
+      const binding = [trait.dispId, key, _avm2TypeTraitName(mn, rawName, methodTableName)];
+      if (protectedMethod || trait.kind !== 1 || (!trait.dispId && !overrides)) {
+        binding.push(protectedMethod ? mn.localName : null, overrides);
+      }
+      if (trait.kind !== 1) binding.push(trait.kind);
+      dispatchBindings.push(binding);
+    }
   } else if (trait.kind === 0 || trait.kind === 6) {
     const propKey = _safeMethodName(rawName, isStatic);
     classLines.push(`  ${staticPrefix}${propKey} = undefined;`);
@@ -412,15 +755,75 @@ function buildParamList(method, exactCount) {
   return Array.from({ length: count }, (_, i) => `_l${i + 1}`).join(', ');
 }
 
+function _isNamespaceKind(kind) {
+  return kind === 0x05 || kind === 0x08 || (kind >= 0x16 && kind <= 0x1A);
+}
+
+function _namespaceLiteral(cp, index, abcId) {
+  const namespace = cp.namespaces[index];
+  const uri = cp.strings[namespace?.nameIndex ?? 0] || '';
+  const kind = namespace?.kind ?? 0;
+  const key = (kind === 0x08 || kind === 0x16) && !uri ? ''
+    : kind === 0x16 ? uri + '.' : _avm2PropertyName({ ns: uri, nsKind: kind, nsIndex: index }, '', abcId);
+  const prefixes = uri === 'http://adobe.com/AS3/2006/builtin' && kind === 0x08 ? [key, ''] : [key];
+  return `_avm2NamespaceConstant(${JSON.stringify(uri)}, ${JSON.stringify(prefixes)}, ${kind})`;
+}
+
+function _optionalDefaultLiteral(cp, optional, abcId) {
+  const idx = optional.valueIndex;
+  switch (optional.kind) {
+    case 0x00: return 'undefined';
+    case 0x01: return JSON.stringify(cp.strings[idx] ?? '');
+    case 0x03: return String(cp.ints[idx] ?? 0);
+    case 0x04: return String(cp.uints[idx] ?? 0);
+    case 0x05: case 0x08: case 0x16: case 0x17: case 0x18: case 0x19: case 0x1A:
+      return _namespaceLiteral(cp, idx, abcId);
+    case 0x06: {
+      const value = cp.doubles[idx];
+      if (Number.isNaN(value)) return 'NaN';
+      if (value === Infinity) return 'Infinity';
+      if (value === -Infinity) return '-Infinity';
+      return String(value);
+    }
+    case 0x0A: return 'false';
+    case 0x0B: return 'true';
+    case 0x0C: return 'null';
+    default: return 'undefined';
+  }
+}
+
+function _slotDefaultLiteral(cp, trait, abcId) {
+  if (trait.valueIndex) {
+    return _optionalDefaultLiteral(cp, { valueIndex: trait.valueIndex, kind: trait.valueKind }, abcId);
+  }
+  const typeName = cp.multinames[trait.typeNameIndex]?.localName;
+  if (typeName === 'int' || typeName === 'uint') return '0';
+  if (typeName === 'Number') return 'NaN';
+  if (typeName === 'Boolean') return 'false';
+  if (!typeName || typeName === '*') return 'undefined';
+  if (typeName === 'String' || typeName === 'Object') return 'null';
+  return 'null';
+}
+
 class Avm2Context {
-  constructor(method, abc, diagnostics, isCtor, hasSuper = false, instanceSlots = []) {
+  constructor(method, abc, diagnostics, isCtor, hasSuper, methodTableName, classTableName, namespaceKeys, scriptScopeId, isInitializer, lexicalClass, ownerClass, capturesOuterScope, instanceMethod) {
     this.method = method;
     this.abc = abc;
     this.cp = abc.constantPool;
     this.diag = diagnostics;
     this.isCtor = isCtor;
+    this.isInitializer = isInitializer;
     this.hasSuper = hasSuper;
-    this.instanceSlots = instanceSlots;
+    this.methodTableName = methodTableName;
+    this.classTableName = classTableName;
+    this.namespaceKeys = namespaceKeys;
+    this.scriptScopeId = scriptScopeId;
+    this.lexicalClass = lexicalClass;
+    this.ownerClass = ownerClass;
+    this.capturesOuterScope = capturesOuterScope;
+    this.instanceMethod = instanceMethod;
+    this.outerDepth = Math.min(method.body?.initScopeDepth || 0, MAX_STACK_ARGS);
+    this.usesOuterScopes = false;
     this.code = method.body?.code ?? new Uint8Array(0);
     /** @type {string[]} */
     this.stack = [];
@@ -429,6 +832,8 @@ class Avm2Context {
     /** @type {string[]} - scope object stack */
     this.scopes = [];
     this._tmp = 0;
+    this._dynamicStack = false;
+    this._stackDepthConflict = false;
     this._locals = method.body?.localCount ?? 4;
     this._paramCount = method.paramTypes?.length ?? 0;
     this._emittedSuper = false;
@@ -438,42 +843,128 @@ class Avm2Context {
 
   /** Receiver for getlocal0: `_pre` until constructsuper runs in extending ctors. */
   _thisRef() {
+    if (this._usePreSuper && this._runtimeScopes) return '(_avm2SuperReady ? this : _pre)';
     return this._usePreSuper && !this._emittedSuper ? '_pre' : 'this';
+  }
+
+  _classScopeArg(namespaceKeys, globalOnly = false, nameIndex) {
+    const name = this.cp.multinames[nameIndex];
+    const protectedStatic = name?.nsKind === 0x1A || name?.nsSet?.some(ns => ns.kind === 0x1A);
+    const lexicalClass = !globalOnly && (this.lexicalClass || (protectedStatic && this.ownerClass));
+    const scriptScope = !globalOnly && !this.capturesOuterScope && this.abc.scripts.length > 1
+      ? this._scriptScopeName() : null;
+    if (scriptScope) return `, ${lexicalClass || 'undefined'}, ${namespaceKeys || 'undefined'}, ${scriptScope}`;
+    if (namespaceKeys) return `, ${lexicalClass || 'undefined'}, ${namespaceKeys}`;
+    return lexicalClass ? `, ${lexicalClass}` : '';
+  }
+
+  _getlexExpression(name, namespaceKeys, nameIndex, receiver = this._lookupReceiver(), scopes = this._scopeExpression()) {
+    const multiname = this.cp.multinames[nameIndex];
+    if (_avm2UsesNamespaceIdentity(multiname)) {
+      const exact = _avm2TypeTraitName(multiname, name, this.methodTableName);
+      const lexicalClass = this.lexicalClass || (multiname.nsKind === 0x1A && this.ownerClass) || 'undefined';
+      return `_getlexScoped(${JSON.stringify(name)}, ${receiver}, ${scopes}, ${lexicalClass}, ${namespaceKeys || 'undefined'}, ${this._scriptScopeExpression()}, false, ${JSON.stringify(exact)})`;
+    }
+    return `_getlexScoped(${JSON.stringify(name)}, ${receiver}, ${scopes}${this._classScopeArg(namespaceKeys, false, nameIndex)})`;
+  }
+
+  _lookupReceiver() {
+    return this.capturesOuterScope ? 'null' : this._thisRef();
+  }
+
+  _outerScopesExpression() {
+    if (!this.capturesOuterScope && !this.outerDepth) return null;
+    this.usesOuterScopes = true;
+    return '_avm2OuterScopes';
+  }
+
+  _scopeExpression() {
+    const outer = this._outerScopesExpression();
+    if (this._runtimeScopes) return outer ? `${outer}.concat(_avm2Scopes)` : '_avm2Scopes.slice()';
+    const local = `[${this.scopes.join(', ')}]`;
+    return outer ? (this.scopes.length ? `${outer}.concat(${local})` : outer) : local;
+  }
+
+  _scriptScopeName() {
+    return `${this.methodTableName}_script_${this.scriptScopeId}`;
+  }
+
+  _scriptScopeExpression() {
+    return this.abc.scripts.length ? this._scriptScopeName() : 'globalThis';
+  }
+
+  _superCall(args) {
+    const owner = this.ownerClass;
+    return [
+      'var _superFrame;',
+      `try { super(...(_superFrame = _beginAvm2Super(${owner}, new.target, _pre, [${args.join(', ')}])).args); }`,
+      'finally { _endAvm2Super(_superFrame); }',
+      ...(this._runtimeScopes && this._usePreSuper ? ['_avm2SuperReady = true;'] : []),
+      `_applyAvm2Super(this, ${owner}, new.target, _superFrame);`,
+    ];
   }
 
   transpile() {
     const headerLines = [];
+    let firstLocal = this._paramCount + 1;
+    if (this.method.flags & 0x04) { // NEED_REST
+      headerLines.push(`var _l${firstLocal} = [...arguments].slice(${this._paramCount});`);
+      firstLocal++;
+    }
+    const localDecls = [];
+    for (let r = firstLocal; r < this._locals; r++) {
+      localDecls.push(`_l${r}`);
+    }
+    if (localDecls.length > 0) {
+      headerLines.push(`var ${localDecls.join(', ')};`);
+    }
 
-    // Declare non-parameter locals (_l{paramCount+1} .. _l{localCount-1})
-    if (this._locals - 1 > this._paramCount) {
-      const localDecls = [];
-      for (let r = this._paramCount + 1; r < this._locals; r++) {
-        localDecls.push(`_l${r}`);
-      }
-      if (localDecls.length > 0) {
-        headerLines.push(`var ${localDecls.join(', ')};`);
-      }
+    const optionalValues = this.method.optionalValues || [];
+    const firstOptionalParam = this._paramCount - optionalValues.length + 1;
+    for (let i = 0; i < optionalValues.length; i++) {
+      const paramIndex = firstOptionalParam + i;
+      if (paramIndex < 1) continue;
+      const value = _optionalDefaultLiteral(this.cp, optionalValues[i], this.methodTableName);
+      headerLines.push(`if (arguments.length < ${paramIndex}) _l${paramIndex} = ${value};`);
+    }
+    // Incoming integer arguments are converted before bytecode reads the local registers.
+    for (let i = 0; i < this._paramCount; i++) {
+      const type = this.cp.multinames[this.method.paramTypes[i]];
+      if (type?.nsKind !== 0x16 || type.ns || (type.localName !== 'int' && type.localName !== 'uint')) continue;
+      const local = `_l${i + 1}`;
+      const conversion = type.localName === 'int' ? '| 0' : '>>> 0';
+      headerLines.push(`${local} = ${local} ${conversion};`);
     }
 
     const bytes = this.code;
-    const exceptions = this.method.body?.exceptions ?? [];
-    const { instructions, branchTargets, blockStarts } = this._collectReachable(bytes, exceptions);
+    const exceptions = (this.method.body?.exceptions ?? []).filter(({ from, to, target }) =>
+      from < to && to <= bytes.length && target < bytes.length);
+    this._runtimeScopes = exceptions.length > 0;
+    this._dynamicStack = this._runtimeScopes;
+    const { instructions, blockStarts } = this._collectReachable(bytes, exceptions);
+
+    this.usesDefaultXmlNamespace = this.abc.usesDefaultXmlNamespace ||
+      instructions.some(({ op }) => op === ABC.dxns || op === ABC.dxnslate);
+    if (this.usesDefaultXmlNamespace) {
+      const initial = this.capturesOuterScope ? '(typeof _avm2CapturedDxns === "undefined" ? undefined : _avm2CapturedDxns)'
+        : this.ownerClass ? `_avm2ClassDefaultXmlNamespace(${this.ownerClass})` : 'undefined';
+      headerLines.push(`var _avm2Dxns = ${initial};`);
+    }
 
     if (this.isCtor && this.hasSuper) {
       const hasConstructSuper = instructions.some(insn => insn.op === ABC.constructsuper);
+      // AS3 allows reading/writing slots before constructsuper; ES6 does not.
+      headerLines.push(`var _pre = _createAvm2PreSuper(${this.ownerClass}, new.target);`);
       if (!hasConstructSuper) {
-        headerLines.push(`super();`);
+        headerLines.push(...this._superCall([]));
         this._emittedSuper = true;
-        for (const s of this.instanceSlots) headerLines.push(s);
-        headerLines.push(`if (typeof globalThis.__swoof_bindAs3SymbolInstance === 'function') globalThis.__swoof_bindAs3SymbolInstance(this);`);
+        headerLines.push('_bindAvm2Symbol(this);');
       } else {
-        // AS3 allows reading/writing slots before constructsuper; ES6 does not.
-        // Buffer pre-super `this` ops on `_pre`, then assign onto `this` after super().
-        headerLines.push(`var _pre = Object.create(null);`);
         this._usePreSuper = true;
+        if (this._runtimeScopes) headerLines.push('var _avm2SuperReady = false;');
       }
     } else if (this.isCtor && !this.hasSuper) {
-      for (const s of this.instanceSlots) headerLines.push(s);
+      headerLines.push(`_initializeAvm2Instance(this, ${this.ownerClass}, new.target);`);
     }
 
     if (instructions.length === 0) {
@@ -482,24 +973,93 @@ class Avm2Context {
 
     // Split instructions into basic blocks
     const rawBlocks = this._splitBasicBlocks(instructions, blockStarts);
-    const { blocks, maxSpill } = this._simulateBlocks(rawBlocks);
+    let { blocks, maxSpill } = this._simulateBlocks(rawBlocks, exceptions);
+
+    // Malformed or obfuscated ABC can reach a block with different operand
+    // stack heights. Static slot names then bind the block to the first path.
+    // Re-emit in a runtime stack dispatcher when the CFG proves such a join.
+    if (!this._dynamicStack && this._stackDepthConflict) {
+      this._dynamicStack = true;
+      this._stackDepthConflict = false;
+      this._tmp = 0;
+      this._emittedSuper = false;
+      this.scopes = [];
+      ({ blocks, maxSpill } = this._simulateBlocks(rawBlocks));
+    }
 
     if (maxSpill > 0) {
       const stackVars = Array.from({ length: maxSpill }, (_, k) => `_s${k}`);
       headerLines.push(`var ${stackVars.join(', ')};`);
     }
+    if (this._dynamicStack) headerLines.push('var _avm2Stack = [];');
+    if (this._runtimeScopes) headerLines.push('var _avm2Scopes = [];');
 
     // A synchronous AVM2 handler cannot yield to the browser while running.
     // Bound basic-block visits so malformed or non-terminating loops return
     // control instead of locking the tab indefinitely.
-    headerLines.push(
-      `var _avm2Budget = 100000;`,
-      `function _avm2CheckBudget() { if (--_avm2Budget < 0) throw new Error('AVM2 execution limit exceeded'); }`
-    );
-    for (const block of blocks) block.stmts.unshift('_avm2CheckBudget();');
+    headerLines.push('var _avm2CheckBudget = _createAvm2ExecutionBudget();');
+    if (!exceptions.length) {
+      for (const block of blocks) block.stmts.unshift('_avm2CheckBudget();');
+    }
 
-    const structuredLines = structureCfg(blocks, blocks[0]?.id);
+    const entryId = blocks[0]?.id;
+    const emitDispatcher = () => this._emitRuntimeStackDispatcher(blocks, entryId, exceptions);
+    const structuredLines = this._dynamicStack ? emitDispatcher()
+      : structureCfg(blocks, entryId, undefined, emitDispatcher);
+    if (this.usesOuterScopes && !this.capturesOuterScope) {
+      headerLines.unshift(`var _avm2OuterScopes = _getAvm2OuterScopes(${this.ownerClass || 'null'}, ${this._scriptScopeExpression()}, ${this.outerDepth}, ${this.instanceMethod});`);
+    }
     return [...headerLines, ...structuredLines].join('\n');
+  }
+
+  _emitRuntimeStackDispatcher(blocks, entryId, exceptions) {
+    if (!blocks.length) return [];
+    const byId = new Map(blocks.map(block => [block.id, block]));
+    const dispatch = [`var _avm2Pc = ${entryId};`, '_avm2Dispatch: while (_avm2Pc !== -1) {'];
+    const lines = ['  switch (_avm2Pc) {'];
+    for (const block of blocks) {
+      lines.push(`    case ${block.id}: {`);
+      for (const stmt of block.stmts) lines.push(`      ${stmt}`);
+      if (block.term === 'jump' || block.term === 'fallthrough') {
+        const next = block.next != null && byId.has(block.next) ? block.next : -1;
+        lines.push(`      _avm2Pc = ${next}; break;`);
+      } else if (block.term === 'branch') {
+        const t = block.trueTarget != null && byId.has(block.trueTarget) ? block.trueTarget : -1;
+        const f = block.falseTarget != null && byId.has(block.falseTarget) ? block.falseTarget : -1;
+        lines.push(`      _avm2Pc = (${block.cond || 'false'}) ? ${t} : ${f}; break;`);
+      } else if (block.term === 'switch') {
+        lines.push(`      switch (${block.switchExpr || '0'}) {`);
+        for (const entry of block.switchCases || []) {
+          const target = entry.target != null && byId.has(entry.target) ? entry.target : -1;
+          for (const value of entry.values) lines.push(`        case ${value}:`);
+          lines.push(`          _avm2Pc = ${target}; break;`);
+        }
+        const def = block.switchDefault != null && byId.has(block.switchDefault) ? block.switchDefault : -1;
+        lines.push(`        default: _avm2Pc = ${def}; break;`, '      }', '      break;');
+      } else {
+        if (block.term !== 'return' && block.term !== 'throw') lines.push('      _avm2Pc = -1;');
+        lines.push('      break;');
+      }
+      lines.push('    }');
+    }
+    lines.push('    default: _avm2Pc = -1; break;', '  }');
+    if (!exceptions.length) return [...dispatch, ...lines, '}'];
+    dispatch.push('  _avm2CheckBudget();', '  try {', ...lines.map(line => `  ${line}`),
+      '  } catch (_avm2Caught) {', '    _avm2Scopes.length = 0;');
+    for (const { from, to, target, excType } of exceptions) {
+      if (!byId.has(target)) continue;
+      const typed = excType ? ` && _isType(_avm2Caught, ${this._typeOperand(excType, undefined, true).expression})` : '';
+      dispatch.push(
+        `    if (_avm2Pc >= ${from} && _avm2Pc < ${to}${typed}) {`,
+        '      _avm2Stack.length = 0;',
+        '      _avm2Stack.push(_avm2Caught);',
+        `      _avm2Pc = ${target};`,
+        '      continue _avm2Dispatch;',
+        '    }',
+      );
+    }
+    dispatch.push('    throw _avm2Caught;', '  }', '}');
+    return dispatch;
   }
 
   /**
@@ -515,6 +1075,8 @@ class Avm2Context {
     const queue = [0];
 
     for (const exc of exceptions) {
+      blockStarts.add(exc.from);
+      blockStarts.add(exc.to);
       if (exc.target >= 0 && exc.target < bytes.length) {
         queue.push(exc.target);
         branchTargets.add(exc.target);
@@ -600,7 +1162,7 @@ class Avm2Context {
     }
 
     const instructions = Array.from(insnMap.values()).sort((a, b) => a.pc - b.pc);
-    return { instructions, branchTargets, blockStarts };
+    return { instructions, blockStarts };
   }
 
   _splitBasicBlocks(instructions, blockStarts) {
@@ -639,7 +1201,7 @@ class Avm2Context {
     return rawBlocks;
   }
 
-  _simulateBlocks(rawBlocks) {
+  _simulateBlocks(rawBlocks, exceptions = []) {
     const rawMap = new Map();
     for (let i = 0; i < rawBlocks.length; i++) {
       const b = rawBlocks[i];
@@ -655,7 +1217,22 @@ class Avm2Context {
     const entryDepth = new Map([[rawBlocks[0].id, 0]]);
     const simulated = new Map();
     const queue = [rawBlocks[0].id];
+    for (const { target } of exceptions) {
+      if (rawMap.has(target) && !entryDepth.has(target)) {
+        entryDepth.set(target, 1);
+        queue.push(target);
+      }
+    }
     let maxSpill = 0;
+    const visitTarget = (target, outDepth) => {
+      if (target == null || !rawMap.has(target)) return;
+      if (!entryDepth.has(target)) {
+        entryDepth.set(target, outDepth);
+        queue.push(target);
+      } else if (entryDepth.get(target) !== outDepth) {
+        this._stackDepthConflict = true;
+      }
+    };
 
     while (queue.length > 0) {
       const bid = queue.shift();
@@ -664,7 +1241,7 @@ class Avm2Context {
       if (!raw) continue;
 
       const d = entryDepth.get(bid) ?? 0;
-      this.stack = Array.from({ length: d }, (_, k) => `_s${k}`);
+      this.stack = this._dynamicStack ? this._createRuntimeStack() : Array.from({ length: d }, (_, k) => `_s${k}`);
       this.lines = [];
 
       const lastIdx = raw.insns.length - 1;
@@ -688,10 +1265,7 @@ class Avm2Context {
         if (outDepth > maxSpill) maxSpill = outDepth;
         const target = last.nextPc + last.offset;
         bb = { id: bid, stmts: this.lines, term: 'jump', next: rawMap.has(target) ? target : null };
-        if (bb.next !== null && !entryDepth.has(bb.next)) {
-          entryDepth.set(bb.next, outDepth);
-          queue.push(bb.next);
-        }
+        visitTarget(bb.next, outDepth);
       } else if (last.op === ABC.lookupswitch) {
         const switchExpr = this._pop();
         const outDepth = this._spillStack();
@@ -706,12 +1280,7 @@ class Avm2Context {
         }
         const switchCases = Array.from(byTarget.entries()).map(([target, values]) => ({ values, target }));
         bb = { id: bid, stmts: this.lines, term: 'switch', switchExpr, switchDefault: defTarget, switchCases };
-        for (const t of [defTarget, ...switchCases.map(c => c.target)]) {
-          if (t !== null && !entryDepth.has(t)) {
-            entryDepth.set(t, outDepth);
-            queue.push(t);
-          }
-        }
+        for (const t of [defTarget, ...switchCases.map(c => c.target)]) visitTarget(t, outDepth);
       } else if (last.isBranch) {
         const target = last.nextPc + last.offset;
         const fall = raw.fallthroughId;
@@ -720,19 +1289,13 @@ class Avm2Context {
           const outDepth = this._spillStack();
           if (outDepth > maxSpill) maxSpill = outDepth;
           bb = { id: bid, stmts: this.lines, term: 'jump', next: rawMap.has(target) ? target : null };
-          if (bb.next !== null && !entryDepth.has(bb.next)) {
-            entryDepth.set(bb.next, outDepth);
-            queue.push(bb.next);
-          }
+          visitTarget(bb.next, outDepth);
         } else if (last.opaque === 'not-taken') {
           this._pop();
           const outDepth = this._spillStack();
           if (outDepth > maxSpill) maxSpill = outDepth;
           bb = { id: bid, stmts: this.lines, term: 'fallthrough', next: fall };
-          if (fall !== null && !entryDepth.has(fall)) {
-            entryDepth.set(fall, outDepth);
-            queue.push(fall);
-          }
+          visitTarget(fall, outDepth);
         } else {
           const cond = this._branchCond(last);
           const outDepth = this._spillStack();
@@ -740,12 +1303,7 @@ class Avm2Context {
           const tTarget = rawMap.has(target) ? target : null;
           const fTarget = fall !== null && rawMap.has(fall) ? fall : null;
           bb = { id: bid, stmts: this.lines, term: 'branch', cond, trueTarget: tTarget, falseTarget: fTarget };
-          for (const t of [fTarget, tTarget]) {
-            if (t !== null && !entryDepth.has(t)) {
-              entryDepth.set(t, outDepth);
-              queue.push(t);
-            }
-          }
+          for (const t of [fTarget, tTarget]) visitTarget(t, outDepth);
         }
       } else {
         this._emitInstruction(last);
@@ -753,10 +1311,7 @@ class Avm2Context {
         if (outDepth > maxSpill) maxSpill = outDepth;
         const nxt = raw.fallthroughId !== null && rawMap.has(raw.fallthroughId) ? raw.fallthroughId : null;
         bb = { id: bid, stmts: this.lines, term: 'fallthrough', next: nxt };
-        if (nxt !== null && !entryDepth.has(nxt)) {
-          entryDepth.set(nxt, outDepth);
-          queue.push(nxt);
-        }
+        visitTarget(nxt, outDepth);
       }
 
       simulated.set(bid, bb);
@@ -767,6 +1322,7 @@ class Avm2Context {
   }
 
   _spillStack() {
+    if (this._dynamicStack) return 0;
     const d = this.stack.length;
     for (let k = 0; k < d; k++) {
       if (this.stack[k] !== `_s${k}`) {
@@ -780,8 +1336,8 @@ class Avm2Context {
     switch (insn.op) {
       case ABC.iftrue:     return _simplifyCond(this._pop());
       case ABC.iffalse:    return _negateCond(this._pop());
-      case ABC.ifeq:       { const b = this._pop(); const a = this._pop(); return `(${a} == ${b})`; }
-      case ABC.ifne:       { const b = this._pop(); const a = this._pop(); return `(${a} != ${b})`; }
+      case ABC.ifeq:       { const b = this._pop(); const a = this._pop(); return `_avm2Equals(${a}, ${b})`; }
+      case ABC.ifne:       { const b = this._pop(); const a = this._pop(); return `!_avm2Equals(${a}, ${b})`; }
       case ABC.iflt:       { const b = this._pop(); const a = this._pop(); return `(${a} < ${b})`; }
       case ABC.ifle:       { const b = this._pop(); const a = this._pop(); return `(${a} <= ${b})`; }
       case ABC.ifgt:       { const b = this._pop(); const a = this._pop(); return `(${a} > ${b})`; }
@@ -957,7 +1513,7 @@ class Avm2Context {
         this.stack.push(JSON.stringify(this.cp.strings[insn.a] ?? ''));
         return false;
       case ABC.pushnamespace:
-        this.stack.push(JSON.stringify(this.cp.strings[this.cp.namespaces[insn.a]?.nameIndex ?? 0] ?? ''));
+        this.stack.push(_namespaceLiteral(this.cp, insn.a, this.methodTableName));
         return false;
       case ABC.pushtrue:
         this.stack.push('true');
@@ -983,7 +1539,14 @@ class Avm2Context {
       }
       case ABC.dup: {
         const v = this._peek();
-        if (v.length > 24) {
+        if (this._dynamicStack) {
+          const value = this._pop();
+          this.stack.push(value, value);
+          return false;
+        }
+        // dup copies a value, so a deferred read must only run once even
+        // when a following instruction updates its source before either use.
+        if (!/^(?:_[lst]\d+|this|_pre|undefined|null|true|false|NaN|[-\d.]+)$/.test(v)) {
           const tmp = this._tmpVar();
           this.stack.pop();
           this.lines.push(`var ${tmp} = ${v};`);
@@ -1008,16 +1571,21 @@ class Avm2Context {
       case ABC.getlocal:  this.stack.push(insn.a === 0 ? this._thisRef() : `_l${insn.a}`); return false;
 
       case ABC.setlocal0: { this._pop(); return false; } // cannot assign to `this` in JS
-      case ABC.setlocal1: this.lines.push(`_l1 = ${this._pop()};`); return false;
-      case ABC.setlocal2: this.lines.push(`_l2 = ${this._pop()};`); return false;
-      case ABC.setlocal3: this.lines.push(`_l3 = ${this._pop()};`); return false;
+      case ABC.setlocal1: case ABC.setlocal2: case ABC.setlocal3:
       case ABC.setlocal: {
-        const val = this._pop();
-        if (insn.a !== 0) this.lines.push(`_l${insn.a} = ${val};`);
+        const local = op === ABC.setlocal ? insn.a : op - ABC.setlocal0;
+        const value = this._pop();
+        if (local !== 0) {
+          this._preserveStackBeforeLocalWrite(local);
+          this.lines.push(`_l${local} = ${value};`);
+        }
         return false;
       }
       case ABC.kill:
-        if (insn.a !== 0) this.lines.push(`_l${insn.a} = undefined;`);
+        if (insn.a !== 0) {
+          this._preserveStackBeforeLocalWrite(insn.a);
+          this.lines.push(`_l${insn.a} = undefined;`);
+        }
         return false;
 
       // --- Arithmetic ---
@@ -1032,19 +1600,48 @@ class Avm2Context {
       case ABC.decrement:  { const v = this._pop(); this.stack.push(`((${v}) - 1)`); return false; }
       case ABC.increment_i:{ const v = this._pop(); this.stack.push(`((${v}|0) + 1)`); return false; }
       case ABC.decrement_i:{ const v = this._pop(); this.stack.push(`((${v}|0) - 1)`); return false; }
-      case ABC.inclocal:   if (insn.a !== 0) this.lines.push(`_l${insn.a}++;`); return false;
-      case ABC.declocal:   if (insn.a !== 0) this.lines.push(`_l${insn.a}--;`); return false;
-      case ABC.inclocal_i: if (insn.a !== 0) this.lines.push(`_l${insn.a} = (_l${insn.a}|0) + 1;`); return false;
-      case ABC.declocal_i: if (insn.a !== 0) this.lines.push(`_l${insn.a} = (_l${insn.a}|0) - 1;`); return false;
+      case ABC.inclocal:
+        if (insn.a !== 0) {
+          this._preserveStackBeforeLocalWrite(insn.a);
+          this.lines.push(`_l${insn.a}++;`);
+        }
+        return false;
+      case ABC.declocal:
+        if (insn.a !== 0) {
+          this._preserveStackBeforeLocalWrite(insn.a);
+          this.lines.push(`_l${insn.a}--;`);
+        }
+        return false;
+      case ABC.inclocal_i:
+        if (insn.a !== 0) {
+          this._preserveStackBeforeLocalWrite(insn.a);
+          this.lines.push(`_l${insn.a} = (_l${insn.a}|0) + 1;`);
+        }
+        return false;
+      case ABC.declocal_i:
+        if (insn.a !== 0) {
+          this._preserveStackBeforeLocalWrite(insn.a);
+          this.lines.push(`_l${insn.a} = (_l${insn.a}|0) - 1;`);
+        }
+        return false;
 
       // --- Comparison ---
-      case ABC.equals:        this._binop('=='); return false;
+      case ABC.equals: {
+        const right = this._pop(), left = this._pop();
+        this.stack.push(`_avm2Equals(${left}, ${right})`);
+        return false;
+      }
       case ABC.strictequals:  this._binop('==='); return false;
       case ABC.lessthan:      this._binop('<'); return false;
       case ABC.lessequals:    this._binop('<='); return false;
       case ABC.greaterthan:   this._binop('>'); return false;
       case ABC.greaterequals: this._binop('>='); return false;
-      case ABC.in:            this._binop('in'); return false;
+      case ABC.in: {
+        const object = this._pop();
+        const key = this._pop();
+        this.stack.push(`_avm2In(${key}, ${object})`);
+        return false;
+      }
 
       // --- Logic / bitwise ---
       case ABC.not:     { const v = this._pop(); this.stack.push(`(!(${v}))`); return false; }
@@ -1058,37 +1655,81 @@ class Avm2Context {
 
       // --- Scope ---
       case ABC.pushscope:
-      case ABC.pushwith:
-        this.scopes.push(this._pop());
+      case ABC.pushwith: {
+        const value = this._pop();
+        if (this._runtimeScopes) {
+          this.lines.push(`_avm2Scopes.push(_convertObject(${value}));`);
+          return false;
+        }
+        const scope = this._tmpVar();
+        this.lines.push(`var ${scope} = ${value};`);
+        this.scopes.push(scope);
         return false;
+      }
       case ABC.popscope:
-        this.scopes.pop();
+        if (this._runtimeScopes) this.lines.push('_avm2Scopes.pop();');
+        else this.scopes.pop();
         return false;
       case ABC.getscopeobject:
-        this.stack.push(this.scopes[insn.a] ?? 'globalThis');
+        this.stack.push(this._runtimeScopes ? `_avm2Scopes[${insn.a}]` : this.scopes[insn.a] ?? 'globalThis');
         return false;
-      case ABC.getouterscope:
-        this.stack.push('globalThis');
+      case ABC.getouterscope: {
+        const outer = this._outerScopesExpression();
+        this.stack.push(outer ? `${outer}[${insn.a}]` : 'undefined');
         return false;
-      case ABC.getglobalscope:
-        this.stack.push('globalThis');
+      }
+      case ABC.getglobalscope: {
+        const outer = this._outerScopesExpression();
+        const fallback = this._runtimeScopes ? `(_avm2Scopes[0] ?? ${this._scriptScopeExpression()})`
+          : this.scopes[0] || this._scriptScopeExpression();
+        this.stack.push(outer ? `(${outer}[0] ?? ${fallback})` : fallback);
         return false;
+      }
 
       // --- Property access ---
       case ABC.getproperty: {
-        const prop = this._popMultinameAccess(insn.a);
+        const xml = this._popXmlSelector(insn.a);
+        if (xml) {
+          this.stack.push(`_avm2E4XProperty(${this._pop()}, "get", ${xml}${this._xmlNamespaceArg(true)})`);
+          return false;
+        }
+        const late = this._popRuntimeName(insn.a);
+        const key = late ? '""' : this._popMultinameAccess(insn.a, true);
         const obj = this._pop();
-        this.stack.push(`(${obj})${prop}`);
+        const candidates = this.namespaceKeys.lookup(insn.a);
+        if (late) {
+          this.stack.push(`_avm2GetLateProperty(${obj}, [${late}], ${this._xmlUris(insn.a)}${this._xmlNamespaceArg()})`);
+          return false;
+        }
+        const name = candidates ? JSON.stringify(this.cp.multinames[insn.a]?.localName || '') : key;
+        this.stack.push(this.usesDefaultXmlNamespace
+          ? `_avm2NamedXmlProperty(${obj}, "get", ${name}, ${candidates || 'null'}, ${JSON.stringify(this.cp.multinames[insn.a]?.localName || '')}, ${this._xmlUris(insn.a)}, _avm2Dxns)`
+          : `_avm2GetProperty(${obj}, ${name}${candidates ? `, ${candidates}` : ''})`);
         return false;
       }
       case ABC.setproperty:
       case ABC.initproperty: {
         const val = this._pop();
-        const prop = this._popMultinameAccess(insn.a);
+        const xml = this._popXmlSelector(insn.a);
+        if (xml) {
+          this.lines.push(`_avm2E4XProperty(${this._pop()}, "set", ${xml}, ${val}${this._xmlNamespaceArg()});`);
+          return false;
+        }
+        const late = this._popRuntimeName(insn.a);
+        const prop = late ? '' : this._popMultinameAccess(insn.a);
         const obj = this._pop();
-        // Script inits may use getlocal0→this; guard so missing receivers don't throw.
-        // Pre-super ctor body writes go to `_pre` (ES6 forbids touching `this` first).
-        if (obj === '_pre') {
+        // Pre-super ctor body writes go to `_pre`.
+        const candidates = this.namespaceKeys.lookup(insn.a);
+        if (late) {
+          const extra = this.usesDefaultXmlNamespace ? `, ${this._xmlUris(insn.a)}, _avm2Dxns` : '';
+          this.lines.push(`_avm2SetLateProperty(${obj}, [${late}], ${val}${extra});`);
+        } else if (this.usesDefaultXmlNamespace) {
+          const name = this.cp.multinames[insn.a]?.localName || '';
+          const key = candidates ? JSON.stringify(name) : this._popMultinameAccess(insn.a, true);
+          this.lines.push(`_avm2NamedXmlProperty(${obj === 'this' ? '(this || globalThis)' : obj}, "set", ${key}, ${candidates || 'null'}, ${JSON.stringify(name)}, ${this._xmlUris(insn.a)}, _avm2Dxns, ${val});`);
+        } else if (candidates) {
+          this.lines.push(`_avm2SetProperty(${obj}, ${JSON.stringify(this.cp.multinames[insn.a]?.localName || '')}, ${val}, ${candidates});`);
+        } else if (obj === '_pre') {
           this.lines.push(`_pre${prop} = ${val};`);
         } else if (obj === 'this') {
           this.lines.push(`(this || globalThis)${prop} = ${val};`);
@@ -1105,9 +1746,28 @@ class Avm2Context {
         return false;
       }
       case ABC.deleteproperty: {
-        const prop = this._popMultinameAccess(insn.a);
+        const xml = this._popXmlSelector(insn.a);
+        if (xml) {
+          this.stack.push(`_avm2E4XProperty(${this._pop()}, "delete", ${xml}${this._xmlNamespaceArg(true)})`);
+          return false;
+        }
+        const late = this._popRuntimeName(insn.a);
+        const prop = late ? '' : this._popMultinameAccess(insn.a);
         const obj = this._pop();
-        this.stack.push(`delete (${obj})${prop}`);
+        const candidates = this.namespaceKeys.lookup(insn.a);
+        if (late) {
+          this.stack.push(`_avm2DeleteLateProperty(${obj}, [${late}], ${this._xmlUris(insn.a)}${this._xmlNamespaceArg()})`);
+          return false;
+        }
+        if (this.usesDefaultXmlNamespace) {
+          const name = this.cp.multinames[insn.a]?.localName || '';
+          const key = candidates ? JSON.stringify(name) : this._popMultinameAccess(insn.a, true);
+          this.stack.push(`_avm2NamedXmlProperty(${obj}, "delete", ${key}, ${candidates || 'null'}, ${JSON.stringify(name)}, ${this._xmlUris(insn.a)}, _avm2Dxns)`);
+          return false;
+        }
+        this.stack.push(candidates
+          ? `_avm2DeleteProperty(${obj}, ${JSON.stringify(this.cp.multinames[insn.a]?.localName || '')}, ${candidates})`
+          : `delete (${obj})${prop}`);
         return false;
       }
       case ABC.deletepropertylate: {
@@ -1117,62 +1777,84 @@ class Avm2Context {
         return false;
       }
       case ABC.getsuper: {
-        const prop = this._popMultinameAccess(insn.a);
+        const key = this._popSuperAccess(insn.a, true);
         const obj = this._pop();
-        this.stack.push(this.hasSuper ? `super${prop}` : `(${obj})${prop}`);
+        this.stack.push(this.hasSuper
+          ? `_avm2BindMethod(${obj}, super[${key}])`
+          : `_avm2GetProperty(${obj}, ${key})`);
         return false;
       }
       case ABC.setsuper: {
         const val = this._pop();
-        const prop = this._popMultinameAccess(insn.a);
+        const prop = this._popSuperAccess(insn.a);
         const obj = this._pop();
         this.lines.push(this.hasSuper ? `super${prop} = ${val};` : `(${obj})${prop} = ${val};`);
         return false;
       }
       case ABC.getdescendants: {
-        const prop = this._popMultinameAccess(insn.a);
-        const obj = this._pop();
-        this.stack.push(`(${obj})${prop}`);
+        const selector = this._popXmlSelector(insn.a, true);
+        this.stack.push(`_avm2E4XProperty(${this._pop()}, "descendants", ${selector}${this._xmlNamespaceArg(true)})`);
         return false;
       }
       case ABC.getslot: {
         const obj = this._pop();
-        this.stack.push(`(${obj}).__slots?.[${insn.a}]`);
+        this.stack.push(`_getSlot(${obj}, ${insn.a})`);
         return false;
       }
       case ABC.setslot: {
         const val = this._pop();
         const obj = this._pop();
-        const tmp = this._tmpVar();
-        this.lines.push(`var ${tmp} = ${obj}; if (!${tmp}.__slots) ${tmp}.__slots = []; ${tmp}.__slots[${insn.a}] = ${val};`);
+        this.lines.push(`_setSlot(${obj}, ${insn.a}, ${val}, ${(this.isCtor || this.isInitializer) ? 'true' : 'false'});`);
         return false;
       }
       case ABC.getglobalslot:
-        this.stack.push(`globalThis.__slots?.[${insn.a}]`);
+        this.stack.push(`_getGlobalSlot(${JSON.stringify(this.methodTableName)}, ${this.scriptScopeId}, ${insn.a})`);
         return false;
       case ABC.setglobalslot: {
         const val = this._pop();
-        this.lines.push(`if (!globalThis.__slots) globalThis.__slots = []; globalThis.__slots[${insn.a}] = ${val};`);
+        this.lines.push(`_setGlobalSlot(${JSON.stringify(this.methodTableName)}, ${this.scriptScopeId}, ${insn.a}, ${val});`);
         return false;
       }
 
       // --- Find property ---
       case ABC.findpropstrict:
       case ABC.findpropglobalstrict: {
-        const name = this._popMultinameName(insn.a);
-        this.stack.push(`_findProp(${name}, ${this._thisRef()})`);
+        const late = this._popRuntimeName(insn.a);
+        const name = late ? '""' : JSON.stringify(this._multinameLookupName(insn.a));
+        const candidates = late ? `_avm2RuntimeKeys(${late})` : this.namespaceKeys.lexical(insn.a);
+        const globalOnly = op === ABC.findpropglobalstrict;
+        const scopes = globalOnly ? '[]' : this._scopeExpression();
+        const receiver = globalOnly ? 'globalThis' : this._lookupReceiver();
+        this.stack.push(`_findProp(${name}, ${receiver}, ${scopes}, true, ${globalOnly}${this._classScopeArg(candidates, globalOnly, insn.a)})`);
         return false;
       }
       case ABC.findproperty:
       case ABC.findpropglobal:
       case ABC.finddef: {
-        const name = this._popMultinameName(insn.a);
-        this.stack.push(`(_findProp(${name}, ${this._thisRef()}) ?? globalThis)`);
+        const late = this._popRuntimeName(insn.a);
+        const name = late ? '""' : JSON.stringify(this._multinameLookupName(insn.a));
+        const candidates = late ? `_avm2RuntimeKeys(${late})` : this.namespaceKeys.lexical(insn.a);
+        const globalOnly = op === ABC.findpropglobal || op === ABC.finddef;
+        const strict = op === ABC.finddef;
+        const scopes = globalOnly ? '[]' : this._scopeExpression();
+        const receiver = globalOnly ? 'globalThis' : this._lookupReceiver();
+        this.stack.push(`_findProp(${name}, ${receiver}, ${scopes}, ${strict}, ${globalOnly}${this._classScopeArg(candidates, globalOnly, insn.a)})`);
         return false;
       }
       case ABC.getlex: {
-        const name = this._multiname(insn.a);
-        this.stack.push(`_getlex(${JSON.stringify(name)})`);
+        const kind = this.cp.multinames[insn.a]?.kind;
+        if (kind === 0x0D || kind === 0x0E) {
+          const selector = this._popXmlSelector(insn.a);
+          this.stack.push(`_avm2GetLexicalXmlAttribute(${this._scopeExpression()}, ${selector})`);
+          return false;
+        }
+        if (this.cp.multinames[insn.a]?.kind === 0x1D) {
+          this.stack.push(this._typeOperand(insn.a).expression);
+          return false;
+        }
+        const late = this._popRuntimeName(insn.a);
+        const name = late ? '' : this._multiname(insn.a);
+        this.stack.push(this._getlexExpression(name, late ? `_avm2RuntimeKeys(${late})` : this.namespaceKeys.lexical(insn.a), insn.a));
         return false;
       }
 
@@ -1195,28 +1877,44 @@ class Avm2Context {
       }
       case ABC.newactivation: {
         const tmp = this._tmpVar();
-        this.lines.push(`var ${tmp} = Object.create(null);`);
+        const traits = (this.method.body?.traits || []).filter(trait => trait.kind === 0 || trait.kind === 6);
+        const explicitIds = new Set(traits.map(trait => trait.slotId).filter(Boolean));
+        let nextId = 1;
+        const slots = traits.map(trait => {
+          const rawName = _avm2PropertyName(this.cp.multinames[trait.nameIndex], `_trait${trait.nameIndex}`, this.methodTableName);
+          while (explicitIds.has(nextId)) nextId++;
+          const slotId = trait.slotId || nextId++;
+          return `[${slotId}, ${JSON.stringify(rawName)}, ${_slotDefaultLiteral(this.cp, trait, this.methodTableName)}]`;
+        });
+        this.lines.push(`var ${tmp} = _createAvm2Activation([${slots.join(', ')}]);`);
         this.stack.push(tmp);
         return false;
       }
       case ABC.newcatch: {
-        const tmp = this._tmpVar();
-        this.lines.push(`var ${tmp} = {};`);
-        this.stack.push(tmp);
+        const entry = this.method.body?.exceptions[insn.a];
+        const key = entry?.varName ? _avm2PropertyName(this.cp.multinames[entry.varName], `_catch${entry.varName}`, this.methodTableName) : null;
+        const slots = key === null ? '' : `[1, ${JSON.stringify(key)}, ${_slotDefaultLiteral(this.cp, { typeNameIndex: entry.excType }, this.methodTableName)}]`;
+        this.stack.push(`_createAvm2Activation([${slots}])`);
         return false;
       }
       case ABC.newclass: {
-        this._pop(); // base class on stack
-        this.stack.push(`_classes[${insn.a}]`);
+        this._pop(); // emitted classes already resolve their base at registration
+        const tmp = this._tmpVar();
+        this.lines.push(`var ${tmp} = _captureAvm2ClassScopes(${this.classTableName}[${insn.a}], ${this._scopeExpression()}${this._xmlNamespaceArg()});`);
+        this.stack.push(tmp);
         return false;
       }
       case ABC.newfunction: {
         const m = this.abc.methods[insn.a];
         const params = buildParamList(m);
         const body = m?.body
-          ? transpileMethodBody(m, this.abc, this.diag, false, false)
+          ? transpileMethodBody(m, this.abc, this.diag, false, false, this.methodTableName, this.classTableName, this.namespaceKeys,
+            this.scriptScopeId, false, this.lexicalClass, this.ownerClass, true)
           : '// empty';
-        this.stack.push(`(function(${params}) {\n${indent(body, 1)}\n})`);
+        const tmp = this._tmpVar();
+        const dxnsParameter = this.usesDefaultXmlNamespace ? ', _avm2CapturedDxns' : '';
+        this.lines.push(`var ${tmp} = (function(_avm2OuterScopes${dxnsParameter}) { return function(${params}) {\n${indent(body, 1)}\n}; })(${this._scopeExpression()}${this._xmlNamespaceArg()});`);
+        this.stack.push(tmp);
         return false;
       }
 
@@ -1224,54 +1922,79 @@ class Avm2Context {
       case ABC.construct: {
         const args = this._popN(insn.a);
         const ctor = this._pop();
-        this.stack.push(`new (${ctor})(${args.join(', ')})`);
+        this.stack.push(this._constructExpression(ctor, args));
         return false;
       }
       case ABC.constructsuper: {
         const args = this._popN(insn.a);
         this._pop(); // receiver
-        if (this.hasSuper && !this._emittedSuper) {
-          this.lines.push(`super(${args.join(', ')});`);
+        if (this.hasSuper && (this._runtimeScopes || !this._emittedSuper)) {
+          this.lines.push(...this._superCall(args));
           this._emittedSuper = true;
-          // Trait defaults first, then replay pre-super body writes (they win).
-          for (const s of this.instanceSlots) this.lines.push(s);
           if (this._usePreSuper) {
-            this.lines.push(`for (var _pk in _pre) { this[_pk] = _pre[_pk]; }`);
+            if (this._runtimeScopes) this.lines.push('_avm2Scopes = _avm2Scopes.map(scope => scope === _pre ? this : scope);');
+            else for (const scope of this.scopes) this.lines.push(`if (${scope} === _pre) ${scope} = this;`);
           }
           // Flash attaches a linked symbol's frame children before its AS3
           // constructor body accesses them. The callback maps this class name
           // back to its SymbolClass character and binds those child instances.
-          this.lines.push(`if (typeof globalThis.__swoof_bindAs3SymbolInstance === 'function') globalThis.__swoof_bindAs3SymbolInstance(this);`);
+          this.lines.push('_bindAvm2Symbol(this);');
         }
         return false;
       }
       case ABC.constructprop: {
         const args = this._popN(insn.b);
-        const prop = this._popMultinameAccess(insn.a);
+        const late = this._popRuntimeName(insn.a);
+        const prop = late ? '' : this._popMultinameAccess(insn.a);
         const obj = this._pop();
-        this.stack.push(`new ((${obj})${prop})(${args.join(', ')})`);
+        const multiname = this.cp.multinames[insn.a];
+        if (late) {
+          this.stack.push(`_avm2ConstructLateProperty(${obj}, [${late}], [${args.join(', ')}]${this._xmlNamespaceArg()})`);
+        } else if (_avm2UsesNamespaceIdentity(multiname)) {
+          const key = this._popMultinameAccess(insn.a, true);
+          const exact = this._multinameTypeName(insn.a);
+          this.stack.push(this._constructExpression(`_avm2NamespacedConstructor(${obj}, ${key}, ${JSON.stringify(exact)})`, args));
+        } else if (multiname?.nsKind === 0x16 && multiname.ns) {
+          const name = this._multinameTypeName(insn.a);
+          const receiver = this._lookupReceiver();
+          const scopes = this._scopeExpression();
+          const ctor = `_findProp(${JSON.stringify(name)}, ${receiver}, ${scopes}, true, false${this._classScopeArg()})[${JSON.stringify(name)}] || ${this._getlexExpression(name)}`;
+          this.stack.push(this._constructExpression(ctor, args));
+        } else {
+          const candidates = this.namespaceKeys.lookup(insn.a);
+          const ctor = candidates
+            ? `_avm2GetProperty(${obj}, ${JSON.stringify(multiname?.localName || '')}, ${candidates})`
+            : `((${obj})${prop})`;
+          this.stack.push(this._constructExpression(ctor, args));
+        }
         return false;
       }
       case ABC.callproperty:
-      case ABC.callproplex: {
-        const args = this._popN(insn.b);
-        const prop = this._popMultinameAccess(insn.a);
-        const obj = this._pop();
-        const tmp = this._tmpVar();
-        this.lines.push(`var ${tmp} = (${obj})${prop}(${args.join(', ')});`);
-        this.stack.push(tmp);
-        return false;
-      }
+      case ABC.callproplex:
       case ABC.callpropvoid: {
         const args = this._popN(insn.b);
-        const prop = this._popMultinameAccess(insn.a);
+        const late = this._popRuntimeName(insn.a);
+        const key = late ? '""' : this._popMultinameAccess(insn.a, true);
         const obj = this._pop();
-        this.lines.push(`(${obj})${prop}(${args.join(', ')});`);
+        const candidates = this.namespaceKeys.call(insn.a);
+        const extra = this.usesDefaultXmlNamespace
+          ? `, ${candidates ?? 'null'}, ${op === ABC.callproplex}, _avm2Dxns`
+          : op === ABC.callproplex ? `, ${candidates ?? 'null'}, true` : candidates ? `, ${candidates}` : '';
+        const call = late
+          ? `_avm2CallLateProperty(${obj}, [${late}], [${args.join(', ')}], ${op === ABC.callproplex}${this._xmlNamespaceArg()})`
+          : `_avm2CallProperty(${obj}, ${key}, [${args.join(', ')}]${extra})`;
+        if (op === ABC.callpropvoid) {
+          this.lines.push(`${call};`);
+        } else {
+          const tmp = this._tmpVar();
+          this.lines.push(`var ${tmp} = ${call};`);
+          this.stack.push(tmp);
+        }
         return false;
       }
       case ABC.callsuper: {
         const args = this._popN(insn.b);
-        const prop = this._popMultinameAccess(insn.a);
+        const prop = this._popSuperAccess(insn.a);
         const obj = this._pop();
         const tmp = this._tmpVar();
         const target = this.hasSuper ? `super${prop}` : `(${obj})${prop}`;
@@ -1281,18 +2004,26 @@ class Avm2Context {
       }
       case ABC.callsupervoid: {
         const args = this._popN(insn.b);
-        const prop = this._popMultinameAccess(insn.a);
+        const prop = this._popSuperAccess(insn.a);
         const obj = this._pop();
         const target = this.hasSuper ? `super${prop}` : `(${obj})${prop}`;
         this.lines.push(`${target}(${args.join(', ')});`);
         return false;
       }
-      case ABC.callmethod:
+      case ABC.callmethod: {
+        const args = this._popN(insn.b);
+        const obj = this._pop();
+        const tmp = this._tmpVar();
+        this.lines.push(`var ${tmp} = _callMethodById(${obj}, ${insn.a}, [${args.join(', ')}]);`);
+        this.stack.push(tmp);
+        return false;
+      }
       case ABC.callsuperid: {
         const args = this._popN(insn.b);
         const obj = this._pop();
         const tmp = this._tmpVar();
-        this.lines.push(`var ${tmp} = (${obj}).__method_${insn.a}?.(${args.join(', ')});`);
+        const owner = this.hasSuper && this.ownerClass ? `, ${this.ownerClass}` : '';
+        this.lines.push(`var ${tmp} = _callSuperById(${obj}, ${insn.a}, [${args.join(', ')}]${owner});`);
         this.stack.push(tmp);
         return false;
       }
@@ -1300,16 +2031,16 @@ class Avm2Context {
         const args = this._popN(insn.b);
         const recv = this._pop();
         const tmp = this._tmpVar();
-        this.lines.push(`var ${tmp} = _callStatic(${insn.a}, ${recv}, [${args.join(', ')}]);`);
+        this.lines.push(`var ${tmp} = _callStatic(${this.methodTableName}, ${insn.a}, ${recv}, [${args.join(', ')}]);`);
         this.stack.push(tmp);
         return false;
       }
       case ABC.call: {
         const args = this._popN(insn.a);
-        this._pop(); // receiver
+        const receiver = this._pop();
         const fn = this._pop();
         const tmp = this._tmpVar();
-        this.lines.push(`var ${tmp} = (${fn})(${args.join(', ')});`);
+        this.lines.push(`var ${tmp} = _avm2Call(${fn}, ${receiver}, [${args.join(', ')}]${this._xmlNamespaceArg()});`);
         this.stack.push(tmp);
         return false;
       }
@@ -1360,8 +2091,8 @@ class Avm2Context {
         }
         return false;
       }
-      case ABC.ifeq:       { const b = this._pop(); const a = this._pop(); this.lines.push(`if (${a} == ${b}) { /* ifeq */ }`); return false; }
-      case ABC.ifne:       { const b = this._pop(); const a = this._pop(); this.lines.push(`if (${a} != ${b}) { /* ifne */ }`); return false; }
+      case ABC.ifeq:       { const b = this._pop(); const a = this._pop(); this.lines.push(`if (_avm2Equals(${a}, ${b})) { /* ifeq */ }`); return false; }
+      case ABC.ifne:       { const b = this._pop(); const a = this._pop(); this.lines.push(`if (!_avm2Equals(${a}, ${b})) { /* ifne */ }`); return false; }
       case ABC.iflt:       { const b = this._pop(); const a = this._pop(); this.lines.push(`if (${a} < ${b}) { /* iflt */ }`); return false; }
       case ABC.ifle:       { const b = this._pop(); const a = this._pop(); this.lines.push(`if (${a} <= ${b}) { /* ifle */ }`); return false; }
       case ABC.ifgt:       { const b = this._pop(); const a = this._pop(); this.lines.push(`if (${a} > ${b}) { /* ifgt */ }`); return false; }
@@ -1374,10 +2105,26 @@ class Avm2Context {
       case ABC.ifstrictne: { const b = this._pop(); const a = this._pop(); this.lines.push(`if (${a} !== ${b}) { /* ifstrictne */ }`); return false; }
 
       // --- Type coercions ---
-      case ABC.coerce: case ABC.coerce_a: case ABC.coerce_o:
-      case ABC.convert_o: case ABC.checkfilter: case ABC.astype:
+      case ABC.coerce_a:
+      case ABC.checkfilter:
         return false;
-      case ABC.coerce_s:   { const v = this._pop(); this.stack.push(`(${v} == null ? null : String(${v}))`); return false; }
+      case ABC.convert_o: {
+        const v = this._pop();
+        this.stack.push(`_convertObject(${v})`);
+        return false;
+      }
+      case ABC.coerce: {
+        const v = this._pop();
+        const { name, expression } = this._typeOperand(insn.a);
+        this.stack.push(`_coerceType(${v}, ${expression}, ${JSON.stringify(name)})`);
+        return false;
+      }
+      case ABC.coerce_o: {
+        const v = this._pop();
+        this.stack.push(`((${v}) ?? null)`);
+        return false;
+      }
+      case ABC.coerce_s:   { const v = this._pop(); this.stack.push(`_coerceString(${v})`); return false; }
       case ABC.coerce_b:
       case ABC.convert_b:  { const v = this._pop(); this.stack.push(`Boolean(${v})`); return false; }
       case ABC.coerce_i:
@@ -1389,36 +2136,43 @@ class Avm2Context {
       case ABC.convert_s:
       case ABC.esc_xelem:
       case ABC.esc_xattr:  { const v = this._pop(); this.stack.push(`String(${v})`); return false; }
-      case ABC.astypelate: { const t = this._pop(); const v = this._pop(); this.stack.push(`((${v}) instanceof (${t}) ? (${v}) : null)`); return false; }
+      case ABC.astype: {
+        const v = this._pop();
+        const { expression: type } = this._typeOperand(insn.a);
+        this.stack.push(`_asType(${v}, ${type})`);
+        return false;
+      }
+      case ABC.astypelate: { const t = this._pop(); const v = this._pop(); this.stack.push(`_asType(${v}, _requireAvm2Class(${t}))`); return false; }
       case ABC.instanceof: { const t = this._pop(); const v = this._pop(); this.stack.push(`((${v}) instanceof (${t}))`); return false; }
-      case ABC.istype:     { const v = this._pop(); this.stack.push(`((${v}) instanceof (_getlex(${JSON.stringify(this._multiname(insn.a))}) || Object))`); return false; }
-      case ABC.istypelate: { const t = this._pop(); const v = this._pop(); this.stack.push(`((${v}) instanceof (${t}))`); return false; }
-      case ABC.typeof:     { const v = this._pop(); this.stack.push(`(typeof (${v}))`); return false; }
+      case ABC.istype:     { const v = this._pop(); this.stack.push(`_isType(${v}, ${this._typeOperand(insn.a).expression})`); return false; }
+      case ABC.istypelate: { const t = this._pop(); const v = this._pop(); this.stack.push(`_isType(${v}, _requireAvm2Class(${t}))`); return false; }
+      case ABC.typeof:     { const v = this._pop(); this.stack.push(`_avm2TypeOf(${v})`); return false; }
 
       // --- Iteration ---
-      // hasnext2 objectReg, indexReg: increments indexReg, pushes whether more props.
-      // Index starts at 0 ("before first"); after hasnext2 it is 1-based for nextname/nextvalue.
-      case ABC.hasnext2:
-        this.stack.push(
-          `(((_l${insn.b} = (_l${insn.b} | 0) + 1) - 1) < Object.keys(_l${insn.a} || {}).length)`
-        );
+      // hasnext2 updates the index register to the next live entry, or zero at exhaustion.
+      case ABC.hasnext2: {
+        this._preserveStackBeforeLocalWrite(insn.b);
+        const tmp = this._tmpVar();
+        this.lines.push(`var ${tmp} = (_l${insn.b} = _avm2HasNext(_l${insn.b}, _l${insn.a})) !== 0;`);
+        this.stack.push(tmp);
         return false;
+      }
       case ABC.hasnext: {
         const idx = this._pop();
         const obj = this._pop();
-        this.stack.push(`((${idx}|0) < Object.keys(${obj} || {}).length ? (${idx}|0) + 1 : 0)`);
+        this.stack.push(`_avm2HasNext(${idx}, ${obj})`);
         return false;
       }
       case ABC.nextname: {
         const idx = this._pop();
         const obj = this._pop();
-        this.stack.push(`Object.keys(${obj} || {})[((${idx})|0) - 1]`);
+        this.stack.push(`_avm2NextName(${obj}, ${idx})`);
         return false;
       }
       case ABC.nextvalue: {
         const idx = this._pop();
         const obj = this._pop();
-        this.stack.push(`Object.values(${obj} || {})[((${idx})|0) - 1]`);
+        this.stack.push(`_avm2NextValue(${obj}, ${idx})`);
         return false;
       }
 
@@ -1436,24 +2190,36 @@ class Avm2Context {
       }
       case ABC.sxi1: case ABC.sxi8: case ABC.sxi16: {
         const v = this._pop();
-        this.stack.push(`(${v}|0)`);
+        const bits = op === ABC.sxi1 ? 1 : op === ABC.sxi8 ? 8 : 16;
+        this.stack.push(`_signExtend(${v}, ${bits})`);
         return false;
       }
 
       // --- XML / NOP / Debug ---
-      case ABC.dxns: case ABC.nop: case ABC.bkpt: case ABC.label:
+      case ABC.nop: case ABC.bkpt: case ABC.label:
       case ABC.debug: case ABC.debugline: case ABC.debugfile:
       case ABC.bkptline: case ABC.timestamp:
         return false;
-      case ABC.dxnslate:
-        this._pop();
+      case ABC.dxns:
+      case ABC.dxnslate: {
+        const uri = op === ABC.dxns ? JSON.stringify(this.cp.strings[insn.a] ?? '') : `String(${this._pop()})`;
+        if (!this._dynamicStack) {
+          this.stack = this.stack.map(value => {
+            if (!value.includes('_avm2Dxns')) return value;
+            const tmp = this._tmpVar();
+            this.lines.push(`var ${tmp} = ${value};`);
+            return tmp;
+          });
+        }
+        this.lines.push(`_avm2Dxns = ${uri};`);
         return false;
+      }
 
       // --- Generics ---
       case ABC.applytype: {
-        this._popN(insn.a);
+        const typeArgs = this._popN(insn.a);
         const type = this._pop();
-        this.stack.push(`${type}`);
+        this.stack.push(`_applyType(${type}, [${typeArgs.join(', ')}])`);
         return false;
       }
 
@@ -1468,8 +2234,49 @@ class Avm2Context {
 
   // ---- Helpers ----
 
-  _pop() { return this.stack.length > 0 ? this.stack.pop() : 'undefined'; }
-  _peek() { return this.stack.length > 0 ? this.stack[this.stack.length - 1] : 'undefined'; }
+  _preserveStackBeforeLocalWrite(local) {
+    if (this._dynamicStack) return;
+    const reference = new RegExp(`\\b_l${local}\\b`);
+    const last = this.stack.findLastIndex(value => reference.test(value));
+    // Locals are read when pushed in AVM2. Save deferred expressions that
+    // would otherwise see the new value, keeping earlier operands in order.
+    for (let index = 0; index <= last; index++) {
+      const value = this.stack[index];
+      if (/^_(?:s|t)\d+$/.test(value)) continue;
+      const saved = this._tmpVar();
+      this.lines.push(`var ${saved} = ${value};`);
+      this.stack[index] = saved;
+    }
+  }
+
+  _pop() {
+    if (this._dynamicStack) {
+      const tmp = this._tmpVar();
+      this.lines.push(`var ${tmp} = _avm2Stack.pop();`);
+      if (this.stack.values.length) this.stack.values.pop();
+      return tmp;
+    }
+    return this.stack.length > 0 ? this.stack.pop() : 'undefined';
+  }
+  _peek() {
+    if (this._dynamicStack) return '_avm2Stack[_avm2Stack.length - 1]';
+    return this.stack.length > 0 ? this.stack[this.stack.length - 1] : 'undefined';
+  }
+
+  _createRuntimeStack() {
+    const context = this;
+    return {
+      values: [],
+      get length() { return this.values.length; },
+      push(...values) {
+        for (const value of values) {
+          context.lines.push(`_avm2Stack.push(${value});`);
+          this.values.push(value);
+        }
+        return this.values.length;
+      },
+    };
+  }
 
   _popN(n) {
     const count = Math.min(Math.max(0, n | 0), MAX_STACK_ARGS);
@@ -1490,56 +2297,122 @@ class Avm2Context {
     return `_t${this._tmp++}`;
   }
 
+  _popSuperAccess(idx, keyOnly = false) {
+    const name = this.cp.multinames[idx];
+    const late = this._popRuntimeName(idx);
+    if (late) {
+      const candidates = `_avm2RuntimeKeys(${late})`;
+      const key = this.hasSuper && this.ownerClass ? `_avm2SuperKey(${this.ownerClass}, "", ${candidates})` : `${candidates}[0]`;
+      return keyOnly ? key : `[${key}]`;
+    }
+    if (!this.hasSuper || !this.ownerClass || (name?.nsKind !== 0x18 && !name?.nsSet?.some(ns => ns.kind === 0x18))) {
+      return this._popMultinameAccess(idx, keyOnly);
+    }
+    const nameKey = this._popMultinameAccess(idx, true);
+    const candidates = this.namespaceKeys.lookup(idx);
+    const key = `_avm2SuperKey(${this.ownerClass}, ${nameKey}${candidates ? `, ${candidates}` : ''})`;
+    return keyOnly ? key : `[${key}]`;
+  }
+
   /** @param {number} idx @returns {string} */
   _multiname(idx) {
-    return this.cp.multinames[idx]?.localName || `_mn${idx}`;
+    return this._multinameLookupName(idx);
   }
 
-  /**
-   * Pops runtime multiname components from stack if required and returns `.prop` or `[expr]`.
-   * @param {number} idx
-   * @returns {string}
-   */
-  _popMultinameAccess(idx) {
+  _multinameLookupName(idx) {
     const mn = this.cp.multinames[idx];
-    if (!mn) return `._mn${idx}`;
-    if (mn.kind === MN_MULTINAME_L || mn.kind === MN_MULTINAME_LA) {
-      const key = this._pop();
-      return `[${key}]`;
+    if (mn?.nsKind === 0x16 && mn.ns) {
+      return `${mn.ns}.${mn.localName}`;
     }
-    if (mn.kind === MN_RTQNAME_L || mn.kind === MN_RTQNAME_LA) {
-      const key = this._pop();
-      this._pop(); // runtime ns
-      return `[${key}]`;
-    }
-    if (mn.kind === MN_RTQNAME || mn.kind === MN_RTQNAME_A) {
-      this._pop(); // runtime ns
-      return _propAccess(mn.localName || `_mn${idx}`);
-    }
-    return _propAccess(mn.localName || `_mn${idx}`);
+    return _avm2PropertyName(mn, `_mn${idx}`, this.methodTableName);
   }
 
-  /**
-   * Pops runtime multiname components if required and returns JS expression string for the name.
-   * @param {number} idx
-   * @returns {string}
-   */
-  _popMultinameName(idx) {
+  _typeOperand(index, seen, catchType = false) {
+    if (!index) return { name: '*', expression: 'null' };
+    if (seen?.has(index)) throw new RangeError('Cyclic AVM2 parameterized type');
+    const multiname = this.cp.multinames[index];
+    if (multiname?.kind === 0x1D) {
+      const path = new Set(seen).add(index);
+      const base = this._typeOperand(multiname.typeBaseIndex, path, catchType);
+      const args = multiname.typeParameterIndices.map(parameter => this._typeOperand(parameter, path, catchType));
+      return {
+        name: `${base.name}.<${args.map(arg => arg.name).join(', ')}>`,
+        expression: `_applyType(${base.expression}, [${args.map(arg => arg.expression).join(', ')}])`,
+      };
+    }
+    const name = this._multinameTypeName(index);
+    const keys = this.namespaceKeys.exactType(index);
+    const receiver = catchType ? 'null' : this._lookupReceiver();
+    const scopes = catchType ? this._outerScopesExpression() || '[]' : this._scopeExpression();
+    const expression = keys
+      ? `_getlexScoped(${JSON.stringify(name)}, ${receiver}, ${scopes}, ${this.lexicalClass || 'undefined'}, ${keys}, ${this._scriptScopeExpression()}, true)`
+      : this._getlexExpression(name, this.namespaceKeys.lexical(index), index, receiver, scopes);
+    return { name, expression };
+  }
+
+  _multinameTypeName(idx) {
     const mn = this.cp.multinames[idx];
-    if (!mn) return JSON.stringify(`_mn${idx}`);
-    if (mn.kind === MN_MULTINAME_L || mn.kind === MN_MULTINAME_LA) {
-      return `String(${this._pop()})`;
+    return _avm2TypeTraitName(mn, mn?.localName || `_mn${idx}`, this.methodTableName);
+  }
+
+  _xmlNamespaceArg(skipValue = false) {
+    return this.usesDefaultXmlNamespace ? (skipValue ? ', undefined, _avm2Dxns' : ', _avm2Dxns') : '';
+  }
+
+  _constructExpression(ctor, args) {
+    return this.usesDefaultXmlNamespace ? `_avm2Construct(${ctor}, [${args.join(', ')}], _avm2Dxns)`
+      : `new (${ctor})(${args.join(', ')})`;
+  }
+
+  _xmlUris(index) {
+    const multiname = this.cp.multinames[index];
+    if (!multiname) return '[""]';
+    if (multiname.nsSet) {
+      return JSON.stringify([...new Set(multiname.nsSet.map(ns => ns.kind ? ns.ns || '' : null))]);
     }
-    if (mn.kind === MN_RTQNAME_L || mn.kind === MN_RTQNAME_LA) {
-      const key = this._pop();
-      this._pop();
-      return `String(${key})`;
+    if (multiname.nsIndex !== undefined) return JSON.stringify([multiname.nsKind ? multiname.ns || '' : null]);
+    return 'null'; // Runtime QName supplies the namespace.
+  }
+
+  _popXmlSelector(index, descendants = false) {
+    const multiname = this.cp.multinames[index];
+    const kind = multiname?.kind;
+    const attribute = kind === 0x0D || kind === 0x0E || kind === MN_RTQNAME_A ||
+      kind === MN_RTQNAME_LA || kind === MN_MULTINAME_LA;
+    const lateName = kind === MN_RTQNAME_L || kind === MN_RTQNAME_LA ||
+      kind === MN_MULTINAME_L || kind === MN_MULTINAME_LA;
+    const runtimeNamespace = kind === MN_RTQNAME || kind === MN_RTQNAME_A ||
+      kind === MN_RTQNAME_L || kind === MN_RTQNAME_LA;
+    const wildcard = multiname?.nsIndex === 0 || !lateName && (!multiname?.localName || multiname.localName === '*');
+    if (!descendants && !attribute && !wildcard) return null;
+    if (!multiname && !descendants) return null;
+    const name = lateName ? this._pop() : JSON.stringify(multiname?.localName || '*');
+    const namespace = runtimeNamespace ? this._pop() : 'null';
+    return `${attribute}, ${namespace}, ${name}, ${this._xmlUris(index)}`;
+  }
+
+  _popRuntimeName(idx) {
+    const multiname = this.cp.multinames[idx];
+    switch (multiname?.kind) {
+      case MN_MULTINAME_L:
+      case MN_MULTINAME_LA:
+        return `null, ${this._pop()}, ${this.namespaceKeys.lateSet(multiname)}`;
+      case MN_RTQNAME_L:
+      case MN_RTQNAME_LA: {
+        const name = this._pop();
+        return `${this._pop()}, ${name}`;
+      }
+      case MN_RTQNAME:
+      case MN_RTQNAME_A:
+        return `${this._pop()}, ${JSON.stringify(multiname.localName)}`;
+      default:
+        return null;
     }
-    if (mn.kind === MN_RTQNAME || mn.kind === MN_RTQNAME_A) {
-      this._pop();
-      return JSON.stringify(mn.localName || `_mn${idx}`);
-    }
-    return JSON.stringify(mn.localName || `_mn${idx}`);
+  }
+
+  _popMultinameAccess(idx, keyOnly = false) {
+    const key = _avm2PropertyName(this.cp.multinames[idx], `_mn${idx}`, this.methodTableName);
+    return keyOnly ? JSON.stringify(key) : _propAccess(key);
   }
 
   _readU30(bytes, i) {
@@ -1559,111 +2432,7 @@ class Avm2Context {
   }
 }
 
-// ---- AVM2 runtime stubs (emitted into every AVM2 bundle) ----
-export const AVM2_RUNTIME_STUB = `
-// swoof AVM2 glue — player builtins come from swflib.js
-var _classes = (typeof __swoof_swflib !== 'undefined' && __swoof_swflib.builtins)
-  ? Object.assign(Object.create(null), __swoof_swflib.builtins)
-  : {};
-var _findPropCache = {};
-
-function _findProp(name, obj) {
-  var host = globalThis;
-  if (obj != null && typeof obj === 'object' && name in obj) host = obj;
-  else if (typeof name === 'string' && name in globalThis) host = globalThis;
-  else if (typeof name === 'string' && name in _classes) host = _classes;
-  // Ensure host[name] is defined so (...).Dictionary / (...).addFrameScript work
-  if (typeof name === 'string' && (host[name] == null || host[name] === undefined)) {
-    var v = _getlex(name);
-    try { host[name] = v; } catch (_) {}
-  }
-  return host;
-}
-
-function _stubClass(name) {
-  function AS3Stub() {}
-  AS3Stub.displayName = name;
-  AS3Stub.prototype = {};
-  return AS3Stub;
-}
-
-/** AS3 Class type — functions count as classes for \`x instanceof Class\`. */
-function Class() {}
-Object.defineProperty(Class, Symbol.hasInstance, {
-  value: function (v) { return typeof v === 'function'; },
-});
-try { globalThis.Class = Class; } catch (_) {}
-_classes.Class = Class;
-
-function _resolveAs3Name(name) {
-  if (typeof name !== 'string') return name;
-  // flash.events.Event / flash.events::Event → Event
-  var n = name.replace(/::/g, '.').split('.').pop();
-  return n || name;
-}
-
-function _getlex(name) {
-  if (typeof name === 'string') {
-    // AS3 undefined/null/NaN lex — never stub these as classes
-    if (name === 'undefined' || name === 'void') return undefined;
-    if (name === 'null') return null;
-    if (name === 'NaN') return NaN;
-    if (name === 'Infinity') return Infinity;
-    // Timeline/instance props wrongly emitted as getlex — prefer document class / root
-    if (name === 'root' || name === 'currentFrame' || name === 'totalFrames' ||
-        name === 'framesLoaded' || name === 'currentLabel' || name === 'currentLabels' ||
-        name === 'scenes' || name === 'currentScene') {
-      try {
-        var swoof = globalThis.__swoof;
-        var main = swoof && swoof.main;
-        if (name === 'root') return main || (swoof && swoof.root) || null;
-        if (main && main[name] != null) return main[name];
-        if (swoof && swoof.root && swoof.root[name] != null) return swoof.root[name];
-        if (swoof && swoof.timeline && name === 'currentFrame') {
-          return (swoof.timeline.frame | 0) + 1;
-        }
-      } catch (_) {}
-    }
-    var short = _resolveAs3Name(name);
-    if (name in globalThis && globalThis[name] != null) return globalThis[name];
-    if (short in globalThis && globalThis[short] != null) return globalThis[short];
-    if (name in _classes && _classes[name] != null) return _classes[name];
-    if (short in _classes && _classes[short] != null) return _classes[short];
-    // flash.events.Event via packages
-    try {
-      if (typeof __swoof_swflib !== 'undefined' && __swoof_swflib.packages) {
-        var parts = name.replace(/::/g, '.').split('.');
-        if (parts[0] === 'flash' && parts.length >= 2) {
-          var pkg = __swoof_swflib.packages;
-          for (var i = 1; i < parts.length; i++) {
-            if (!pkg) break;
-            pkg = pkg[parts[i]];
-          }
-          if (pkg != null) return pkg;
-        }
-      }
-    } catch (_) {}
-    // Missing flash.* types — stub so document-class constructors can finish
-    var stub = _stubClass(short);
-    try { globalThis[short] = stub; } catch (_) {}
-    _classes[short] = stub;
-    return stub;
-  }
-  return Object;
-}
-
-function getDefinitionByName(name) {
-  return _getlex(String(name));
-}
-try { globalThis.getDefinitionByName = getDefinitionByName; } catch (_) {}
-
-function _callStatic(methodIdx, recv, args) {
-  return undefined;
-}
-
-function _memRead(op, addr) { return 0; }
-function _memWrite(op, addr, val) {}
-`.trim();
+export { AVM2_RUNTIME_STUB, AVM2_RUNTIME_BOOTSTRAP } from '../../runtime/avm2-runtime.js';
 
 // ---- Utilities ----
 function _safeIdent(name) {
@@ -1687,6 +2456,70 @@ function _safeMethodName(name, isStatic) {
   }
   if (/^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(name)) return name;
   return `[${JSON.stringify(name)}]`;
+}
+
+function _avm2PropertyName(multiname, fallback, abcId) {
+  const name = multiname?.localName || fallback;
+  if (!multiname || typeof multiname.nsKind !== 'number' || multiname.nsKind === 0 || multiname.nsKind === 0x16 || (multiname.nsKind === 0x08 && !multiname.ns)) return name;
+  const nsKind = multiname.nsKind;
+  let identity;
+  if (nsKind === 0x18 || nsKind === 0x1A) {
+    // A declaring class keeps its namespace identity across ABC blocks.
+    // Protected overrides are linked separately using the class hierarchy.
+    identity = multiname.ns
+      ? `uri_${_hashAvm2Namespace(multiname.ns)}`
+      : `abc_${String(abcId || 'local').replace(/^_avm2MethodTable_/, '')}_ns_${multiname.nsIndex ?? 0}`;
+  } else if (nsKind === 0x05) {
+    // Private namespace-pool indices are identities. Namespace indices can
+    // repeat in a separate ABC, so include that ABC's unique block ID.
+    const abcKey = String(abcId || 'local').replace(/^_avm2MethodTable_/, '');
+    identity = `abc_${abcKey}_ns_${multiname.nsIndex ?? 0}`;
+  } else {
+    // Named custom/package-internal namespaces with the same kind and URI
+    // represent the same namespace even when their pool indices differ.
+    identity = `uri_${_hashAvm2Namespace(multiname.ns || '')}`;
+  }
+  return `__avm2ns_${nsKind}_${identity}_${name}`;
+}
+
+function _hashAvm2Namespace(value) {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < value.length; i++) hash = Math.imul(hash ^ value.charCodeAt(i), 0x01000193);
+  return (hash >>> 0).toString(16);
+}
+
+function _avm2UsesNamespaceIdentity(multiname) {
+  const kind = multiname?.nsKind;
+  return Boolean(kind && kind !== 0x16 && (kind !== 0x08 || multiname.ns));
+}
+
+function _avm2TypeTraitName(multiname, fallback, abcId) {
+  if (_avm2UsesNamespaceIdentity(multiname)) {
+    const kind = multiname.nsKind;
+    const uri = multiname.ns || '';
+    // Keep the full URI in definition keys so colliding property-key hashes
+    // cannot make two types interchangeable. Anonymous protected and private
+    // namespaces are identified by their ABC pool entries instead.
+    const identity = kind === 0x05 || (!uri && (kind === 0x18 || kind === 0x1A))
+      ? `abc:${abcId}:${multiname.nsIndex ?? 0}` : `uri:${uri.length}:${uri}`;
+    return `__avm2type_${kind}_${identity}_${multiname.localName || fallback}`;
+  }
+  return multiname?.nsKind === 0x16 && multiname.ns ? `${multiname.ns}.${multiname.localName}` : fallback;
+}
+
+function _avm2InterfaceTraits(traits, cp, abcId) {
+  const members = new Map();
+  for (const trait of traits) {
+    if (trait.kind < 1 || trait.kind > 3) continue;
+    const name = cp.multinames[trait.nameIndex];
+    if (!name?.localName) continue;
+    const key = _avm2PropertyName(name, name.localName, abcId);
+    const publicKey = name.localName === 'constructor' ? '_constructor' : name.localName;
+    const member = members.get(key) || [key, publicKey, 0];
+    member[2] |= trait.kind === 3 ? 2 : 1;
+    members.set(key, member);
+  }
+  return [...members.values()];
 }
 
 /** Returns `.propName` for safe identifiers, `["propName"]` for others */

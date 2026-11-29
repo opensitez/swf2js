@@ -10,6 +10,7 @@ import { parse } from './parser/swf-parser.js';
 import { decode } from './decoder/tag-decoder.js';
 import { prettyPrint } from './pretty-printer/pretty-printer.js';
 import { transpileActionScript } from './transpiler/actionscript.js';
+import { precompileCompanionSwfs, precompileEmbeddedSwfs } from './emitter/embedded-swf.js';
 import { emit, backgroundFromTags } from './emitter/bundle-emitter.js';
 import { DiagnosticsCollector } from './util/diagnostics.js';
 import { Logger } from './util/logger.js';
@@ -35,6 +36,10 @@ const opts = {
   verbose: false,
   warnUnknown: false,
   inspect: false,       // --inspect: pretty-print parse output instead of transpiling
+  timelineDataMode: 'auto',
+  omitEmbeddedSwfBytes: false,
+  companionSwfUrls: [],
+  blankCompanionSwfUrls: [],
   actionscript: false,  // --actionscript: print transpiled ActionScript JS to stdout
   inputPatterns: [],
 };
@@ -50,6 +55,26 @@ for (let i = 0; i < args.length; i++) {
     opts.inspect = true;
   } else if (args[i] === '--actionscript') {
     opts.actionscript = true;
+  } else if (args[i] === '--pack-timeline') {
+    opts.timelineDataMode = 'packed';
+  } else if (args[i] === '--plain-timeline') {
+    opts.timelineDataMode = 'plain';
+  } else if (args[i] === '--omit-embedded-swf-bytes') {
+    opts.omitEmbeddedSwfBytes = true;
+  } else if (args[i] === '--companion-swf') {
+    const url = args[++i];
+    if (!url || url.startsWith('--')) {
+      process.stderr.write('swoof: --companion-swf requires a package-relative .swf path or <url>=<local-file>\n');
+      process.exit(1);
+    }
+    opts.companionSwfUrls.push(url);
+  } else if (args[i] === '--blank-companion-swf') {
+    const url = args[++i];
+    if (!url || url.startsWith('--')) {
+      process.stderr.write('swoof: --blank-companion-swf requires a SWF URL\n');
+      process.exit(1);
+    }
+    opts.blankCompanionSwfUrls.push(url);
   } else if (!args[i].startsWith('--')) {
     opts.inputPatterns.push(args[i]);
   }
@@ -107,7 +132,11 @@ for (const filePath of inputFiles) {
     }
 
     const { tags, symbolTable } = decode(doc, diag);
-    const asResult = transpileActionScript(tags, diag);
+    const asResult = transpileActionScript(tags, diag, {
+      sharedAvm1Runtime: !opts.actionscript,
+      sharedAvm2Runtime: !opts.actionscript,
+      swfVersion: doc.header.version,
+    });
     flushDiags();
 
     if (opts.actionscript) {
@@ -121,18 +150,24 @@ for (const filePath of inputFiles) {
       ? opts.outputDir
       : dirname(resolve(filePath));
 
+    const embeddedSwfs = await precompileEmbeddedSwfs(symbolTable, diag);
+    const companionSwfs = await precompileCompanionSwfs(filePath, opts.companionSwfUrls, diag,
+      { tags, actionScript: asResult, embeddedSwfs }, opts.blankCompanionSwfUrls);
     const result = emit(
       {
         header: doc.header,
         tags,
         symbolTable,
         actionScript: asResult,
+        embeddedSwfs,
+        companionSwfs,
         backgroundColor: backgroundFromTags(tags),
       },
       filePath,
       outParent,
       diag,
-      { usedNames: usedBundleNames }
+      { usedNames: usedBundleNames, externalTimelineData: true, timelineDataMode: opts.timelineDataMode,
+        omitEmbeddedSwfBytes: opts.omitEmbeddedSwfBytes }
     );
     flushDiags();
 
@@ -213,6 +248,14 @@ Options:
   --output-dir, -o <path>   Parent directory for output folders (default: beside each SWF)
   --inspect                 Pretty-print parse output instead of emitting
   --actionscript            Print transpiled ActionScript JS to stdout
+  --pack-timeline           Pack timeline data even for small movies (default: auto at 8 MiB)
+  --plain-timeline          Write readable timeline data for inspection or older browsers
+  --omit-embedded-swf-bytes Keep compiled child movies and omit their original ByteArray data
+  --companion-swf <path>    Explicitly compile a package-relative SWF (repeatable)
+  --companion-swf <url>=<file>
+                           Map a SWF URL to a local SWF or JavaScript movie factory
+  --blank-companion-swf <url>
+                           Map a SWF URL to an empty compiled clip
   --verbose                 Print per-tag diagnostics
   --warn-unknown            Print warnings for unrecognized tags/opcodes
   --version, -v             Print version
@@ -222,6 +265,7 @@ Examples:
   swoof game.swf
   swoof Swf/*.swf
   swoof game.swf -o out/
+  swoof game.swf --companion-swf intro.swf=../shared/intro.swf
   swoof game.swf --inspect
   swoof game.swf --actionscript
 `.trimStart());

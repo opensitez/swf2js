@@ -18,7 +18,7 @@ export const DF2 = {
 
 /**
  * Build register→init-expression map for DefineFunction2 preloads.
- * Assignment order (Flash/Ruffle): this, arguments, super, root, parent, global.
+ * Assignment order: this, arguments, super, root, parent, global.
  *
  * @param {number} flags
  * @returns {Map<number, string>}
@@ -29,7 +29,7 @@ export function buildPreloadAliases(flags) {
   let reg = 1;
   if (flags & DF2.PRELOAD_THIS) aliases.set(reg++, 'this');
   if (flags & DF2.PRELOAD_ARGUMENTS) aliases.set(reg++, 'Array.prototype.slice.call(arguments)');
-  if (flags & DF2.PRELOAD_SUPER) aliases.set(reg++, 'null');
+  if (flags & DF2.PRELOAD_SUPER) aliases.set(reg++, '_avm1Super(this, _avm1Function)');
   if (flags & DF2.PRELOAD_ROOT) aliases.set(reg++, 'root');
   if (flags & DF2.PRELOAD_PARENT) aliases.set(reg++, '(this.parent || root)');
   if (flags & DF2.PRELOAD_GLOBAL) aliases.set(reg++, 'globals');
@@ -51,7 +51,6 @@ export const FLASH_PROP_TO_JS = {
   _currentframe: 'currentFrame',
   _totalframes: 'totalFrames',
   _framesloaded: 'framesLoaded',
-  _target: 'target',
   _url: 'url',
   _xmouse: 'mouseX',
   _ymouse: 'mouseY',
@@ -70,7 +69,16 @@ export const FLASH_PROP_TO_JS = {
  */
 export function flashPropToJs(name) {
   if (typeof name !== 'string') return name;
-  return FLASH_PROP_TO_JS[name] || name;
+  return name[0] === '_' && Object.prototype.hasOwnProperty.call(FLASH_PROP_TO_JS, name)
+    ? FLASH_PROP_TO_JS[name] : name;
+}
+
+const avm1DisplayMemberNames = new Set([
+  ...Object.keys(FLASH_PROP_TO_JS), ...Object.values(FLASH_PROP_TO_JS).map(name => name.toLowerCase()),
+]);
+
+export function isAvm1DisplayMemberName(name) {
+  return typeof name === 'string' && avm1DisplayMemberNames.has(name.toLowerCase());
 }
 
 /**

@@ -3,9 +3,13 @@
  */
 
 import { decodeTag } from '../../decoder/tag-decoder.js';
+import { TAG } from '../../decoder/tag-types.js';
 import { decodeShape, decodeMorphShape } from '../../decoder/shape-decoder.js';
 import { decodeButton } from '../../decoder/button-decoder.js';
 import { BitReader } from '../../parser/bit-reader.js';
+import { transpileAvm1WithMeta } from '../avm1/avm1-transpiler.js';
+import { OP } from '../avm1/avm1-opcodes.js';
+import { DiagnosticsCollector } from '../../util/diagnostics.js';
 
 /**
  * @typedef {Object} PlaceMutation
@@ -14,14 +18,17 @@ import { BitReader } from '../../parser/bit-reader.js';
  * @property {{ a: number, b: number, c: number, d: number, tx: number, ty: number }} [matrix]
  * @property {string} [name]
  * @property {boolean} [move]
+ * @property {number} [tabIndex] - Standalone SetTabIndex mutation at this depth
+ * @property {boolean} [remove] - Removal in the ordered depth mutations
+ * @property {number} [removeCharacterId] - Character match required by legacy RemoveObject
  */
 
 /**
  * @typedef {Object} TimelineFrame
  * @property {number} frameIndex
  * @property {PlaceMutation[]} places
- * @property {number[]} removes
- * @property {number[]} [sounds] - StartSound character ids for this frame
+ * @property {number[]} removes - Unconditional removals before the ordered mutations
+ * @property {Array<{soundId?:number,soundClassName?:string,soundInfo:object}>} [sounds] - Event sounds for this frame
  * @property {string} [label]
  */
 
@@ -33,18 +40,23 @@ import { BitReader } from '../../parser/bit-reader.js';
  * @property {string} [color] - placeholder fill for buttons/text
  * @property {object[]} [draws] - shape path draw list (from shape-decoder)
  * @property {boolean} [evenOdd]
- * @property {{ characterId: number, matrix: object }} [buttonUp] - DefineButton up-state
+ * @property {{ up: object[], over: object[], down: object[] }} [buttonStates] - Depth-ordered visual records
  * @property {TimelineFrame[]} [frames] - sprite timeline
  * @property {number} [frameCount]
+ * @property {{ x: number, y: number, w: number, h: number }} [scalingGrid] - 9-slice center in pixels
  */
 
 /**
  * @param {object[]} tags - decoded root tags
  * @param {import('../../decoder/symbol-table.js').SymbolTable} symbolTable
  * @param {object} [diagnostics]
+ * @param {object} [opts]
+ * @param {boolean} [opts.sharedAvm1Runtime=false]
+ * @param {number} [opts.swfVersion]
+ * @param {Map<number, string[]>} [opts.legacyButtonScripts]
  * @returns {{ frames: TimelineFrame[], characters: Record<string, CharacterInfo> }}
  */
-export function buildDisplayList(tags, symbolTable, diagnostics = null) {
+export function buildDisplayList(tags, symbolTable, diagnostics = null, opts = {}) {
   const frames = buildFramesFromTags(tags);
   const sceneTag = (tags || []).find((tag) => tag && tag.type === 'SceneAndFrameLabels');
   const rawScenes = sceneTag?.scenes?.length ? sceneTag.scenes : [{ offset: 0, name: 'Scene 1' }];
@@ -58,11 +70,46 @@ export function buildDisplayList(tags, symbolTable, diagnostics = null) {
   }
   /** @type {Record<string, CharacterInfo>} */
   const characters = {};
+  const fontClasses = new Map(buildSymbolClasses(tags)
+    .filter(({ id }) => symbolTable.get(id)?.type === 'Font')
+    .map(({ id, name }) => [name.replace('::', '.'), id]));
+  const buttonSounds = (tags || []).filter(tag => tag?.type === 'ButtonSound');
+  const buttonColorTransforms = new Map((tags || [])
+    .filter(tag => tag?.type === 'ButtonColorTransforms')
+    .map(tag => [tag.buttonId, tag.colorTransforms]));
 
   for (const id of symbolTable.ids()) {
     const char = symbolTable.get(id);
     if (!char) continue;
-    characters[String(id)] = characterInfoFromDefine(char, diagnostics, symbolTable);
+    if (char.type === 'Sprite') {
+      for (const raw of char.tags || []) {
+        if (raw.code !== TAG.DefineButtonSound && raw.code !== TAG.DefineButtonCxform) continue;
+        try {
+          const tag = decodeTag(raw);
+          if (tag.type === 'ButtonSound') buttonSounds.push(tag);
+          else buttonColorTransforms.set(tag.buttonId, tag.colorTransforms);
+        } catch (err) {
+          diagnostics?.warn?.(`Sprite ${id} button supplementary tag decode failed: ${err.message}`, 'transpile');
+        }
+      }
+    }
+  }
+  for (const id of symbolTable.ids()) {
+    const char = symbolTable.get(id);
+    if (!char) continue;
+    characters[String(id)] = characterInfoFromDefine(char, diagnostics, symbolTable, opts, fontClasses, buttonColorTransforms.get(id));
+  }
+  for (const { buttonId, sounds } of buttonSounds) {
+    const button = characters[buttonId];
+    if (button?.type === 'button') button.buttonSounds = sounds;
+  }
+  for (const tag of tags || []) {
+    if (tag?.type !== 'DefineScalingGrid' || !tag.splitter) continue;
+    const character = characters[tag.characterId];
+    if (character?.type !== 'sprite' && character?.type !== 'button') continue;
+    const { xMin, xMax, yMin, yMax } = tag.splitter;
+    if (xMax - xMin < 1 || yMax - yMin < 1) continue;
+    character.scalingGrid = { x: xMin / 20, y: yMin / 20, w: (xMax - xMin) / 20, h: (yMax - yMin) / 20 };
   }
 
   // Ensure every PlaceObject characterId has an entry (even if define missing)
@@ -109,8 +156,10 @@ export function buildFramesFromTags(tags) {
   let places = [];
   /** @type {number[]} */
   let removes = [];
-  /** @type {number[]} */
+  /** @type {TimelineFrame['sounds']} */
   let sounds = [];
+  let streamHead = null;
+  let streamBlocks = [];
   /** @type {string|undefined} */
   let label;
 
@@ -131,13 +180,51 @@ export function buildFramesFromTags(tags) {
       continue;
     }
 
+    if (tag.type === 'SetTabIndex') {
+      places.push({ depth: tag.depth, tabIndex: tag.tabIndex });
+      continue;
+    }
+
     if (tag.type === 'RemoveObject' || tag.type === 'RemoveObject2') {
-      removes.push(tag.depth | 0);
+      const depth = tag.depth | 0;
+      if (tag.type === 'RemoveObject') {
+        places.push({ depth, remove: true, removeCharacterId: tag.characterId });
+      } else if (places.length) {
+        places.push({ depth, remove: true });
+      } else {
+        removes.push(depth);
+      }
       continue;
     }
 
     if (tag.type === 'StartSound' && tag.soundId != null) {
-      sounds.push(tag.soundId | 0);
+      sounds.push({ soundId: tag.soundId | 0, soundInfo: tag.soundInfo || {} });
+      continue;
+    }
+    if (tag.type === 'StartSound2' && tag.soundClassName) {
+      sounds.push({ soundClassName: tag.soundClassName, soundInfo: tag.soundInfo || {} });
+      continue;
+    }
+
+    if (tag.type === 'SoundStreamHead') {
+      streamHead = tag;
+      continue;
+    }
+
+    if (tag.type === 'SoundStreamBlock') {
+      if (streamHead) {
+        let sampleCount = tag.sampleCount;
+        let seekSamples = tag.seekSamples;
+        if (streamHead.streamCompression === 2 && (sampleCount == null || seekSamples == null)) {
+          const bytes = tag.rawData || new Uint8Array(0);
+          if (bytes.length >= 4) {
+            sampleCount = bytes[0] | (bytes[1] << 8);
+            seekSamples = (bytes[2] | (bytes[3] << 8));
+            if (seekSamples & 0x8000) seekSamples -= 0x10000;
+          }
+        }
+        streamBlocks.push({ ...tag, sampleCount, seekSamples });
+      }
       continue;
     }
 
@@ -150,10 +237,19 @@ export function buildFramesFromTags(tags) {
         label,
       };
       if (sounds.length) frame.sounds = sounds;
+      if (streamHead) frame.streamHead = streamHead;
+      if (streamBlocks.length) {
+        frame.streamBlocks = streamBlocks;
+        const block = streamBlocks[0];
+        if (streamHead.streamCompression === 2 && block.sampleCount != null && block.seekSamples != null) {
+          frame.streamSeek = { sampleCount: block.sampleCount, seekSamples: block.seekSamples };
+        }
+      }
       frames.push(frame);
       places = [];
       removes = [];
       sounds = [];
+      streamBlocks = [];
       label = undefined;
     }
   }
@@ -169,6 +265,14 @@ export function buildFramesFromTags(tags) {
         label,
       };
       if (sounds.length) frame.sounds = sounds;
+      if (streamHead) frame.streamHead = streamHead;
+      if (streamBlocks.length) {
+        frame.streamBlocks = streamBlocks;
+        const block = streamBlocks[0];
+        if (streamHead.streamCompression === 2 && block.sampleCount != null && block.seekSamples != null) {
+          frame.streamSeek = { sampleCount: block.sampleCount, seekSamples: block.seekSamples };
+        }
+      }
       frames.push(frame);
     } else if (frames.length === 0) {
       frames.push({ frameIndex: 0, places: [], removes: [] });
@@ -236,7 +340,7 @@ function serializePlace(tag) {
     move: !!tag.move,
   };
   if (tag.characterId != null) p.characterId = tag.characterId | 0;
-  if (tag.name) p.name = String(tag.name);
+  if (tag.name != null) p.name = String(tag.name);
   if (tag.matrix) {
     p.matrix = {
       a: num(tag.matrix.a, 1),
@@ -247,11 +351,17 @@ function serializePlace(tag) {
       ty: num(tag.matrix.ty, 0),
     };
   }
-  for (const key of ['ratio', 'clipDepth', 'blendMode', 'visible']) {
+  for (const key of ['ratio', 'clipDepth', 'blendMode', 'visible', 'filters', 'className', 'hasImage', 'cacheAsBitmap', 'opaqueBackground']) {
     if (tag[key] != null) p[key] = tag[key];
   }
   if (tag.colorTransform) p.colorTransform = { ...tag.colorTransform };
   return p;
+}
+
+function fontFaceStyle(font) {
+  // FontInfo puts WideCodes below the style bits, unlike DefineFont2/3.
+  const flags = font?.version === 1 ? font.fontInfoFlags >> 1 : font?.flags;
+  return { bold: flags & 1 ? true : undefined, italic: flags & 2 ? true : undefined };
 }
 
 /**
@@ -259,7 +369,7 @@ function serializePlace(tag) {
  * @param {object|null} diagnostics
  * @returns {CharacterInfo}
  */
-function characterInfoFromDefine(char, diagnostics, symbolTable) {
+function characterInfoFromDefine(char, diagnostics, symbolTable, opts, fontClasses, buttonColorTransforms) {
   switch (char.type) {
     case 'Bitmap':
       return { type: 'bitmap', assetId: char.characterId | 0 };
@@ -313,40 +423,69 @@ function characterInfoFromDefine(char, diagnostics, symbolTable) {
         }
       });
       const frames = buildFramesFromTags(decoded);
+      let buttonVisualStopFrame;
+      let visualFrame = 0;
+      for (const tag of decoded) {
+        if (tag.type === 'ShowFrame') visualFrame++;
+        if (tag.type !== 'DoAction') continue;
+        const bytes = tag.bytecode;
+        if (!bytes?.length || bytes[0] === OP.End) continue;
+        if (bytes[0] !== OP.Stop || bytes.length > 1 && bytes[1] !== OP.End) {
+          buttonVisualStopFrame = undefined;
+          break;
+        }
+        buttonVisualStopFrame ??= visualFrame;
+      }
       return {
         type: 'sprite',
         frameCount: char.frameCount || frames.length || 1,
+        tagStreamBytes: char.tagStreamBytes,
+        hasStream: frames.some((frame) => frame.streamBlocks?.length),
         frames,
+        buttonVisualStopFrame,
       };
     }
     case 'Button': {
       try {
         const btn = decodeButton(char.rawData, char.version || 2);
+        // Legacy transforms correspond to raw records before filtering by state or sorting by depth.
+        if (char.version === 1 && buttonColorTransforms) {
+          btn.states.forEach((record, index) => {
+            record.colorTransform = buttonColorTransforms[index];
+          });
+        }
+        const actionDiagnostics = diagnostics || new DiagnosticsCollector();
+        const compiledActions = opts.legacyButtonScripts?.get(char.characterId);
+        const serializeButtonRecord = (record) => ({
+          characterId: record.characterId,
+          depth: record.depth,
+          matrix: {
+            a: num(record.matrix?.a, 1), b: num(record.matrix?.b, 0),
+            c: num(record.matrix?.c, 0), d: num(record.matrix?.d, 1),
+            tx: num(record.matrix?.tx, 0), ty: num(record.matrix?.ty, 0),
+          },
+          colorTransform: record.colorTransform,
+          filters: record.filters,
+          blendMode: record.blendMode,
+        });
         return {
           type: 'button',
-          buttonStates: Object.fromEntries(['up', 'over', 'down', 'hit'].map((state) => [state,
-            btn[state] ? {
-              characterId: btn[state].characterId,
-              depth: btn[state].depth,
-              matrix: {
-                a: num(btn[state].matrix?.a, 1), b: num(btn[state].matrix?.b, 0),
-                c: num(btn[state].matrix?.c, 0), d: num(btn[state].matrix?.d, 1),
-                tx: num(btn[state].matrix?.tx, 0), ty: num(btn[state].matrix?.ty, 0),
-              },
-            } : null])),
-          buttonUp: btn.up
-            ? {
-                characterId: btn.up.characterId,
-                matrix: {
-                  a: num(btn.up.matrix?.a, 1),
-                  b: num(btn.up.matrix?.b, 0),
-                  c: num(btn.up.matrix?.c, 0),
-                  d: num(btn.up.matrix?.d, 1),
-                  tx: num(btn.up.matrix?.tx, 0),
-                  ty: num(btn.up.matrix?.ty, 0),
-                },
-              }
-            : undefined,
+          trackAsMenu: btn.trackAsMenu,
+          actions: btn.actions.map((action, index) => {
+            if (compiledActions?.[index] != null) {
+              return { conditions: action.conditions, script: compiledActions[index] };
+            }
+            const meta = transpileAvm1WithMeta(action.bytecode, actionDiagnostics, {
+              timelineDeclarations: true,
+              sharedAvm1Runtime: opts.sharedAvm1Runtime,
+              nameSpellings: opts.swfVersion >= 7 ? null : undefined,
+              label: `button_${char.characterId}_action_${index}`,
+            });
+            return { conditions: action.conditions, script: meta.js };
+          }),
+          buttonHitStates: btn.hitStates.map(serializeButtonRecord),
+          buttonStates: Object.fromEntries(['up', 'over', 'down'].map((state) => [state,
+            btn.stateRecords[state].map(serializeButtonRecord).sort((a, b) => a.depth - b.depth)])),
         };
       } catch (err) {
         diagnostics?.warn?.(
@@ -360,13 +499,22 @@ function characterInfoFromDefine(char, diagnostics, symbolTable) {
     case 'Text':
       const textRuns = (char.records || []).map((record) => {
         const font = symbolTable?.get?.(record.fontId);
-        const value = (record.glyphs || []).map((glyph) => {
+        const glyphs = (record.glyphs || []).map((glyph) => {
           const code = font?.codes?.[glyph.glyphIndex];
           const cp = code == null ? glyph.glyphIndex : code;
-          try { return String.fromCodePoint(cp); } catch (_) { return '\uFFFD'; }
-        }).join('');
+          let glyphText;
+          try { glyphText = String.fromCodePoint(cp); } catch (_) { glyphText = '\uFFFD'; }
+          return {
+            glyphIndex: glyph.glyphIndex,
+            advance: glyph.advance,
+            hasOutline: !!font?.glyphs?.[glyph.glyphIndex]?.path?.length,
+            text: glyphText,
+          };
+        });
         return {
-          text: value,
+          text: glyphs.map((glyph) => glyph.text).join(''),
+          fontId: record.fontId,
+          glyphs,
           x: (record.x || 0) / 20,
           y: (record.y || 0) / 20,
           font: font?.name || 'Arial',
@@ -376,8 +524,13 @@ function characterInfoFromDefine(char, diagnostics, symbolTable) {
       });
       const plainText = textRuns.map((run) => run.text).join('');
       const firstRun = textRuns.find((run) => run.text) || textRuns[0] || { fontSize: 12, color: '#000000' };
+      const hasOutlineGlyphs = textRuns.some((run) => run.glyphs.length > 0) &&
+        textRuns.every((run) => run.glyphs.every((glyph) => glyph.hasOutline || /^\s+$/u.test(glyph.text)));
       const textBounds = boundsToPixels(char.bounds) || { x: 0, y: 0, w: 80, h: 16 };
-      const richText = textRuns.map((run) => `<span style="position:absolute;left:${run.x - textBounds.x}px;top:${run.y - textBounds.y}px;white-space:pre;font-family:&quot;${escapeTextHtml(run.font)}&quot;;font-size:${run.fontSize}px;color:${escapeTextHtml(run.color)}">${escapeTextHtml(run.text)}</span>`).join('');
+      const positionedRuns = textRuns.map(({ text: _text, glyphs, ...run }) => ({
+        ...run,
+        glyphs: glyphs.map(({ hasOutline: _hasOutline, ...glyph }) => glyph),
+      }));
       return {
         type: 'text',
         kind: 'static',
@@ -385,31 +538,51 @@ function characterInfoFromDefine(char, diagnostics, symbolTable) {
         matrix: char.matrix || undefined,
         color: firstRun.color,
         text: plainText,
-        html: !!richText,
-        htmlText: richText,
+        outlineGlyphRuns: hasOutlineGlyphs ? positionedRuns : undefined,
+        fallbackGlyphRuns: hasOutlineGlyphs ? undefined : positionedRuns,
         fontSize: firstRun.fontSize,
+        csmTextSettings: char.csmTextSettings,
         readOnly: true,
         editable: false,
       };
     case 'EditText': {
-      const fontSize = Math.max(8, Math.round((char.fontHeight || 240) / 20));
+      const fontSize = (char.fontHeight || 240) / 20;
+      const fontId = char.fontId || (char.fontClass && fontClasses.get(char.fontClass.replace('::', '.')));
+      const font = symbolTable?.get?.(fontId);
       return {
         type: 'text',
         kind: 'edit',
         bounds: boundsToPixels(char.bounds) || { x: 0, y: 0, w: 80, h: 16 },
         color: char.color || '#ffffff',
         text: char.initialText != null ? String(char.initialText).replace(/\r\n/g, '\n').replace(/\r/g, '\n') : '',
+        hasText: !!char.hasText,
         fontSize,
+        font: font?.name || char.fontClass || 'Arial',
+        ...fontFaceStyle(font),
+        outlineFontId: char.useOutlines && fontId || undefined,
+        csmTextSettings: char.csmTextSettings,
         readOnly: !!char.readOnly,
         editable: !char.readOnly,
+        selectable: char.noSelect ? false : undefined,
+        border: !!char.border,
+        wasStatic: !!char.wasStatic,
+        password: !!char.password,
+        wordWrap: !!char.wordWrap,
         multiline: !!char.multiline,
+        autoSize: char.autoSize && (opts.swfVersion ?? 6) >= 6 || undefined,
         html: !!char.html,
+        maxLength: char.maxLength || 0,
+        align: ['left', 'right', 'center', 'justify'][char.align | 0] || 'left',
+        leftMargin: (char.leftMargin || 0) / 20,
+        rightMargin: (char.rightMargin || 0) / 20,
+        indent: (char.indent || 0) / 20,
+        leading: (char.leading || 0) / 20,
         variableName: char.variableName || '',
       };
     }
     case 'Font':
-      // Fonts are never drawn as stage stubs
-      return { type: 'font', name: char.name || '' };
+      return { type: 'font', name: char.name || '', version: char.version || 1, glyphs: char.glyphs || [],
+        codes: char.layout ? char.codes : undefined, layout: char.layout, ...fontFaceStyle(char) };
     default:
       return { type: 'other', color: colorForId(char.characterId) };
   }
@@ -438,11 +611,6 @@ function colorForId(id) {
   const g = 80 + ((n >> 8) & 0x7f);
   const b = 80 + ((n >> 16) & 0x7f);
   return `#${[r, g, b].map((v) => v.toString(16).padStart(2, '0')).join('')}`;
-}
-
-function escapeTextHtml(value) {
-  return String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
 /**

@@ -5,10 +5,19 @@
 
 import { mkdirSync, writeFileSync, rmSync } from 'fs';
 import { basename, join } from 'path';
-import { encodeBitmap, encodeSound } from './asset-encoder.js';
-import { SWFLIB_SOURCE } from '../runtime/index.js';
+import { createHash } from 'node:crypto';
+import { encodeBitmap, encodeSound, encodeSoundStreamSegments } from './asset-encoder.js';
+import { encodeBrowserFont } from './font-encoder.js';
+import { encodeTimelineDataScript, openPackedTimeline } from './timeline-data-codec.js';
+import { companionSwfKey, embeddedSwfFactorySource } from './embedded-swf.js';
+import { AVM1_RUNTIME_BOOTSTRAP, AVM1_RUNTIME_FACTORY_SOURCE, AVM1_RUNTIME_STUB, SWFLIB_SOURCE } from '../runtime/index.js';
+import { AVM2_RUNTIME_BOOTSTRAP, AVM2_RUNTIME_STUB } from '../runtime/avm2-runtime.js';
+import { createEmbeddedMovieRuntime } from '../runtime/embedded-movie-runtime.js';
+import { installMovieRuntime } from '../runtime/movie-runtime.js';
+import { decodeTag } from '../decoder/tag-decoder.js';
+import { TAG } from '../decoder/tag-types.js';
 import { buildDisplayList, buildSymbolClasses, buildExportAssets } from '../transpiler/timeline/display-list.js';
-import { generateTimelineEngine } from '../transpiler/timeline/timeline-codegen.js';
+import { emitButtonActionTable, generateTimelineEngine, serializeTimelineData, timelineBridgeSource, timelineEngineFactorySource, timelineFactoryBindings, timelineHelpersSource } from '../transpiler/timeline/timeline-codegen.js';
 
 /** @import { DiagnosticsCollector } from '../util/diagnostics.js' */
 /** @import { SymbolTable } from '../decoder/symbol-table.js' */
@@ -18,7 +27,9 @@ import { generateTimelineEngine } from '../transpiler/timeline/timeline-codegen.
  * @property {import('../model/swf-document.js').SwfHeader} header
  * @property {object[]} tags - decoded tags
  * @property {SymbolTable} symbolTable
- * @property {{ fullJs: string, jsFragments: string[], avm1Scripts: object[], avm2Blocks: object[] }} actionScript
+ * @property {import('../transpiler/actionscript.js').CompiledActionScript} actionScript
+ * @property {object[]} [embeddedSwfs] - precompiled DefineBinaryData movies
+ * @property {object[]} [companionSwfs] - precompiled package-relative movies
  * @property {string|null} [backgroundColor] - CSS hex, e.g. "#000000"
  */
 
@@ -65,8 +76,8 @@ export function backgroundFromTags(tags) {
  * @param {string} swfPath
  * @param {string} outputDir - parent directory (bundle goes in a basename subfolder)
  * @param {DiagnosticsCollector} diagnostics
- * @param {{ usedNames?: Set<string> }} [opts]
- * @returns {{ bundleDir: string, assetCount: number, htmlPath: string, jsPath: string }}
+ * @param {{ usedNames?: Set<string>, externalTimelineData?: boolean, timelineDataMode?: 'plain'|'auto'|'packed', omitEmbeddedSwfBytes?: boolean }} [opts]
+ * @returns {{ bundleDir: string, assetCount: number, htmlPath: string, jsPath: string, swflibPath: string, timelineDataPath: string|null, binaryDataPath: string|null, packedTimelineData: boolean }}
  */
 export function emit(input, swfPath, outputDir, diagnostics, opts = {}) {
   const { header, tags, symbolTable, actionScript } = input;
@@ -76,12 +87,251 @@ export function emit(input, swfPath, outputDir, diagnostics, opts = {}) {
   // Fresh assets folder each emit so deleted characters do not linger
   rmSync(join(bundleDir, 'assets'), { recursive: true, force: true });
   const assetsDir = join(bundleDir, 'assets');
-  mkdirSync(assetsDir, { recursive: true });
+  const stageW = Math.max(1, Math.round((header.frameSize.xMax - header.frameSize.xMin) / 20));
+  const stageH = Math.max(1, Math.round((header.frameSize.yMax - header.frameSize.yMin) / 20));
+  const frameRate = header.frameRate || 24;
+  const frameCount = header.frameCount || 1;
 
+  const displayList = buildDisplayList(tags, symbolTable, diagnostics, {
+    sharedAvm1Runtime: true, swfVersion: header.version, legacyButtonScripts: actionScript.legacyButtonScripts,
+  });
+  const assetManifest = writeMovieAssets(tags, symbolTable, displayList, assetsDir, 'assets', diagnostics);
+  const symbolClasses = buildSymbolClasses(tags);
+  const binaryPayloads = [];
+  const binaryIndices = new Map();
+  function indexBinaryPayload(bytes) {
+    if (binaryIndices.has(bytes)) return binaryIndices.get(bytes);
+    const index = binaryPayloads.length;
+    binaryPayloads.push(bytes);
+    binaryIndices.set(bytes, index);
+    return index;
+  }
+  const linkedBinaryData = linkedBinaryDataFor(symbolClasses, symbolTable, indexBinaryPayload);
+  const exportAssets = buildExportAssets(tags);
+  const externalTimelineData = !!opts.externalTimelineData;
+  const childMovies = emitEmbeddedMovies([...(input.embeddedSwfs || []), ...(input.companionSwfs || [])],
+    symbolClasses, assetsDir, 'assets', diagnostics, indexBinaryPayload);
+  bindImportedSounds(tags, symbolTable, symbolClasses, assetManifest, displayList, childMovies.companionSounds);
+  const retainFontLayout = !!(actionScript.needsSwflib || actionScript.avm2Blocks?.length);
+  const timelineData = serializeTimelineData(displayList, { frameCount, retainFontLayout });
+  const timelineDataScript = externalTimelineData ? encodeTimelineDataScript(timelineData, opts.timelineDataMode) : null;
+  if (opts.omitEmbeddedSwfBytes) {
+    for (const [index] of childMovies.registrations) {
+      if (index !== null) binaryPayloads[index] = null;
+    }
+    if (binaryPayloads.every(payload => payload == null)) binaryPayloads.length = 0;
+  }
+  const externalBinaryData = externalTimelineData && binaryPayloads.length > 0;
+
+  const title = basename(swfPath).replace(/\.swf$/i, '');
+  const html = buildHtml({ title, stageW, stageH, backgroundColor, externalTimelineData, externalBinaryData,
+    packedTimelineData: !!timelineDataScript?.packed });
+  const bundleJs = buildBundleJs({
+    stageW,
+    stageH,
+    frameRate,
+    swfVersion: header.version,
+    swfBytesTotal: header.fileLength,
+    backgroundColor,
+    assetManifest,
+    actionScriptJs: bundledActionScript(actionScript),
+    timelineData,
+    buttonActions: emitButtonActionTable(displayList.characters),
+    symbolClasses,
+    linkedBinaryData,
+    binaryPayloads,
+    embeddedRegistrations: childMovies.registrations,
+    externalTimelineData,
+    externalBinaryData,
+    exportAssets,
+  });
+
+  const htmlPath = join(bundleDir, 'index.html');
+  const jsPath = join(bundleDir, 'bundle.js');
+  const swflibPath = join(bundleDir, 'swflib.js');
+  const timelineDataPath = externalTimelineData ? join(bundleDir, 'timeline-data.js') : null;
+  const binaryDataPath = externalBinaryData ? join(bundleDir, 'binary-data.js') : null;
+  writeFileSync(htmlPath, html, 'utf8');
+  writeFileSync(jsPath, bundleJs, 'utf8');
+  writeFileSync(swflibPath, sharedPlayerSource(), 'utf8');
+  if (timelineDataPath) writeFileSync(timelineDataPath, timelineDataScript.source, 'utf8');
+
+  if (binaryDataPath) {
+    writeFileSync(binaryDataPath, `globalThis.__swoofBinaryData = ${JSON.stringify(binaryPayloads)};\n`, 'utf8');
+  } else {
+    rmSync(join(bundleDir, 'binary-data.js'), { force: true });
+  }
+
+  return {
+    bundleDir,
+    assetCount: assetManifest.filter(a => a.path).length + childMovies.assetCount,
+    htmlPath,
+    jsPath,
+    swflibPath,
+    timelineDataPath,
+    binaryDataPath,
+    packedTimelineData: !!timelineDataScript?.packed,
+  };
+}
+
+function sharedPlayerSource() {
+  return `${SWFLIB_SOURCE}
+globalThis.__swoof_swflib.createAvm1Runtime = ${AVM1_RUNTIME_FACTORY_SOURCE};
+globalThis.__swoof_swflib.timelineHelpers = ${timelineHelpersSource()};
+globalThis.__swoof_swflib.createTimelineEngine = ${timelineEngineFactorySource()};
+globalThis.__swoof_swflib.createEmbeddedMovieRuntime = ${createEmbeddedMovieRuntime.toString()};
+globalThis.__swoof_swflib.openPackedTimeline = ${openPackedTimeline.toString()};
+(${installMovieRuntime.toString()})(globalThis.__swoof_swflib, globalThis);
+`;
+}
+
+function bundledActionScript(actionScript) {
+  const source = (actionScript.fullJs || '').replace(AVM1_RUNTIME_STUB, () => AVM1_RUNTIME_BOOTSTRAP);
+  return actionScript.avm2Blocks?.length ? source.replace(AVM2_RUNTIME_STUB, () => AVM2_RUNTIME_BOOTSTRAP) : source;
+}
+
+function linkedBinaryDataFor(symbolClasses, symbolTable, indexBinaryPayload) {
+  const result = [];
+  for (const { id, name } of symbolClasses) {
+    const character = symbolTable.get(id);
+    if (character?.type === 'DefineBinaryData') {
+      result.push([name, indexBinaryPayload(Buffer.from(character.rawData).toString('base64'))]);
+    }
+  }
+  return result;
+}
+
+function embeddedMovieSlug(linkage) {
+  if (!linkage) return '';
+  const name = linkage.split('.').pop()
+    .replace(/(?:_SWF)?_dataClass$/i, '')
+    .replace(/^(?:ressources|resources|embedder)_/i, '')
+    .replace(/^Embedder(?=[A-Z])/, '')
+    .replace(/^([^_]+)_\1$/i, '$1');
+  return name.replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 72);
+}
+
+function bindImportedSounds(tags, symbolTable, symbolClasses, assetManifest, displayList, companionSounds) {
+  const soundClasses = new Map();
+  const occupied = new Set(symbolTable.ids());
+  const localClasses = new Set(symbolClasses.map(({ name }) => name.replace('::', '.')));
+  for (const tag of tags) {
+    if (tag?.type !== 'ImportAssets' && tag?.type !== 'ImportAssets2') continue;
+    let key;
+    try { key = companionSwfKey(tag.url); } catch (_) { continue; }
+    const library = companionSounds.get(key);
+    if (!library) continue;
+    for (const { id, name } of tag.assets) {
+      const className = name.replace('::', '.');
+      const asset = library.get(className);
+      if (!asset || occupied.has(id)) continue;
+      occupied.add(id);
+      assetManifest.push({ ...asset, id });
+      if (!localClasses.has(className) && !soundClasses.has(className)) soundClasses.set(className, id);
+    }
+  }
+  if (!soundClasses.size) return;
+  function bindFrameSounds(frames) {
+    for (const frame of frames || []) {
+      for (const cue of frame.sounds || []) {
+        if (!cue.soundClassName) continue;
+        const id = soundClasses.get(cue.soundClassName.replace('::', '.'));
+        if (id !== undefined) cue.soundId = id;
+      }
+    }
+  }
+  bindFrameSounds(displayList.frames);
+  for (const character of Object.values(displayList.characters)) bindFrameSounds(character.frames);
+}
+
+function emitEmbeddedMovies(movies, parentSymbolClasses, parentAssetsDir, parentAssetPrefix, diagnostics, indexBinaryPayload) {
+  const registrations = [];
+  const companionSounds = new Map();
+  const usedFolders = new Set();
+  const linkages = new Map(parentSymbolClasses.map(({ id, name }) => [id, name]));
+  let assetCount = 0;
+  for (const movie of movies) {
+    const slug = movie.companionUrl
+      ? `companion-${embeddedMovieSlug(decodeURIComponent(movie.companionUrl.split('/').at(-1)).replace(/\.swf$/i, '')) || 'movie'}`
+      : embeddedMovieSlug(linkages.get(movie.characterId));
+    const base = slug || `embedded_${movie.characterId}`;
+    let folder = base;
+    for (let suffix = 2; usedFolders.has(folder); suffix++) folder = `${base}-${suffix}`;
+    usedFolders.add(folder);
+    const fileName = slug ? `${folder}.js` : 'movie.js';
+    const assetsDir = join(parentAssetsDir, folder);
+    const assetPrefix = `${parentAssetPrefix}/${folder}`;
+    const script = `${assetPrefix}/${fileName}`;
+    if (movie.factorySource != null) {
+      mkdirSync(assetsDir, { recursive: true });
+      writeFileSync(join(assetsDir, fileName), movie.factorySource, 'utf8');
+      registrations.push([null, script, 0, 0, movie.companionUrl]);
+      continue;
+    }
+    const { header, tags, symbolTable, actionScript } = movie;
+    const stageW = Math.max(1, Math.round((header.frameSize.xMax - header.frameSize.xMin) / 20));
+    const stageH = Math.max(1, Math.round((header.frameSize.yMax - header.frameSize.yMin) / 20));
+    const frameRate = header.frameRate || 24;
+    const frameCount = header.frameCount || 1;
+    const displayList = buildDisplayList(tags, symbolTable, diagnostics, {
+      sharedAvm1Runtime: true, swfVersion: header.version, legacyButtonScripts: actionScript.legacyButtonScripts,
+    });
+    const assetManifest = writeMovieAssets(tags, symbolTable, displayList, assetsDir, assetPrefix, diagnostics);
+    assetCount += assetManifest.filter(asset => asset.path).length;
+    const symbolClasses = buildSymbolClasses(tags);
+    const exportAssets = buildExportAssets(tags);
+    if (movie.companionUrl) {
+      const audio = new Map(assetManifest.filter(asset => asset.type === 'audio').map(asset => [asset.id, asset]));
+      const sounds = new Map();
+      for (const { id, name } of [...exportAssets, ...symbolClasses]) {
+        if (audio.has(id)) sounds.set(name.replace('::', '.'), audio.get(id));
+      }
+      companionSounds.set(movie.companionUrl, sounds);
+    }
+    const children = emitEmbeddedMovies(movie.embeddedSwfs, symbolClasses, assetsDir, assetPrefix, diagnostics, indexBinaryPayload);
+    assetCount += children.assetCount;
+    registrations.push(...children.registrations);
+    const factory = embeddedSwfFactorySource({
+      stageW, stageH, frameRate, frameCount, assetManifest, symbolClasses,
+      swfVersion: header.version,
+      sourceBytes: header.fileLength || movie.bytes?.length || 0,
+      linkedBinaryData: linkedBinaryDataFor(symbolClasses, symbolTable, indexBinaryPayload),
+      exportAssets,
+      timelineJs: generateTimelineEngine(displayList, { frameRate, frameCount, stageW, stageH, embedded: true, sharedFactory: true }),
+      actionScriptJs: bundledActionScript(actionScript),
+    });
+    writeFileSync(join(assetsDir, fileName), `document.currentScript._swoofMovieFactory = ${factory};\n`, 'utf8');
+    const registration = [
+      movie.bytes ? indexBinaryPayload(Buffer.from(movie.bytes).toString('base64')) : null,
+      script, movie.bytes?.length ?? 0, header.version,
+    ];
+    if (movie.companionUrl) registration.push(movie.companionUrl);
+    registrations.push(registration);
+  }
+  return { registrations, assetCount, companionSounds };
+}
+
+function writeMovieAssets(tags, symbolTable, displayList, assetsDir, assetPrefix, diagnostics) {
+  mkdirSync(assetsDir, { recursive: true });
   const jpegTablesTag = tags.find(t => t.type === 'JPEGTables');
   const jpegTables = jpegTablesTag ? jpegTablesTag.data : null;
 
-  /** @type {Array<{ id: number, type: string, mimeType: string, path: string, width?: number, height?: number }>} */
+  const outlineFonts = new Set(Object.values(displayList.characters)
+    .filter(character => character.kind === 'edit' && character.outlineFontId != null)
+    .map(character => character.outlineFontId));
+  const bitmapLeaves = new Set();
+  function addBitmapLeaves(placements) {
+    for (const { characterId } of placements || []) {
+      if (displayList.characters[characterId]?.type === 'bitmap') bitmapLeaves.add(characterId);
+    }
+  }
+  for (const frame of displayList.frames) addBitmapLeaves(frame.places);
+  for (const info of Object.values(displayList.characters)) {
+    for (const frame of info.frames || []) addBitmapLeaves(frame.places);
+    for (const records of Object.values(info.buttonStates || {})) addBitmapLeaves(records);
+  }
+  const fontFiles = new Map();
   const assetManifest = [];
 
   for (const id of symbolTable.ids()) {
@@ -90,17 +340,25 @@ export function emit(input, swfPath, outputDir, diagnostics, opts = {}) {
 
     try {
       if (char.type === 'Bitmap') {
-        const encoded = encodeBitmap(char, jpegTables);
+        const encoded = encodeBitmap(char, jpegTables, bitmapLeaves.has(id));
         const fileName = `bitmap_${id}.${encoded.ext}`;
-        const relPath = `assets/${fileName}`;
+        const relPath = `${assetPrefix}/${fileName}`;
         writeFileSync(join(assetsDir, fileName), encoded.data);
+        let alphaPath;
+        if (encoded.alphaData) {
+          const alphaName = `bitmap_${id}.alpha.${encoded.alphaExt || 'png'}`;
+          alphaPath = `${assetPrefix}/${alphaName}`;
+          writeFileSync(join(assetsDir, alphaName), encoded.alphaData);
+        }
         assetManifest.push({
           id,
           type: 'bitmap',
           mimeType: encoded.mimeType,
           path: relPath,
-          width: char.width,
-          height: char.height,
+          alphaPath,
+          width: encoded.width || char.width,
+          height: encoded.height || char.height,
+          maskCoverage: encoded.maskCoverage,
         });
       } else if (char.type === 'Sound') {
         const encoded = encodeSound(char);
@@ -108,16 +366,37 @@ export function emit(input, swfPath, outputDir, diagnostics, opts = {}) {
           diagnostics.warn(encoded.warning, 'emit', { characterId: id, codecId: char.codecId });
         }
         const fileName = `sound_${id}.${encoded.ext}`;
-        const relPath = `assets/${fileName}`;
+        const relPath = `${assetPrefix}/${fileName}`;
         writeFileSync(join(assetsDir, fileName), encoded.data);
         assetManifest.push({
           id,
           type: 'audio',
           mimeType: encoded.mimeType,
           path: relPath,
+          sampleRate: encoded.sampleRate ?? (char.sampleRate || 44100),
+          sampleCount: encoded.sampleCount ?? (char.sampleCount || 0),
         });
+      } else if (char.type === 'Font' && (outlineFonts.has(id) || (char.version === 4 && char.fontData))) {
+        const bytes = encodeBrowserFont(char);
+        if (!bytes) continue;
+        const family = 'swoof-' + createHash('sha256').update(bytes).digest('hex').slice(0, 24);
+        let fileName = fontFiles.get(family);
+        if (!fileName) {
+          const name = embeddedMovieSlug(char.name);
+          fileName = name ? `font-${name}-${id}.js` : `font-${id}.js`;
+          const data = JSON.stringify(bytes.toString('base64'));
+          // A classic script carries the bytes through file:// as well as HTTP.
+          writeFileSync(join(assetsDir, fileName), `document.currentScript._swoofFontBytes = ${data};\n`, 'utf8');
+          fontFiles.set(family, fileName);
+        }
+        assetManifest.push({ id, type: 'font', path: `${assetPrefix}/${fileName}`, family, fontName: char.name, fontVersion: char.version,
+          bold: !!(char.flags & 0x01), italic: !!(char.flags & 0x02) });
       }
     } catch (err) {
+      if (char.type === 'Font') {
+        diagnostics.warn(`Failed to package font ${id}: ${err.message}`, 'emit', { characterId: id });
+        continue;
+      }
       diagnostics.error(
         `Failed to encode asset character ${id}: ${err.message}`,
         'emit',
@@ -132,63 +411,52 @@ export function emit(input, swfPath, outputDir, diagnostics, opts = {}) {
     }
   }
 
-  const stageW = Math.max(1, Math.round((header.frameSize.xMax - header.frameSize.xMin) / 20));
-  const stageH = Math.max(1, Math.round((header.frameSize.yMax - header.frameSize.yMin) / 20));
-  const frameRate = header.frameRate || 24;
-  const frameCount = header.frameCount || 1;
-
-  const displayList = buildDisplayList(tags, symbolTable, diagnostics);
-  const symbolClasses = buildSymbolClasses(tags);
-  const exportAssets = buildExportAssets(tags);
-  const timelineJs = generateTimelineEngine(displayList, {
-    frameRate,
-    frameCount,
-    stageW,
-    stageH,
-    backgroundColor,
-  });
-
-  const title = basename(swfPath).replace(/\.swf$/i, '');
-  const needsSwflib = actionScript.needsSwflib !== false; // default on; shared player API
-  const html = buildHtml({ title, stageW, stageH, backgroundColor, includeSwflib: needsSwflib });
-  const bundleJs = buildBundleJs({
-    stageW,
-    stageH,
-    frameRate,
-    frameCount,
-    backgroundColor,
-    assetManifest,
-    actionScriptJs: actionScript.fullJs || '',
-    timelineJs,
-    symbolClasses,
-    exportAssets,
-  });
-
-  const htmlPath = join(bundleDir, 'index.html');
-  const jsPath = join(bundleDir, 'bundle.js');
-  const swflibPath = join(bundleDir, 'swflib.js');
-  writeFileSync(htmlPath, html, 'utf8');
-  writeFileSync(jsPath, bundleJs, 'utf8');
-  writeFileSync(swflibPath, `${SWFLIB_SOURCE}\n`, 'utf8');
-
-  return {
-    bundleDir,
-    assetCount: assetManifest.filter(a => a.path).length,
-    htmlPath,
-    jsPath,
-    swflibPath,
-  };
+  let nextSegmentId = -2000000;
+  function emitStreamSegments(segments, prefix, baseId, spriteId) {
+    for (const [index, segment] of segments.entries()) {
+      const { start, end, encoded } = segment;
+      if (!encoded) continue;
+      if (encoded.warning) diagnostics.warn(encoded.warning, 'emit', spriteId == null
+        ? undefined : { characterId: spriteId, stream: true });
+      if (!encoded.data.length) continue;
+      const fileName = `${prefix}${index ? '_' + index : ''}.${encoded.ext}`;
+      writeFileSync(join(assetsDir, fileName), encoded.data);
+      assetManifest.push({
+        id: index ? nextSegmentId-- : baseId,
+        type: 'audio', mimeType: encoded.mimeType, path: `${assetPrefix}/${fileName}`,
+        stream: true, ...(spriteId == null ? {} : { spriteStream: spriteId }),
+        streamSync: encoded.streamSync,
+        ...(segments.length > 1 ? { streamStart: start, streamEnd: end } : {}),
+      });
+    }
+  }
+  emitStreamSegments(encodeSoundStreamSegments(tags), 'sound_stream', -1);
+  const streamTags = new Set([TAG.SoundStreamHead, TAG.SoundStreamHead2, TAG.SoundStreamBlock, TAG.ShowFrame]);
+  for (const [id, info] of Object.entries(displayList.characters)) {
+    if (info?.type !== 'sprite' || !info.hasStream) continue;
+    const spriteId = Number(id) | 0;
+    // Frame summaries retain the current header only. The raw tags retain
+    // its exact position relative to the packet within a shared frame.
+    const ordered = symbolTable.get(spriteId).tags.filter(tag => streamTags.has(tag.code))
+      .map(tag => decodeTag(tag, null, diagnostics));
+    emitStreamSegments(encodeSoundStreamSegments(ordered), `sound_stream_sprite_${id}`,
+      -1000000 - spriteId, spriteId);
+  }
+  return assetManifest;
 }
 
 /**
- * @param {{ title: string, stageW: number, stageH: number, backgroundColor: string, includeSwflib?: boolean }} opts
+ * @param {{ title: string, stageW: number, stageH: number, backgroundColor: string, includeSwflib?: boolean, externalTimelineData?: boolean, externalBinaryData?: boolean, packedTimelineData?: boolean }} opts
  * @returns {string}
  */
 function buildHtml(opts) {
-  const { title, stageW, stageH, backgroundColor, includeSwflib = true } = opts;
-  const scripts = includeSwflib
-    ? `  <script src="swflib.js"></script>\n  <script src="bundle.js"></script>`
-    : `  <script src="bundle.js"></script>`;
+  const { title, stageW, stageH, backgroundColor,
+    externalTimelineData, externalBinaryData, packedTimelineData } = opts;
+  const scriptFiles = ['swflib.js',
+    ...(externalBinaryData ? ['binary-data.js'] : []),
+    ...(externalTimelineData ? ['timeline-data.js'] : []),
+    ...(packedTimelineData ? [] : ['bundle.js'])];
+  const scripts = scriptFiles.map(file => `  <script src="${file}"></script>`).join('\n');
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -258,6 +526,9 @@ function buildHtml(opts) {
       color: #fff;
       padding: 2px 4px;
     }
+    #stage-hud textarea.swoof-hud {
+      resize: none;
+    }
   </style>
 </head>
 <body>
@@ -277,219 +548,39 @@ ${scripts}
  */
 function buildBundleJs(opts) {
   const {
-    stageW,
-    stageH,
-    frameRate,
-    backgroundColor,
-    assetManifest,
-    actionScriptJs,
-    timelineJs,
-    symbolClasses = [],
-    exportAssets = [],
+    stageW, stageH, frameRate, swfVersion, swfBytesTotal, backgroundColor,
+    assetManifest, actionScriptJs, timelineData, buttonActions,
+    symbolClasses = [], linkedBinaryData = [], binaryPayloads = [], embeddedRegistrations = [],
+    externalTimelineData = false, externalBinaryData = false, exportAssets = [],
   } = opts;
-
-  const manifestLiteral = JSON.stringify(assetManifest, null, 2);
-  const symbolsLiteral = JSON.stringify(symbolClasses);
-  const exportLiteral = JSON.stringify(exportAssets);
-  const asBlock = actionScriptJs && actionScriptJs.trim()
-    ? actionScriptJs
-    : '  /* no ActionScript in this SWF */';
-
-  const engine = timelineJs && timelineJs.trim()
-    ? timelineJs
-    : '  var timeline = { frame: 0, play: function () {}, stop: function () {}, render: function () {} };';
-
-  // Concatenate AS separately so template literals / ${} inside transpiled JS cannot break emission.
-  const preamble = `/* swoof generated bundle — display list + assets + scripts */
-(function () {
-  "use strict";
-
-  var STAGE_WIDTH = ${stageW};
-  var STAGE_HEIGHT = ${stageH};
-  var FRAME_RATE = ${JSON.stringify(frameRate)};
-  var BACKGROUND = ${JSON.stringify(backgroundColor)};
-  var SYMBOL_CLASSES = ${symbolsLiteral};
-  var EXPORT_ASSETS = ${exportLiteral};
-
-  var ASSETS = ${manifestLiteral};
-
-  var loaded = Object.create(null);
-
-  var canvas = document.getElementById("stage");
-  var ctx = canvas ? canvas.getContext("2d") : null;
-
-  function loadAssets() {
-    // Bitmaps block boot (needed to paint). Audio loads in the background —
-    // waiting on canplaythrough for hundreds of sounds (Plazma) hangs forever.
-    var bitmapPromises = [];
-    ASSETS.forEach(function (asset) {
-      if (!asset.path) {
-        loaded[asset.id] = null;
-        return;
-      }
-      if (asset.type === "bitmap") {
-        bitmapPromises.push(new Promise(function (resolve) {
-          var img = new Image();
-          img.onload = function () { loaded[asset.id] = img; resolve(); };
-          img.onerror = function () { loaded[asset.id] = null; resolve(); };
-          img.src = asset.path;
-        }));
-        return;
-      }
-      if (asset.type === "audio") {
-        try {
-          var audio = new Audio();
-          audio.preload = "auto";
-          loaded[asset.id] = audio;
-          audio.addEventListener("error", function () { loaded[asset.id] = null; });
-          audio.src = asset.path;
-        } catch (_) {
-          loaded[asset.id] = null;
-        }
-      }
-    });
-    return Promise.all(bitmapPromises);
-  }
-
-  ${engine}
-
-  // Movie-clip root — AVM1_RUNTIME_STUB reuses this via __swoof_root
-  var root = {
-    name: "root",
-    x: 0, y: 0, scaleX: 100, scaleY: 100,
-    width: STAGE_WIDTH, height: STAGE_HEIGHT,
-    alpha: 100, visible: true, rotation: 0,
-    currentFrame: 1, totalFrames: FRAME_COUNT,
-    parent: null,
-    gotoAndPlay: function (f) { timeline.gotoAndPlay(f); },
-    gotoAndStop: function (f) { timeline.gotoAndStop(f); },
-    nextFrame: function () { timeline.gotoAndStop(Math.min(timeline.frame + 2, FRAME_COUNT)); },
-    prevFrame: function () { timeline.gotoAndStop(Math.max(timeline.frame, 1)); },
-    play: function () { timeline.play(); },
-    stop: function () { timeline.stop(); },
+  const movie = {
+    stageWidth: stageW, stageHeight: stageH, frameRate, background: backgroundColor,
+    swfVersion: swfVersion || 0, swfBytesTotal: swfBytesTotal || 0,
+    assets: assetManifest, symbolClasses, exportAssets, linkedBinaryData,
+    embeddedMovies: embeddedRegistrations,
+    binaryPayloads: externalBinaryData ? null : binaryPayloads,
   };
+  const data = externalTimelineData ? 'null' :
+    `{ frames: ${timelineData.frames}, characters: ${timelineData.characters}, frameCount: ${timelineData.frameCount}, scenes: ${timelineData.scenes} }`;
+  const bindings = `${timelineFactoryBindings}, root, loaded, ctx, canvas,
+    bindConstructingDocument, resolveLinkedClass, STAGE_WIDTH, STAGE_HEIGHT, FRAME_RATE, BACKGROUND,
+    ASSETS, SYMBOL_CLASSES, EXPORT_ASSETS`;
+  return `/* swoof generated movie */
+globalThis.__swoof_swflib.mountMovie({
+  ...${JSON.stringify(movie, null, 2)},
+  timelineData: ${data},
+}, function (connect) {
+  'use strict';
+  var { ${bindings} } = connect({
+    ${timelineBridgeSource()},
+    get getDefinition() { return typeof _getDefinition === 'function' ? _getDefinition : undefined; },
+  }, ${buttonActions});
   var __swoof_root = root;
+  var SWF_VERSION = ${Number(swfVersion) || 0};
 
-  // Wire AS3 stage size + bitmap assets into BitmapData for beginBitmapFill / Bitmap
-  if (typeof __swoof_swflib !== 'undefined' && __swoof_swflib.stage) {
-    __swoof_swflib.stage.stageWidth = STAGE_WIDTH;
-    __swoof_swflib.stage.stageHeight = STAGE_HEIGHT;
-    __swoof_swflib.stage.frameRate = FRAME_RATE;
-    __swoof_swflib.stage.loaderInfo.width = STAGE_WIDTH;
-    __swoof_swflib.stage.loaderInfo.height = STAGE_HEIGHT;
-  }
-
-  window.__swoof = {
-    stageWidth: STAGE_WIDTH,
-    stageHeight: STAGE_HEIGHT,
-    frameRate: FRAME_RATE,
-    frameCount: FRAME_COUNT,
-    background: BACKGROUND,
-    assets: ASSETS,
-    loaded: loaded,
-    timeline: timeline,
-    displayList: displayList,
-    characters: CHARACTERS,
-    frames: FRAMES,
-    root: root,
-    symbolClasses: SYMBOL_CLASSES,
-    playSound: function (id, loops) {
-      if (typeof __swoof_swflib !== 'undefined' && __swoof_swflib.playSound) {
-        return __swoof_swflib.playSound(id, loops);
-      }
-      return null;
-    },
-  };
-
-  // --- transpiled ActionScript ---
+${actionScriptJs}
+});
 `;
-
-  const postamble = `
-  // --- boot ---
-  // Scene timeline may stop() on frame 0/menu — heartbeat still runs sprites + onEnterFrame.
-  // AVM2-only movies (no root FRAME_SCRIPTS) stay stopped on scene 0 until AS navigates.
-  function bindBitmapAssets() {
-    window.__swoof.bitmapData = Object.create(null);
-    if (typeof BitmapData === 'undefined') return;
-    for (var i = 0; i < ASSETS.length; i++) {
-      var a = ASSETS[i];
-      if (a.type !== 'bitmap' || !loaded[a.id]) continue;
-      var img = loaded[a.id];
-      var bd = new BitmapData(img.naturalWidth || a.width || 0, img.naturalHeight || a.height || 0, true);
-      bd._img = img;
-      window.__swoof.bitmapData[a.id] = bd;
-    }
-  }
-
-  function resolveLinkedClass(name) {
-    if (!name || typeof name !== 'string') return null;
-    if (typeof globalThis[name] === 'function') return globalThis[name];
-    var parts = name.split('.');
-    var cur = globalThis;
-    for (var i = 0; i < parts.length; i++) {
-      if (cur == null) break;
-      cur = cur[parts[i]];
-    }
-    if (typeof cur === 'function') return cur;
-    var shortName = parts[parts.length - 1];
-    if (typeof globalThis[shortName] === 'function') return globalThis[shortName];
-    return null;
-  }
-
-  function bootDocumentClass() {
-    // characterId 0 = document class (e.g. pb2_re34_fla.MainTimeline)
-    for (var i = 0; i < SYMBOL_CLASSES.length; i++) {
-      var sc = SYMBOL_CLASSES[i];
-      if (sc.id !== 0) continue;
-      var Cls = resolveLinkedClass(sc.name);
-      if (typeof Cls !== 'function') {
-        if (typeof console !== 'undefined') console.warn('swoof: missing document class', sc.name);
-        continue;
-      }
-      try {
-        var main = new Cls();
-        main.totalFrames = FRAME_COUNT;
-        main.framesLoaded = FRAME_COUNT;
-        main.currentFrame = (timeline.frame | 0) + 1;
-        // Mark as host-driven so goto/stop/play hit the PlaceObject timeline.
-        main._swoofHostTimeline = true;
-        if (typeof __swoof_swflib !== 'undefined' && __swoof_swflib.stage) {
-          __swoof_swflib.stage.addChild(main);
-          globalThis.stage = __swoof_swflib.stage;
-        }
-        window.__swoof.main = main;
-        // Attach named PlaceObject instances before frame scripts run
-        // (frame1 does this.darkness.alpha / this.conti.visible = …).
-        if (typeof syncNamedInstances === 'function') syncNamedInstances(main);
-        // Run AS3 frame scripts for the landed frame (addFrameScript index 0 = frame1).
-        if (typeof runAs3FrameScripts === 'function') {
-          try { runAs3FrameScripts(main, timeline.frame | 0); } catch (e0) {
-            if (typeof console !== 'undefined') console.warn('swoof: as3 frame scripts', e0 && e0.message ? e0.message : e0);
-          }
-        }
-      } catch (err) {
-        if (typeof console !== 'undefined') console.warn('swoof: document class', sc.name, err && err.message ? err.message : err);
-      }
-    }
-  }
-
-  window.addEventListener("load", function () {
-    loadAssets().then(function () {
-      bindBitmapAssets();
-      timeline.rebuild();
-      // Always boot stopped — frame-0 scripts call play()/stop() as needed.
-      // (Old: playing=!!FRAME_SCRIPTS raced past preloader into buffer_sound.)
-      timeline.playing = false;
-      timeline.enter();
-      bootDocumentClass();
-      timeline.start(); // heartbeat always (sprites animate even when scene is stopped)
-      try { timeline.render(); } catch (_) {}
-    });
-  });
-})();
-`;
-
-  return preamble + asBlock + postamble;
 }
 
 /**

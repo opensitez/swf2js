@@ -34,6 +34,7 @@
  * @property {number[]} paramTypes
  * @property {number} nameIndex
  * @property {number} flags
+ * @property {{valueIndex:number, kind:number}[]} optionalValues
  * @property {AbcMethodBody|null} body
  */
 
@@ -46,6 +47,7 @@
  * @property {number} maxScopeDepth
  * @property {Uint8Array} code
  * @property {AbcException[]} exceptions
+ * @property {AbcTrait[]} traits
  */
 
 /**
@@ -78,8 +80,12 @@
  * @property {number} nameIndex
  * @property {number} kind
  * @property {number} [slotId]
+ * @property {number} [dispId]
  * @property {number} [methodIndex]
  * @property {number} [valueIndex]
+ * @property {number} [valueKind]
+ * @property {number} [typeNameIndex]
+ * @property {number[]} [metadataIndices]
  */
 
 /**
@@ -92,6 +98,7 @@
  * @typedef {Object} AbcFile
  * @property {AbcConstantPool} constantPool
  * @property {AbcMethod[]} methods
+ * @property {{nameIndex:number, entries:number[][]}[]} metadata
  * @property {AbcInstance[]} instances
  * @property {AbcClass[]} classes
  * @property {AbcScript[]} scripts
@@ -113,12 +120,12 @@ export class AbcReader {
 
     const constantPool = this.readConstantPool();
     const methods = this.readMethods(constantPool);
-    this.readMetadata();
+    const metadata = this.readMetadata();
     const { instances, classes } = this.readClassDefs(methods.length);
     const scripts = this.readScripts();
     this.readMethodBodies(methods);
 
-    return { constantPool, methods, instances, classes, scripts };
+    return { constantPool, methods, metadata, instances, classes, scripts };
   }
 
   readConstantPool() {
@@ -171,7 +178,7 @@ export class AbcReader {
         const nsIdx = this.readU30();
         const nameIdx = this.readU30();
         const ns = namespaces[nsIdx];
-        return { kind, localName: strings[nameIdx] ?? '', ns: strings[ns?.nameIndex ?? 0] ?? '' };
+        return { kind, localName: strings[nameIdx] ?? '', ns: strings[ns?.nameIndex ?? 0] ?? '', nsKind: ns?.kind ?? 0, nsIndex: nsIdx };
       }
       case 0x0F: // RTQName
       case 0x10: { // RTQNameA
@@ -184,18 +191,36 @@ export class AbcReader {
       case 0x09: // Multiname
       case 0x0E: { // MultinameA
         const nameIdx = this.readU30();
-        this.readU30(); // nsSetIdx
-        return { kind, localName: strings[nameIdx] ?? '' };
+        const nsSetIdx = this.readU30();
+        const nsSet = (nsSets[nsSetIdx] || []).map((nsIndex) => {
+          const ns = namespaces[nsIndex];
+          return {
+            kind: ns?.kind ?? 0,
+            nsIndex,
+            ns: strings[ns?.nameIndex ?? 0] ?? '',
+          };
+        });
+        return { kind, localName: strings[nameIdx] ?? '', nsSet };
       }
       case 0x1B: // MultinameL
-      case 0x1C: // MultinameLA
-        this.readU30();
-        return { kind, localName: '' };
+      case 0x1C: { // MultinameLA
+        const nsSetIdx = this.readU30();
+        const nsSet = (nsSets[nsSetIdx] || []).map((nsIndex) => {
+          const ns = namespaces[nsIndex];
+          return {
+            kind: ns?.kind ?? 0,
+            nsIndex,
+            ns: strings[ns?.nameIndex ?? 0] ?? '',
+          };
+        });
+        return { kind, localName: '', nsSet };
+      }
       case 0x1D: { // Generic type
-        this.readU30();
+        const typeBaseIndex = this.readU30();
         const count = this.readU30();
-        for (let i = 0; i < count; i++) this.readU30();
-        return { kind, localName: '' };
+        const typeParameterIndices = [];
+        for (let i = 0; i < count; i++) typeParameterIndices.push(this.readU30());
+        return { kind, localName: '', typeBaseIndex, typeParameterIndices };
       }
       default:
         return { kind, localName: '' };
@@ -213,25 +238,30 @@ export class AbcReader {
       for (let p = 0; p < paramCount; p++) paramTypes.push(this.readU30());
       const nameIndex = this.readU30();
       const flags = this.readU8();
+      const optionalValues = [];
       if (flags & 0x08) { // HAS_OPTIONAL
         const optCount = this.readU30();
-        for (let o = 0; o < optCount; o++) { this.readU30(); this.readU8(); }
+        for (let o = 0; o < optCount; o++) optionalValues.push({ valueIndex: this.readU30(), kind: this.readU8() });
       }
       if (flags & 0x80) { // HAS_PARAM_NAMES
         for (let p = 0; p < paramCount; p++) this.readU30();
       }
-      methods.push({ returnType, paramTypes, nameIndex, flags, body: null });
+      methods.push({ returnType, paramTypes, nameIndex, flags, optionalValues, body: null });
     }
     return methods;
   }
 
   readMetadata() {
     const count = this.readU30();
+    const metadata = [];
     for (let i = 0; i < count; i++) {
-      this.readU30(); // nameIndex
+      const nameIndex = this.readU30();
       const itemCount = this.readU30();
-      for (let j = 0; j < itemCount; j++) { this.readU30(); this.readU30(); }
+      const keys = Array.from({ length: itemCount }, () => this.readU30());
+      const entries = keys.map(key => [key, this.readU30()]);
+      metadata.push({ nameIndex, entries });
     }
+    return metadata;
   }
 
   readClassDefs(methodCount) {
@@ -241,13 +271,13 @@ export class AbcReader {
       const nameIndex = this.readU30();
       const superNameIndex = this.readU30();
       const flags = this.readU8();
-      if (flags & 0x08) this.readU30(); // protected ns
+      const protectedNsIndex = flags & 0x08 ? this.readU30() : 0;
       const ifaceCount = this.readU30();
       const interfaces = [];
       for (let j = 0; j < ifaceCount; j++) interfaces.push(this.readU30());
       const iinit = this.readU30();
       const traits = this.readTraits();
-      instances.push({ nameIndex, superNameIndex, flags, interfaces, iinit, traits });
+      instances.push({ nameIndex, superNameIndex, flags, protectedNsIndex, interfaces, iinit, traits });
     }
     const classes = [];
     for (let i = 0; i < count; i++) {
@@ -272,24 +302,24 @@ export class AbcReader {
           trait.slotId = this.readU30();
           trait.typeNameIndex = this.readU30();
           trait.valueIndex = this.readU30();
-          if (trait.valueIndex !== 0) this.readU8(); // value kind
+          if (trait.valueIndex !== 0) trait.valueKind = this.readU8();
           break;
         case 1: case 2: case 3: // Method, Getter, Setter
-          this.readU30(); // dispId
+          trait.dispId = this.readU30();
           trait.methodIndex = this.readU30();
           break;
         case 4: // Class
-          this.readU30(); // slotId
+          trait.slotId = this.readU30();
           trait.classIndex = this.readU30();
           break;
         case 5: // Function
-          this.readU30(); // slotId
+          trait.slotId = this.readU30();
           trait.methodIndex = this.readU30();
           break;
       }
       if (attrs & 0x04) { // ATTR_Metadata
         const metaCount = this.readU30();
-        for (let m = 0; m < metaCount; m++) this.readU30();
+        trait.metadataIndices = Array.from({ length: metaCount }, () => this.readU30());
       }
       traits.push(trait);
     }
@@ -331,7 +361,7 @@ export class AbcReader {
       }
       const traits = this.readTraits();
       if (methodIndex < methods.length) {
-        methods[methodIndex].body = { methodIndex, maxStack, localCount, initScopeDepth, maxScopeDepth, code, exceptions };
+        methods[methodIndex].body = { methodIndex, maxStack, localCount, initScopeDepth, maxScopeDepth, code, exceptions, traits };
       }
     }
   }
@@ -349,9 +379,7 @@ export class AbcReader {
   }
 
   readU32() {
-    const v = (this.data[this.pos] | (this.data[this.pos+1]<<8) | (this.data[this.pos+2]<<16) | (this.data[this.pos+3]<<24)) >>> 0;
-    this.pos += 4;
-    return v;
+    return this.readU30();
   }
 
   readF64() {
@@ -373,19 +401,9 @@ export class AbcReader {
     return result >>> 0;
   }
 
-  /** Variable-length signed 32-bit */
+  /** ABC integers use the same variable-length bits for uint and int. */
   readS32() {
-    let result = 0, shift = 0;
-    while (shift < 35 && this.pos < this.data.length) {
-      const b = this.data[this.pos++];
-      result |= (b & 0x7F) << shift;
-      shift += 7;
-      if (!(b & 0x80)) {
-        if (shift < 32 && (b & 0x40)) result |= -(1 << shift);
-        break;
-      }
-    }
-    return result;
+    return this.readU32() | 0;
   }
 
   readString() {

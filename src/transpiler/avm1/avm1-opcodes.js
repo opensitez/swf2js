@@ -77,6 +77,7 @@ export const OP = {
   InitArray:      0x42,
   InitObject:     0x43,
   TypeOf:         0x44,
+  TargetPath:     0x45,
   InstanceOf:     0x54,
   Cast:           0x2B,
   Implements:     0x2C,

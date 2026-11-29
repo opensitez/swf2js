@@ -2,14 +2,14 @@
  * @fileoverview Pass 2 — rewrite AVM1 JS into cleaner browser-idiomatic form + shape comments.
  */
 
-import { shapeFromProfile, FLASH_PROP_TO_JS } from './avm1-ir.js';
+import { shapeFromProfile, isAvm1DisplayMemberName } from './avm1-ir.js';
 
 /**
  * @param {string} js
  * @param {object} [opts]
  * @param {string} [opts.label]
  * @param {{ props: Set<string>, methods: Set<string>, assigns: Set<string> }} [opts.profile]
- * @returns {{ js: string, shape: import('./avm1-ir.js').ClipShape|null, seedProps: string[] }}
+ * @returns {{ js: string, shape: import('./avm1-ir.js').ClipShape|null }}
  */
 export function rewriteAvm1Js(js, opts = {}) {
   let out = js || '';
@@ -17,22 +17,18 @@ export function rewriteAvm1Js(js, opts = {}) {
   // Collapse dead temps
   out = out.replace(/var (_t\d+) = ([^;]+);\n(\s*)\1;/g, '$3$2;');
 
-  // Safety: no leftover Flash-flavored identifiers
-  out = out.replace(/\b_this\./g, 'this.');
-  out = out.replace(/\b_this\b/g, 'this');
-  out = out.replace(/\b_root\b/g, 'root');
-  out = out.replace(/\b_global\b/g, 'globals');
-  out = out.replace(/\b_parent\b/g, 'parent');
+  // Pass 1 already resolves scope aliases. A generated binding such as
+  // `_this` may be a local, and quoted AVM1 names need their original spelling.
   out = out.replace(/\barguments\.([a-zA-Z_$][\w$]*)/g, 'root.$1');
 
   // _callMethod → direct calls (balanced [args] parsing — never slice on first `]`)
   out = rewriteCallMethods(out);
 
-  // Unfold _member(base, "prop") → base.prop (map Flash prop names)
+  // Keep Flash display names and their script-visible aliases distinct.
   for (let i = 0; i < 12; i++) {
     const next = out.replace(
-      /_member\(((?:this|root|_r\d+)(?:\.[a-zA-Z_$][\w$]*)*), "([a-zA-Z_$][\w$]*)"\)/g,
-      (_, base, prop) => `${base}.${FLASH_PROP_TO_JS[prop] || prop}`
+      /_member\((this|root), "([a-zA-Z_$][\w$]*)"\)/g,
+      (match, base, prop) => isAvm1DisplayMemberName(prop) ? match : `${base}.${prop}`
     );
     if (next === out) break;
     out = next;
@@ -41,14 +37,8 @@ export function rewriteAvm1Js(js, opts = {}) {
   // _setMember(base, "prop", val) → base.prop = val
   out = rewriteSetMembers(out);
 
-  // Leftover Flash property access: this._x → this.x
-  for (const [flash, jsName] of Object.entries(FLASH_PROP_TO_JS)) {
-    const re = new RegExp(`\\.${flash.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'g');
-    out = out.replace(re, `.${jsName}`);
-  }
-
   // Number(x) around literals
-  out = out.replace(/Number\((-?\d+(?:\.\d+)?)\)/g, '$1');
+  out = out.replace(/(?<![\w$.])Number\((-?\d+(?:\.\d+)?)\)/g, '$1');
 
   // Empty inverted ifs from branch polarity quirks
   out = out.replace(/if\s*\(\s*!\s*\(\s*!([^)]+)\)\s*\)\s*\{\s*\}\s*else\s*\{/g, 'if (!($1)) {');
@@ -60,7 +50,6 @@ export function rewriteAvm1Js(js, opts = {}) {
   out = out.replace(/\n{3,}/g, '\n\n');
 
   const shape = opts.profile ? shapeFromProfile(opts.label || 'clip', opts.profile) : null;
-  const seedProps = shape ? [...new Set([...shape.props, ...shape.methods])] : [];
 
   let header = '';
   if (shape) {
@@ -72,7 +61,7 @@ export function rewriteAvm1Js(js, opts = {}) {
     header += ' */\n';
   }
 
-  return { js: header + out, shape, seedProps };
+  return { js: header + out, shape };
 }
 
 /**
@@ -186,7 +175,7 @@ function rewriteCallMethods(src) {
 }
 
 /**
- * Rewrite `_setMember(base, "prop", value)` → `base.prop = value` when base is a known clip chain.
+ * Use direct assignment only when the base is the current receiver or the root.
  * @param {string} src
  * @returns {string}
  */
@@ -222,13 +211,20 @@ function rewriteSetMembers(src) {
       try { prop = JSON.parse(propExpr); } catch (_) { /* retain helper call */ }
     }
     const valStart = skipWhitespace(src, propEnd + 1);
-    const close = findTopLevelDelimiter(src, valStart, [')']);
+    const valEnd = findTopLevelDelimiter(src, valStart, [',', ')']);
+    const hasScope = src[valEnd] === ',';
+    const close = hasScope ? findTopLevelDelimiter(src, valEnd + 1, [')']) : valEnd;
     if (close < 0) {
       out += src.slice(start, start + prefix.length);
       i = start + prefix.length;
       continue;
     }
-    const val = src.slice(valStart, close).trim();
+    const val = src.slice(valStart, valEnd).trim();
+    if (hasScope) {
+      out += src.slice(start, close + 1);
+      i = close + 1;
+      continue;
+    }
     if (typeof prop !== 'string') {
       // Preserve the dynamic key while passing AVM1's current clip as the
       // fallback target for the empty path.
@@ -239,9 +235,8 @@ function rewriteSetMembers(src) {
     let afterCall = close + 1;
     if (src[afterCall] === ';') afterCall++;
 
-    const jsProp = FLASH_PROP_TO_JS[prop] || prop;
-    if (/^(?:this|root|_r\d+)(?:\.[a-zA-Z_$][\w$]*)*$/.test(base) && /^[a-zA-Z_$][\w$]*$/.test(jsProp)) {
-      out += `${base}.${jsProp} = ${val};`;
+    if ((base === 'this' || base === 'root') && !isAvm1DisplayMemberName(prop) && /^[a-zA-Z_$][\w$]*$/.test(prop)) {
+      out += `${base}.${prop} = ${val};`;
     } else {
       out += `_setMember(${base}, ${JSON.stringify(prop)}, ${val}, this);`;
     }
