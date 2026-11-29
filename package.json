@@ -1,6 +1,6 @@
 {
   "name": "swf2js",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "SWF-to-browser transpiler — converts compiled .swf files to self-contained HTML/JS bundles",
   "license": "SEE LICENSE IN LICENSE-GPL",
   "type": "module",
@@ -13,7 +13,6 @@
     "test:integration": "vitest --run --config vitest.integration.config.js"
   },
   "devDependencies": {
-    "acorn": "^8.0.0",
     "fast-check": "^3.0.0",
     "vitest": "^2.0.0"
   },
@@ -21,6 +20,7 @@
     "node": ">=20.0.0"
   },
   "dependencies": {
+    "acorn": "^8.19.0",
     "lzma-js": "^1.0.1"
   }
 }
