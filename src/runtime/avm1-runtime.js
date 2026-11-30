@@ -3736,7 +3736,7 @@ function _mcCreateTextField(name, depth, x, y, width, height) {
   field.y = +y || 0;
   field.width = Math.max(0, +width || 0);
   field.height = Math.max(0, +height || 0);
-  __swoof_swflib.bindAvm1TextFieldSize?.(field);
+  __swoof_swflib.bindTextFieldSize?.(field);
   __swoof_swflib.bindAvm1TextFieldScroll?.(field, invokeAvm1TextFieldListener);
   field.defaultTextFormat.font = 'Times New Roman';
   field._swoofAvm1TextField = true;
@@ -4046,7 +4046,7 @@ function _ensureNamedClip(name, characterId, owner, newPlacement) {
       field.width = info.bounds.w;
       field.height = info.bounds.h;
     }
-    __swoof_swflib.bindAvm1TextFieldSize?.(field);
+    __swoof_swflib.bindTextFieldSize?.(field);
     __swoof_swflib.bindAvm1TextFieldScroll?.(field, invokeAvm1TextFieldListener);
     __swoof_swflib.applyCsmTextSettings?.(field, info.csmTextSettings);
     var format = field.defaultTextFormat;

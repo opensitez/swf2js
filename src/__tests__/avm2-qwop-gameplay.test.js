@@ -78,7 +78,7 @@ it('starts QWOP from empty Stage space and advances physics with keyboard input'
     timeline.tick();
     const point = { x: 522, y: 2 };
     expect(timeline.pickAuthoredPointer(point.x, point.y, false)).toBeFalsy();
-    expect(sandbox.__swoof_swflib.canvasPointerTargetAt(point.x, point.y)).toBeFalsy();
+    expect(sandbox.__swoof_swflib.canvasProgrammaticPointerAt(point.x, point.y)).toBeFalsy();
     const clickTargets = [];
     main.stage.addEventListener('click', event => clickTargets.push(event.target));
     for (const [type, buttons] of [['pointerdown', 1], ['pointerup', 0]]) {

@@ -799,8 +799,8 @@ describe('AS3 SimpleButton pointer input', () => {
       const { MouseEvent, MovieClip } = builtins;
       const authored = stage.addChild(new MovieClip());
       authored.name = 'authored';
-      runtime.setCanvasHoverRouting(target => target === authored);
-      runtime.setCanvasTouchRouting((x, y, touch) => !touch && x >= 30 && x < 60 ? { target: authored } : null);
+      runtime.setCanvasAuthoredTarget(target => target === authored);
+      runtime.setCanvasAuthoredTouchPick((x, y, touch) => !touch && x >= 30 && x < 60 ? { target: authored } : null);
       const seen = [];
       for (const type of [MouseEvent.RIGHT_MOUSE_DOWN, MouseEvent.RIGHT_MOUSE_UP, MouseEvent.RIGHT_CLICK]) {
         stage.addEventListener(type, e => seen.push([e.type, e.target === stage ? 'stage' : e.target.name]));
@@ -906,8 +906,8 @@ describe('AS3 SimpleButton pointer input', () => {
       Object.assign(authored, { x: 4, y: 8 });
       authored.name = 'authored';
       button.name = 'programmatic';
-      runtime.setCanvasHoverRouting(target => target === authored);
-      runtime.setCanvasTouchRouting((x, y, touch) => !touch && x < 30 ? { target: authored } : null);
+      runtime.setCanvasAuthoredTarget(target => target === authored);
+      runtime.setCanvasAuthoredTouchPick((x, y, touch) => !touch && x < 30 ? { target: authored } : null);
       const hits = [];
       const record = e => hits.push([e.target.name, e.currentTarget === stage ? 'stage' : e.currentTarget.name,
         e.localX, e.localY, e.delta]);

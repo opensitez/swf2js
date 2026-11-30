@@ -1,26 +1,13 @@
-import { readFileSync } from 'fs';
-import { dirname, join } from 'path';
-import { fileURLToPath } from 'url';
 import { describe, expect, it } from 'vitest';
 import { SWFLIB_BASE_SOURCE } from '../runtime/index.js';
-import { SWFLIB_PARTS, assembleSwflibSource } from '../runtime/swflib/assemble.js';
-
-const dir = dirname(fileURLToPath(import.meta.url));
+import { assembleSwflibSource } from '../runtime/swflib/assemble.js';
 
 describe('swflib assembly', () => {
-  it('concatenates the slices in order into one player script', () => {
+  it('bundles the player modules into one classic script', () => {
     const assembled = assembleSwflibSource();
     expect(assembled.trim()).toBe(SWFLIB_BASE_SOURCE);
-    expect(assembled.startsWith('/**')).toBe(true);
-    expect(assembled.trimEnd().endsWith('})(typeof globalThis !== \'undefined\' ? globalThis : (typeof window !== \'undefined\' ? window : this));')).toBe(true);
-
-    let cursor = 0;
-    for (const name of SWFLIB_PARTS) {
-      const part = readFileSync(join(dir, '../runtime/swflib', name), 'utf8').replace(/\n$/, '');
-      const at = assembled.indexOf(part, cursor);
-      expect(at, name).toBeGreaterThanOrEqual(cursor);
-      cursor = at + part.length;
-    }
+    expect(assembled).toContain('__swoof_swflib');
+    expect(assembled).not.toMatch(/^import /m);
   });
 
   it('installs the same player entry point', () => {

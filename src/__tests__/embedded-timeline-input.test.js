@@ -99,13 +99,13 @@ describe('embedded timeline input', () => {
     // A live change suppresses descendant hits before another render pulse.
     click(220, 265);
     expect(events).toHaveLength(1);
-    expect(runtime.canvasPointerTargetAt(220, 265)).not.toBe(blocker);
+    expect(runtime.canvasProgrammaticPointerAt(220, 265)).not.toBe(blocker);
 
     clip.tutorial.mouseChildren = true;
     blocker.removeEventListener('click', onClick);
     blocker.addEventListener('mouseWheel', event => events.push(event));
     runtime.renderDisplayTree(ctx, host);
-    expect(runtime.canvasPointerTargetAt(220, 265)).not.toBe(blocker);
+    expect(runtime.canvasProgrammaticPointerAt(220, 265)).not.toBe(blocker);
     for (const listener of canvasListeners.wheel || []) {
       listener({ clientX: 220, clientY: 265, deltaMode: 1, deltaY: -2, preventDefault() {} });
     }
@@ -114,7 +114,7 @@ describe('embedded timeline input', () => {
     expect(events[1].localX).toBeCloseTo(360);
     expect(events[1].localY).toBeCloseTo(240);
     host.removeChild(clip);
-    expect(runtime.canvasPointerTargetAt(220, 265)).toBeNull();
+    expect(runtime.canvasProgrammaticPointerAt(220, 265)).toBeNull();
   });
 
   it('picks transformed authored mouse and touch targets and cancels capture on unload', async () => {
@@ -181,7 +181,7 @@ describe('embedded timeline input', () => {
     const recordWheel = event => wheelEvents.push(event);
     inner.addEventListener('mouseWheel', recordWheel);
     main._swoofTimeline.render();
-    expect(runtime.canvasPointerTargetAt(58, 98)).toBeNull();
+    expect(runtime.canvasProgrammaticPointerAt(58, 98)).toBeNull();
     for (const listener of canvasHandlers.wheel || []) {
       listener({ clientX: 58, clientY: 98, deltaMode: 1, deltaY: 2, preventDefault() {} });
     }
@@ -226,10 +226,10 @@ describe('embedded timeline input', () => {
     scripted.width = scripted.height = 10;
     main.outer.addChildAt(scripted, 0);
     main._swoofTimeline.render();
-    expect(runtime.canvasPointerTargetAt(58, 98)).toBe(inner);
+    expect(runtime.canvasProgrammaticPointerAt(58, 98)).toBe(inner);
     main.outer.setChildIndex(scripted, 1);
     main._swoofTimeline.render();
-    expect(runtime.canvasPointerTargetAt(58, 98)).toBe(scripted);
+    expect(runtime.canvasProgrammaticPointerAt(58, 98)).toBe(scripted);
     main.outer.removeChild(scripted);
     main._swoofTimeline.render();
 

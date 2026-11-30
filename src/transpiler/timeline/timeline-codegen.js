@@ -3155,12 +3155,12 @@ function timelineEngineBody(bridge) {
         }
       };
     }
-    if (runtime && runtime.setCanvasHoverRouting) {
-      runtime.setCanvasHoverRouting(function (clip) {
+    if (runtime && runtime.setCanvasAuthoredTarget) {
+      runtime.setCanvasAuthoredTarget(function (clip) {
         return _overlayItems.some(function (item) { return item.kind === 'button' && !item.nonPrimary && item.clip === clip; });
       });
     }
-    runtime?.setCanvasTouchRouting?.(function (x, y, touch = true, secondary) {
+    runtime?.setCanvasAuthoredTouchPick?.(function (x, y, touch = true, secondary) {
       var hit = buttonAt(x, y, touch, null, secondary);
       return hit && { target: hit.clip, local: authoredPointerLocal(hit.clip, hit.matrix, { x: x, y: y }) };
     });
@@ -3169,8 +3169,8 @@ function timelineEngineBody(bridge) {
       return runtime.timelineAuthoredAbove?.(authored, candidate, timeline);
     });
     function programmaticTargetAt(point) {
-      if (!runtime?.canvasPointerTargetAt || !timelineViewportContains(point.x, point.y)) return null;
-      return runtime.canvasPointerTargetAt(point.x, point.y);
+      if (!runtime?.canvasProgrammaticPointerAt || !timelineViewportContains(point.x, point.y)) return null;
+      return runtime.canvasProgrammaticPointerAt(point.x, point.y);
     }
     function authoredButtonAt(point) {
       return programmaticTargetAt(point) ? null : buttonAt(point.x, point.y);

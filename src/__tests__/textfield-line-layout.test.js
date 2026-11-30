@@ -189,8 +189,8 @@ describe('TextField line layout', () => {
     runtime.renderDisplayTree(draw, field);
     expect(draw.draws).toContainEqual({ text: 'AB', x: 20, y: 30 });
     expect(draw.draws).toContainEqual({ text: 'CD', x: 5, y: 40 });
-    expect(runtime.hitTestTextLink(field, 6, 42)?.region.href).toBe('event:select');
-    expect(runtime.hitTestTextLink(field, 36, 42)).toBeNull();
+    expect(runtime.topmostTextLinkAt(field, 6, 42)?.region.href).toBe('event:select');
+    expect(runtime.topmostTextLinkAt(field, 36, 42)).toBeNull();
   });
 
   it('lays out masked password glyphs while preserving source text and indices', () => {
@@ -211,7 +211,7 @@ describe('TextField line layout', () => {
     const draw = context();
     runtime.renderDisplayTree(draw, field);
     expect(draw.draws).toEqual([{ text: '***', x: 0, y: 0 }, { text: '*', x: 0, y: 10 }]);
-    expect(runtime.hitTestTextLink(field, 1, 1)).toBeNull();
+    expect(runtime.topmostTextLinkAt(field, 1, 1)).toBeNull();
   });
 
   it('applies nested HTML textformat margins, indentation, and leading in twips', () => {

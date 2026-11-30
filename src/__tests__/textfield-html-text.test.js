@@ -293,7 +293,7 @@ describe('TextField.htmlText subset', () => {
     const here = ctx.draws.find((draw) => draw.text === 'here');
     expect(here.fillStyle).toBe('#0000ee');
     expect(field._swoofLinkRegions).toHaveLength(1);
-    const hit = runtime.hitTestTextLink(field, 10 + here.x + 4, 20 + here.y + 4);
+    const hit = runtime.topmostTextLinkAt(field, 10 + here.x + 4, 20 + here.y + 4);
     expect(hit.region).toMatchObject({ href: 'event:selectCard', target: '_self' });
     expect(runtime.activateTextLink(hit)).toBe(true);
     expect(links).toEqual(['selectCard']);
@@ -309,7 +309,7 @@ describe('TextField.htmlText subset', () => {
       field.height = 30;
       field.htmlText = '<a href="https://example.test/help" target="docs">help</a>';
       runtime.renderDisplayTree(makeContext(), field);
-      const hit = runtime.hitTestTextLink(field, 8, 4);
+      const hit = runtime.topmostTextLinkAt(field, 8, 4);
       expect(hit.region.href).toBe('https://example.test/help');
       runtime.activateTextLink(hit);
       expect(opened).toHaveBeenCalledWith('https://example.test/help', 'docs');
