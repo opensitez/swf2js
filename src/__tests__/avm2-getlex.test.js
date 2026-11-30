@@ -91,6 +91,26 @@ describe('AVM2 getlex', () => {
     }
   });
 
+  it('redirects a leftover flash package name to the swoof class', () => {
+    const helpers = new Function(`
+      function GlowFilter() {}
+      var __swoof_swflib = { builtins: { GlowFilter }, packages: { filters: { GlowFilter } } };
+      ${AVM2_RUNTIME_STUB}
+      return { classes: _classes, getlex: _getlex, read: _avm2GetProperty, findProp: _findProp, pkg: _swoofPackage, GlowFilter };
+    `)();
+    const GlowFilter = helpers.GlowFilter;
+    const missed = {};
+    expect(helpers.classes['flash.filters.GlowFilter']).toBe(GlowFilter);
+    expect(helpers.classes['swoof.filters.GlowFilter']).toBe(GlowFilter);
+    expect(helpers.classes['flash.filters::GlowFilter']).toBe(GlowFilter);
+    expect(helpers.getlex('flash.filters.GlowFilter')).toBe(GlowFilter);
+    expect(helpers.findProp('flash.filters.GlowFilter', null, [], true, false)['flash.filters.GlowFilter']).toBe(GlowFilter);
+    expect(helpers.read(missed, 'flash.filters.GlowFilter')).toBe(GlowFilter);
+    expect(helpers.pkg(function () { return undefined; }, function () { return helpers.getlex('flash.filters.GlowFilter'); })).toBe(GlowFilter);
+    expect(helpers.pkg(function () { throw new TypeError('missing'); }, function () { return GlowFilter; })).toBe(GlowFilter);
+    expect(helpers.pkg(function () { return GlowFilter; }, function () { throw new Error('unused'); })).toBe(GlowFilter);
+  });
+
   it('resolves qualified Flash built-ins through strict findprop before package getlex', () => {
     const helpers = new Function(`
       var EventDispatcher = function EventDispatcher() {};

@@ -4,47 +4,50 @@ import { Matrix3D, Point } from './geom.js';
 import { StageClass, stageSingleton } from './stage.js';
 import { stageRef } from './stage-ref.js';
 
-export function PerspectiveProjection() {
-  this._fieldOfView = 55;
-  this._focalLength = 1;
-  this.projectionCenter = new Point((stageSingleton.stageWidth || 0) / 2, (stageSingleton.stageHeight || 0) / 2);
-  this._updateFocalLength();
-}
-PerspectiveProjection.prototype._updateFocalLength = function () {
-  var width = +(this._defaultStage || stageSingleton).stageWidth || 0;
-  var halfAngle = Math.max(0.001, Math.min(179.999, +this._fieldOfView || 55)) * Math.PI / 360;
-  this._focalLength = width > 0 ? (width / 2) / Math.tan(halfAngle) : 1;
-};
-Object.defineProperty(PerspectiveProjection.prototype, 'fieldOfView', {
-  get: function () { return this._fieldOfView; },
-  set: function (value) {
+export class PerspectiveProjection {
+  constructor() {
+    this._fieldOfView = 55;
+    this._focalLength = 1;
+    this.projectionCenter = new Point((stageSingleton.stageWidth || 0) / 2, (stageSingleton.stageHeight || 0) / 2);
+    this._updateFocalLength();
+  }
+
+  _updateFocalLength() {
+    var width = +(this._defaultStage || stageSingleton).stageWidth || 0;
+    var halfAngle = Math.max(0.001, Math.min(179.999, +this._fieldOfView || 55)) * Math.PI / 360;
+    this._focalLength = width > 0 ? (width / 2) / Math.tan(halfAngle) : 1;
+  }
+
+  get fieldOfView() { return this._fieldOfView; }
+  set fieldOfView(value) {
     this._fieldOfView = Math.max(0.001, Math.min(179.999, +value || 55));
     this._manualFocalLength = false;
     this._updateFocalLength();
-  },
-});
-Object.defineProperty(PerspectiveProjection.prototype, 'focalLength', {
-  get: function () { return this._focalLength; },
-  set: function (value) {
+  }
+
+  get focalLength() { return this._focalLength; }
+  set focalLength(value) {
     this._focalLength = Math.max(0.001, +value || 1);
     this._manualFocalLength = true;
-  },
-});
-PerspectiveProjection.prototype.clone = function () {
-  var copy = new PerspectiveProjection();
-  copy.fieldOfView = this.fieldOfView;
-  copy.focalLength = this.focalLength;
-  copy.projectionCenter = this.projectionCenter ? this.projectionCenter.clone() : null;
-  return copy;
-};
-PerspectiveProjection.prototype.toMatrix3D = function () { return this.toMatrix3DToOutput(); };
-PerspectiveProjection.prototype.toMatrix3DToOutput = function (output) {
-  if (output != null && !(output instanceof Matrix3D)) throw new TypeError('Expected a Matrix3D output');
-  if (!output) output = new Matrix3D();
-  var f = this.focalLength, center = this.projectionCenter;
-  output.rawData = [f, 0, 0, 0, 0, f, 0, 0, center?.x || 0, center?.y || 0, 1, 1, 0, 0, 0, f];
-  return output;
-};
+  }
+
+  clone() {
+    var copy = new PerspectiveProjection();
+    copy.fieldOfView = this.fieldOfView;
+    copy.focalLength = this.focalLength;
+    copy.projectionCenter = this.projectionCenter ? this.projectionCenter.clone() : null;
+    return copy;
+  }
+
+  toMatrix3D() { return this.toMatrix3DToOutput(); }
+  toMatrix3DToOutput(output) {
+    if (output != null && !(output instanceof Matrix3D)) throw new TypeError('Expected a Matrix3D output');
+    if (!output) output = new Matrix3D();
+    var f = this.focalLength, center = this.projectionCenter;
+    output.rawData = [f, 0, 0, 0, 0, f, 0, 0, center?.x || 0, center?.y || 0, 1, 1, 0, 0, 0, f];
+    return output;
+  }
+}
 export var defaultPerspectiveByRoot = new WeakMap();
 export function defaultPerspectiveProjection(owner) {
   if (!owner || owner._rootOverride !== owner) return null;

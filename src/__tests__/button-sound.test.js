@@ -71,7 +71,7 @@ describe('DefineButtonSound', () => {
 
   it('attaches the authored Impossible Quiz sound to its button definition', async () => {
     const diagnostics = new DiagnosticsCollector();
-    const { doc } = await parse(readFileSync('Swf/dagobah_The_Impossible_Quiz.swf'), diagnostics);
+    const { doc } = await parse(readFileSync('archive/Swf/dagobah_The_Impossible_Quiz.swf'), diagnostics);
     const { tags, symbolTable } = decode(doc, diagnostics);
     const symbols = new SymbolTable();
     symbols.set(937, symbolTable.get(937));

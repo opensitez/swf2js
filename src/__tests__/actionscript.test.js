@@ -235,7 +235,7 @@ describe('AVM2 transpiler', () => {
   });
 
   it('transpiles raze-2.swf AVM2 without timeout and produces valid ES2020', async () => {
-    const bytes = new Uint8Array(readFileSync('Swf/raze-2.swf'));
+    const bytes = new Uint8Array(readFileSync('archive/Swf/raze-2.swf'));
     const diag = new DiagnosticsCollector();
     const { doc } = await parse(bytes, diag);
     const { tags } = decode(doc, diag);
@@ -322,6 +322,39 @@ describe('AVM1 transpiler', () => {
     expect(() => acorn.parse(`function f(){ ${preamble.join('\n')} ${aliases.get(1)} = 0; }`, { ecmaVersion: 2020 })).not.toThrow();
   });
 
+  it('preloads arguments with callee for mx.utils.Delegate-style bindings', () => {
+    expect(buildPreloadAliases(DF2.PRELOAD_ARGUMENTS).get(1))
+      .toBe('_avm1PreloadArguments(arguments, _avm1Function)');
+    // PreloadThis then arguments → regs 1, 2
+    expect(buildPreloadAliases(DF2.PRELOAD_THIS | DF2.PRELOAD_ARGUMENTS).get(2))
+      .toBe('_avm1PreloadArguments(arguments, _avm1Function)');
+
+    // DefineFunction2 anon, 0 params, regCount=2, flags=PreloadArguments (0x04)
+    // body: Push register 1; GetMember "callee"; Return
+    const body = [
+      0x96, 0x02, 0x00, 0x04, 0x01, // Push register 1
+      0x96, 0x08, 0x00, 0x00, 0x63, 0x61, 0x6c, 0x6c, 0x65, 0x65, 0x00, // Push "callee"
+      0x4E, // GetMember
+      0x3E, // Return
+    ];
+    const header = [
+      0x00, 0x00, 0x00, 0x02, 0x04, 0x00,
+      body.length & 0xff, (body.length >> 8) & 0xff,
+    ];
+    const bytecode = new Uint8Array([
+      0x96, 0x03, 0x00, 0x00, 0x66, 0x00, // Push "f"
+      0x8E, header.length & 0xff, (header.length >> 8) & 0xff,
+      ...header,
+      ...body,
+      0x1D, // SetVariable
+      0x00,
+    ]);
+    const js = transpileAvm1(bytecode, new DiagnosticsCollector());
+    expect(js).toContain('_avm1PreloadArguments(arguments, _avm1Function)');
+    expect(js).toContain('var _avm1Function =');
+    expect(js).not.toContain('Array.prototype.slice.call(arguments)');
+  });
+
   it('nests DefineFunction2 body inside the function (not in parent)', () => {
     // Push "f";
     // DefineFunction2 anon, 0 params, regCount=2, flags=PreloadThis (0x01),
@@ -358,7 +391,7 @@ describe('AVM1 transpiler', () => {
   });
 
   it('transpiles age-of-war.swf AVM1 scripts cleanly with idiomatic this', async () => {
-    const bytes = new Uint8Array(readFileSync('Swf/age-of-war.swf'));
+    const bytes = new Uint8Array(readFileSync('archive/Swf/age-of-war.swf'));
     const diag = new DiagnosticsCollector();
     const { doc } = await parse(bytes, diag);
     const { tags } = decode(doc, diag);

@@ -63,7 +63,7 @@ function mountExport(bundle, omit, globals = {}, failedScript) {
   };
   sandbox.window = sandbox;
   const context = createContext(sandbox);
-  for (const file of ['swflib.js', 'timeline-data.js', ...(!omit ? ['binary-data.js'] : []), 'bundle.js']) {
+  for (const file of ['swoof.js', 'timeline-data.js', ...(!omit ? ['binary-data.js'] : []), 'bundle.js']) {
     runInContext(readFileSync(join(bundle, file), 'utf8'), context);
   }
   return { context, requests, href, sandbox, outlinedRects, rotations };

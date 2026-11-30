@@ -91,10 +91,19 @@ describe('browser Stage activation', () => {
     };
     sandbox.window = sandbox;
     runInNewContext(SWFLIB_SOURCE, sandbox);
-    const { stage, builtins: { Event, TextField } } = sandbox.__swoof_swflib;
+    const { stage, builtins: { Event, EventDispatcher, TextField, Sprite } } = sandbox.__swoof_swflib;
     const seen = [];
     for (const type of [Event.ACTIVATE, Event.DEACTIVATE]) {
       stage.addEventListener(type, e => seen.push([e.type, e.target === stage, e.bubbles, e.cancelable]));
+    }
+    const listener = stage.addChild(new Sprite());
+    const offstage = new Sprite();
+    const plain = new EventDispatcher();
+    const broadcast = [];
+    for (const type of [Event.ACTIVATE, Event.DEACTIVATE]) {
+      listener.addEventListener(type, e => broadcast.push(['on', e.type, e.target === listener, e.bubbles]));
+      offstage.addEventListener(type, e => broadcast.push(['off', e.type, e.target === offstage, e.bubbles]));
+      plain.addEventListener(type, e => broadcast.push(['plain', e.type, e.target === plain, e.bubbles]));
     }
     const windowEvent = (type, target = sandbox) => {
       for (const { listener, capture } of windowListeners[type] ?? []) {
@@ -111,11 +120,16 @@ describe('browser Stage activation', () => {
     windowEvent('focus', { tagName: 'INPUT' });
     windowEvent('focus');
     expect(seen).toEqual([]);
+    expect(broadcast).toEqual([]);
 
     setHidden(true);
     windowEvent('blur');
     windowEvent('focus');
     expect(seen).toEqual([['deactivate', true, false, false]]);
+    expect(broadcast).toEqual([
+      ['on', 'deactivate', true, false], ['off', 'deactivate', true, false],
+      ['plain', 'deactivate', true, false],
+    ]);
     setHidden(false);
     windowEvent('blur');
     windowEvent('blur');
@@ -123,6 +137,16 @@ describe('browser Stage activation', () => {
     expect(seen).toEqual([
       ['deactivate', true, false, false], ['activate', true, false, false],
       ['deactivate', true, false, false], ['activate', true, false, false],
+    ]);
+    expect(broadcast).toEqual([
+      ['on', 'deactivate', true, false], ['off', 'deactivate', true, false],
+      ['plain', 'deactivate', true, false],
+      ['on', 'activate', true, false], ['off', 'activate', true, false],
+      ['plain', 'activate', true, false],
+      ['on', 'deactivate', true, false], ['off', 'deactivate', true, false],
+      ['plain', 'deactivate', true, false],
+      ['on', 'activate', true, false], ['off', 'activate', true, false],
+      ['plain', 'activate', true, false],
     ]);
     expect(stage.focus).toBe(field);
   });
@@ -132,14 +156,28 @@ describe('Stage render invalidation', () => {
   it('coalesces requests into a Stage render event before the next actual root paint', () => {
     const engine = generateTimelineEngine({ frames: [{ places: [] }], characters: {} }, { frameCount: 1 });
     const sandbox = { ctx: null, FRAME_RATE: 24, STAGE_WIDTH: 20, STAGE_HEIGHT: 10, BACKGROUND: '#000', loaded: {} };
-    const { stage, timeline, Event } = runInNewContext(`${SWFLIB_SOURCE}\n${engine}\n({
-      stage: __swoof_swflib.stage, timeline, Event: __swoof_swflib.builtins.Event
+    const { stage, timeline, Event, EventDispatcher, Sprite } = runInNewContext(`${SWFLIB_SOURCE}\n${engine}\n({
+      stage: __swoof_swflib.stage, timeline, Event: __swoof_swflib.builtins.Event,
+      EventDispatcher: __swoof_swflib.builtins.EventDispatcher,
+      Sprite: __swoof_swflib.builtins.Sprite
     });`, sandbox);
     const visits = [];
     const paint = () => visits.push(['paint']);
     stage.addEventListener(Event.RENDER, event => {
       visits.push([event.type, event.target === stage, event.bubbles, event.cancelable]);
       if (visits.length === 1) stage.invalidate();
+    });
+    const onStage = stage.addChild(new Sprite());
+    const offStage = new Sprite();
+    const plain = new EventDispatcher();
+    onStage.addEventListener(Event.RENDER, event => {
+      visits.push(['on', event.target === onStage, event.bubbles]);
+    });
+    offStage.addEventListener(Event.RENDER, event => {
+      visits.push(['off', event.target === offStage, event.bubbles]);
+    });
+    plain.addEventListener(Event.RENDER, event => {
+      visits.push(['plain', event.target === plain, event.bubbles]);
     });
 
     stage.invalidate();
@@ -151,8 +189,8 @@ describe('Stage render invalidation', () => {
     timeline.render();
     timeline.render();
     expect(visits).toEqual([
-      ['render', true, false, false], ['paint'],
-      ['render', true, false, false], ['paint'], ['paint'],
+      ['render', true, false, false], ['on', true, false], ['off', true, false], ['plain', true, false], ['paint'],
+      ['render', true, false, false], ['on', true, false], ['off', true, false], ['plain', true, false], ['paint'], ['paint'],
     ]);
   });
 });
@@ -330,12 +368,12 @@ describe('browser keyboard input', () => {
     holder.gotoAndStop(2);
     const replacement = holder.control;
     expect(replacement).not.toBe(old);
-    expect(order).toEqual(['removed', 'removedFromStage', 'focusOut']);
+    expect(order).toEqual(['removed', 'focusOut', 'removedFromStage']);
     expect(stage.focus).toBeNull();
 
     stage.focus = replacement;
     result.timeline.gotoAndStop(2);
-    expect(order).toEqual(['removed', 'removedFromStage', 'focusOut', 'focusOut']);
+    expect(order).toEqual(['removed', 'focusOut', 'removedFromStage', 'focusOut']);
     expect(stage.focus).toBeNull();
     expect(replacement.stage).toBeNull();
   });
@@ -546,6 +584,58 @@ describe('browser keyboard input', () => {
     }
   });
 
+  it('paints a yellow keyboard focus rect unless focusRect or stageFocusRect disables it', () => {
+    const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    globalThis.window = { addEventListener() {} };
+    try {
+      const runtime = new Function(`${SWFLIB_SOURCE}\nreturn __swoof_swflib;`)();
+      const { stage, builtins, renderDisplayTree } = runtime;
+      const button = stage.addChild(new builtins.SimpleButton());
+      button.width = 40;
+      button.height = 20;
+      button.x = 8;
+      button.y = 12;
+      stage.focus = button;
+      const strokes = [];
+      const ctx = new Proxy({
+        canvas: { width: 100, height: 100 },
+        globalAlpha: 1,
+        strokeRect(x, y, w, h) { strokes.push([x, y, w, h]); },
+      }, {
+        get(target, key) {
+          if (key in target) return target[key];
+          if (key === 'strokeStyle' || key === 'lineWidth' || key === 'fillStyle') return '';
+          return () => {};
+        },
+        set(target, key, value) {
+          target[key] = value;
+          return true;
+        },
+      });
+
+      renderDisplayTree(ctx, stage);
+      expect(strokes).toEqual([[8, 12, 40, 20]]);
+
+      strokes.length = 0;
+      button.focusRect = false;
+      renderDisplayTree(ctx, stage);
+      expect(strokes).toEqual([]);
+
+      button.focusRect = null;
+      stage.stageFocusRect = false;
+      renderDisplayTree(ctx, stage);
+      expect(strokes).toEqual([]);
+
+      stage.stageFocusRect = true;
+      button.focusRect = true;
+      renderDisplayTree(ctx, stage);
+      expect(strokes).toEqual([[8, 12, 40, 20]]);
+    } finally {
+      if (previousWindow) Object.defineProperty(globalThis, 'window', previousWindow);
+      else delete globalThis.window;
+    }
+  });
+
   it('routes key events through Stage.focus, advances tab focus, and activates buttons', () => {
     const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
     const listeners = Object.create(null);
@@ -569,6 +659,13 @@ describe('browser keyboard input', () => {
 
       listeners.keydown[0]({ keyCode: 65, key: 'A', preventDefault() {} });
       expect(keyTargets).toEqual([first, first]);
+
+      keyTargets.length = 0;
+      first.mouseEnabled = false;
+      listeners.keydown[0]({ keyCode: 66, key: 'B', preventDefault() {} });
+      expect(stage.focus).toBe(first);
+      expect(keyTargets).toEqual([stage]);
+      first.mouseEnabled = true;
 
       let prevented = false;
       listeners.keydown[0]({ keyCode: 9, key: 'Tab', preventDefault() { prevented = true; } });

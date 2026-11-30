@@ -1,6 +1,7 @@
 import { cssColor } from './display.js';
 import { Event, TextFieldType } from './events.js';
 import { TextField, commitAvm1TextFieldScroll, decodeTextEntities, fixedTextFieldSizes, textFieldColorRanges, textFieldFitsContent, textFieldUsesCenteredAutoSize, textRunAdvance } from './text-field.js';
+import { fontOutlineScale, layoutAdvancePixels } from './glyph-metrics.js';
 import { flashDeviceFontAlias } from './text.js';
 
 export function applyHtmlTextStyle(sheet, tag, classes, style) {
@@ -247,7 +248,7 @@ export function measureEmbeddedTextRun(text, style) {
     for (var pair of font.layout.kerning || []) lookup.pairs.set(pair[0] * 65536 + pair[1], pair[2]);
     embeddedFontLookups.set(font, lookup);
   }
-  var scale = style.size / (font.version === 3 ? 20480 : 1024);
+  var scale = fontOutlineScale(font, style.size);
   var advance = 0, index = 0, previous = -1, glyphs = [];
   for (var character of text) {
     var code = character.codePointAt(0);
@@ -256,12 +257,12 @@ export function measureEmbeddedTextRun(text, style) {
     var outline = font.glyphs[glyphIndex];
     if (!outline?.path?.length && /\S/u.test(character)) return null;
     if (style.kerning && previous >= 0) advance += lookup.pairs.get(previous * 65536 + code) || 0;
-    glyphs.push({ outline: outline, index: index, x: advance * scale + style.letterSpacing * glyphs.length });
+    glyphs.push({ outline: outline, index: index, x: layoutAdvancePixels(advance, scale) + style.letterSpacing * glyphs.length });
     advance += font.layout.advances[glyphIndex] || 0;
     index += character.length;
     previous = code;
   }
-  return { text: text, style: style, width: advance * scale + style.letterSpacing * glyphs.length, ascent: font.layout.ascent * scale,
+  return { text: text, style: style, width: layoutAdvancePixels(advance, scale) + style.letterSpacing * glyphs.length, ascent: font.layout.ascent * scale,
     descent: font.layout.descent * scale, embeddedGlyphs: glyphs, embeddedScale: scale };
 }
 
@@ -600,6 +601,27 @@ export function scrollCanvasText(field, delta) {
   return true;
 }
 
+/** AIR mouseWheelHorizontal → scrollH (pixels). One Flash notch ≈ 40 CSS px. */
+export function scrollCanvasTextHorizontal(field, delta) {
+  if (field.type !== TextFieldType.DYNAMIC || field.wordWrap || !field.mouseWheelEnabled || field.selectable === false) {
+    return false;
+  }
+  var authored = authoredCanvasTextViewports.get(field);
+  var limit = authored?.maxScrollH;
+  if (limit == null) limit = (field._swoofTextLayout || layoutTextField(field)).maxScrollH;
+  if (!(limit > 0)) return false;
+  var step = 40;
+  var previous = Math.max(0, Math.min(limit, +field._scrollH || 0));
+  var next = Math.max(0, Math.min(limit, previous - delta * step));
+  if (next === previous) return false;
+  field.scrollH = next;
+  if (field._swoofAvm1TextField) commitAvm1TextFieldScroll(field, undefined, next);
+  else {
+    try { field.dispatchEvent(new Event(Event.SCROLL, false, false)); } catch (_) {}
+  }
+  return true;
+}
+
 export function textPaintColor(ranges, index, color) {
   var low = 0, high = ranges?.length || 0;
   while (low < high) {
@@ -767,6 +789,7 @@ export function paintAuthoredText(ctx, info, matrix, clip, content, html, font, 
     if (clip instanceof TextField) authoredCanvasTextViewports.set(clip, {
       requestedV: requestedV, requestedH: requestedH, scrollV: field.scrollV, scrollH: field.scrollH,
       maxScrollV: field._swoofTextLayout.maxScrollV,
+      maxScrollH: field._swoofTextLayout.maxScrollH,
     });
   } finally { ctx.restore(); }
   return true;

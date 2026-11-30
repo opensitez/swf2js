@@ -190,7 +190,7 @@ describe('programmatic editable text overlays', () => {
   });
 
   it('hydrates Nv2 authored AS3 HTML inputs from plain text while preserving literal user edits', async () => {
-    const { doc, diagnostics } = await parse(readFileSync('Swf/Nv2.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/Swf/Nv2.swf'));
     const { symbolTable } = decode(doc, diagnostics);
     const ids = [184, 299, 1162];
     const selected = new SymbolTable();
@@ -217,7 +217,7 @@ describe('programmatic editable text overlays', () => {
   });
 
   it('exposes the original Line Rider HTML mode to AVM1 text components', async () => {
-    const { doc, diagnostics } = await parse(readFileSync('Swf/linerider1.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/Swf/linerider1.swf'));
     const { symbolTable } = decode(doc, diagnostics);
     const selected = new SymbolTable();
     const plainId = 62, htmlId = 229;
@@ -246,7 +246,7 @@ describe('programmatic editable text overlays', () => {
   });
 
   it('keeps Motherload’s authored AVM1 password mode in sync across native input and Canvas', async () => {
-    const { doc, diagnostics } = await parse(readFileSync('flasharchive/Motherload.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/flasharchive/Motherload.swf'));
     const { symbolTable } = decode(doc, diagnostics);
     const id = 176, dialog = 202;
     const selected = new SymbolTable();
@@ -284,7 +284,7 @@ describe('programmatic editable text overlays', () => {
   });
 
   it('paints the Nv2 level-name editor background in the native control and its Canvas fallback', async () => {
-    const { doc, diagnostics } = await parse(readFileSync('Swf/Nv2.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/Swf/Nv2.swf'));
     const { symbolTable } = decode(doc, diagnostics);
     const selected = new SymbolTable();
     const id = 1162;
@@ -328,7 +328,7 @@ describe('programmatic editable text overlays', () => {
   });
 
   it.each([true, false])('routes authored AS3 editor movement through the stage with pointer events=%s', async pointerEvents => {
-    const { doc, diagnostics } = await parse(readFileSync('Swf/Nv2.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/Swf/Nv2.swf'));
     const { symbolTable } = decode(doc, diagnostics);
     const id = 1162;
     const selected = new SymbolTable();
@@ -388,7 +388,7 @@ describe('programmatic editable text overlays', () => {
   });
 
   it.each([true, false])('resizes the authored Nv2 text viewport in place and on Canvas with AVM1=%s', async avm1 => {
-    const { doc, diagnostics } = await parse(readFileSync('Swf/Nv2.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/Swf/Nv2.swf'));
     const { symbolTable } = decode(doc, diagnostics);
     const selected = new SymbolTable();
     const id = 1162;
@@ -444,7 +444,7 @@ describe('programmatic editable text overlays', () => {
   });
 
   it.each([true, false])('uses live alignment on the authored Nv2 text field with AVM1=%s', async avm1 => {
-    const { doc, diagnostics } = await parse(readFileSync('Swf/Nv2.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/Swf/Nv2.swf'));
     const { symbolTable } = decode(doc, diagnostics);
     const selected = new SymbolTable();
     const id = 1162;
@@ -482,7 +482,7 @@ describe('programmatic editable text overlays', () => {
   });
 
   it.each([true, false])('applies live Nv2 paragraph spacing while retaining measured scrolling with AVM1=%s', async avm1 => {
-    const { doc, diagnostics } = await parse(readFileSync('Swf/Nv2.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/Swf/Nv2.swf'));
     const { symbolTable } = decode(doc, diagnostics);
     const selected = new SymbolTable();
     const id = 1162;
@@ -534,7 +534,7 @@ describe('programmatic editable text overlays', () => {
   });
 
   it.each([true, false])('uses the authored Nv2 border and live border color with AVM1=%s', async avm1 => {
-    const { doc, diagnostics } = await parse(readFileSync('Swf/Nv2.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/Swf/Nv2.swf'));
     const { symbolTable } = decode(doc, diagnostics);
     const selected = new SymbolTable();
     const id = 1162;
@@ -577,7 +577,7 @@ describe('programmatic editable text overlays', () => {
   });
 
   it.each([true, false])('keeps live device fonts when an authored Nv2 field moves to Canvas with AVM1=%s', async avm1 => {
-    const { doc, diagnostics } = await parse(readFileSync('Swf/Nv2.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/Swf/Nv2.swf'));
     const { symbolTable } = decode(doc, diagnostics);
     const selected = new SymbolTable();
     const id = 1162;
@@ -621,7 +621,7 @@ describe('programmatic editable text overlays', () => {
   });
 
   it('maps the original N editor device font to monospace in native and Canvas text', async () => {
-    const { doc, diagnostics } = await parse(readFileSync('flasharchive/N.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/flasharchive/N.swf'));
     const { symbolTable } = decode(doc, diagnostics);
     const selected = new SymbolTable();
     for (const id of [591, 593]) {
@@ -658,7 +658,7 @@ describe('programmatic editable text overlays', () => {
   });
 
   it('preserves the original Boxhead 2Play username spacing in the native input', async () => {
-    const { doc, diagnostics } = await parse(readFileSync('Swf/boxhead_2play.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/Swf/boxhead_2play.swf'));
     const { symbolTable } = decode(doc, diagnostics);
     const textId = 373;
     const edit = symbolTable.get(textId);
@@ -698,8 +698,8 @@ describe('programmatic editable text overlays', () => {
   });
 
   it.each([
-    ['Swf/boxhead_2play.swf', 373, true, '<ENTER NAME>'],
-    ['flasharchive/Avalanche.swf', 95, false, 'Press Space to Continue'],
+    ['archive/Swf/boxhead_2play.swf', 373, true, '<ENTER NAME>'],
+    ['archive/flasharchive/Avalanche.swf', 95, false, 'Press Space to Continue'],
   ])('applies authored kerning in the native and device Canvas paths for %s EditText %i', async (file, textId, kerning, label) => {
     const { doc, diagnostics } = await parse(readFileSync(file));
     const { symbolTable } = decode(doc, diagnostics);
@@ -760,9 +760,9 @@ describe('programmatic editable text overlays', () => {
   });
 
   it.each([
-    ['Swf/plazma-burst-2.swf', 1107, false, 1, 'pixel', -104, 400],
-    ['Swf/raze-3.swf', 3091, false, 2, 'subpixel', -200, 400],
-    ['Swf/boxhead_2play.swf', 373, true, 2, 'subpixel', 0, 0],
+    ['archive/Swf/plazma-burst-2.swf', 1107, false, 1, 'pixel', -104, 400],
+    ['archive/Swf/raze-3.swf', 3091, false, 2, 'subpixel', -200, 400],
+    ['archive/Swf/boxhead_2play.swf', 373, true, 2, 'subpixel', 0, 0],
   ])('exposes authored CSMTextSettings from %s EditText %i before paint', async (file, textId, avm1, gridFit, gridFitType, thickness, sharpness) => {
     const { doc, diagnostics } = await parse(readFileSync(file));
     const { symbolTable } = decode(doc, diagnostics);
@@ -794,7 +794,7 @@ describe('programmatic editable text overlays', () => {
   });
 
   it.each([true, false])('fits the authored Nv2 news ticker from its left edge with AVM1=%s', async avm1 => {
-    const { doc, diagnostics } = await parse(readFileSync('Swf/Nv2.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/Swf/Nv2.swf'));
     const { symbolTable } = decode(doc, diagnostics);
     const selected = new SymbolTable();
     const id = 899;
@@ -837,7 +837,7 @@ describe('programmatic editable text overlays', () => {
   });
 
   it('grows the authored Raze 3 changelog height while keeping its wrapping width', async () => {
-    const { doc, diagnostics } = await parse(readFileSync('Swf/raze-3.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/Swf/raze-3.swf'));
     const { symbolTable } = decode(doc, diagnostics);
     const selected = new SymbolTable();
     const id = 3597;
@@ -888,7 +888,7 @@ describe('programmatic editable text overlays', () => {
   });
 
   it('sizes the authored Nv2 DynamicPrompt around its original center', async () => {
-    const { doc, diagnostics } = await parse(readFileSync('Swf/Nv2.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/Swf/Nv2.swf'));
     const { symbolTable } = decode(doc, diagnostics);
     const selected = new SymbolTable();
     const edit = symbolTable.get(490);
@@ -968,7 +968,7 @@ describe('programmatic editable text overlays', () => {
   });
 
   it('uses the offset of the original N v2 credits field for local character queries', async () => {
-    const { doc, diagnostics } = await parse(readFileSync('Swf/Nv2.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/Swf/Nv2.swf'));
     const { symbolTable } = decode(doc, diagnostics);
     const textId = 71;
     const edit = symbolTable.get(textId);
@@ -1005,7 +1005,7 @@ describe('programmatic editable text overlays', () => {
   });
 
   it('keeps authored hero-list formatting when Plazma Burst 2 applies a size-only TextFormat', async () => {
-    const { doc, diagnostics } = await parse(readFileSync('Swf/plazma-burst-2.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/Swf/plazma-burst-2.swf'));
     const { symbolTable } = decode(doc, diagnostics);
     const selected = new SymbolTable();
     for (const id of [1100, 1085, 1086, symbolTable.get(1085).fontId]) selected.set(id, symbolTable.get(id));
@@ -1044,7 +1044,7 @@ describe('programmatic editable text overlays', () => {
   });
 
   it('switches the focused Nv2 password field to a masked input using its live mode', async () => {
-    const { doc, diagnostics } = await parse(readFileSync('Swf/Nv2.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/Swf/Nv2.swf'));
     const { symbolTable } = decode(doc, diagnostics);
     const selected = new SymbolTable();
     selected.set(299, symbolTable.get(299));
@@ -1087,7 +1087,7 @@ describe('programmatic editable text overlays', () => {
   });
 
   it('shows both original Avalanche instruction lines and keeps single-line input rules', async () => {
-    const { doc, diagnostics } = await parse(readFileSync('flasharchive/Avalanche.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/flasharchive/Avalanche.swf'));
     const { symbolTable } = decode(doc, diagnostics);
     const id = 96;
     const edit = symbolTable.get(id);
@@ -1138,7 +1138,7 @@ describe('programmatic editable text overlays', () => {
   });
 
   it.each([true, false])('samples the original Avalanche text field through its AVM1 camera with pointer events=%s', async pointerEvents => {
-    const { doc, diagnostics } = await parse(readFileSync('flasharchive/Avalanche.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/flasharchive/Avalanche.swf'));
     const { symbolTable, tags } = decode(doc, diagnostics);
     const id = 96;
     const selected = new SymbolTable();
@@ -1216,7 +1216,7 @@ describe('programmatic editable text overlays', () => {
   });
 
   it.each([true, false])('accepts line breaks after switching a Plazma Burst 2 input to multiline with AVM1=%s', async avm1 => {
-    const { doc, diagnostics } = await parse(readFileSync('Swf/plazma-burst-2.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/Swf/plazma-burst-2.swf'));
     const { symbolTable } = decode(doc, diagnostics);
     const selected = new SymbolTable();
     const id = 1151;
@@ -1246,7 +1246,7 @@ describe('programmatic editable text overlays', () => {
   });
 
   it.each([true, false])('lets ActionScript veto native mouse focus in N v2 with pointer events=%s', async pointerEvents => {
-    const { doc, diagnostics } = await parse(readFileSync('Swf/Nv2.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/Swf/Nv2.swf'));
     const { symbolTable } = decode(doc, diagnostics);
     const selected = new SymbolTable();
     const id = 299;
@@ -1297,7 +1297,7 @@ describe('programmatic editable text overlays', () => {
   });
 
   it.each([true, false])('keeps native text editors in Flash tab order with AVM1=%s', async avm1 => {
-    const { doc, diagnostics } = await parse(readFileSync('Swf/Nv2.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/Swf/Nv2.swf'));
     const { symbolTable } = decode(doc, diagnostics);
     const selected = new SymbolTable();
     const id = 299;
@@ -1331,7 +1331,7 @@ describe('programmatic editable text overlays', () => {
   });
 
   it('skips a mouse-disabled AS3 editor when choosing the next native input', async () => {
-    const { doc, diagnostics } = await parse(readFileSync('Swf/Nv2.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/Swf/Nv2.swf'));
     const { symbolTable } = decode(doc, diagnostics);
     const selected = new SymbolTable();
     const id = 299;
@@ -1367,7 +1367,7 @@ describe('programmatic editable text overlays', () => {
   });
 
   it('keeps the authored Nv2 field on Canvas while its own or its parent’s input is disabled', async () => {
-    const { doc, diagnostics } = await parse(readFileSync('Swf/Nv2.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/Swf/Nv2.swf'));
     const { symbolTable } = decode(doc, diagnostics);
     const selected = new SymbolTable();
     const id = 299;
@@ -1464,8 +1464,8 @@ describe('programmatic editable text overlays', () => {
   });
 
   it.each([
-    ['Swf/raze-3.swf', 3668, -2, 15.25],
-    ['flasharchive/N.swf', 591, 2, 11.2],
+    ['archive/Swf/raze-3.swf', 3668, -2, 15.25],
+    ['archive/flasharchive/N.swf', 591, 2, 11.2],
   ])('applies signed native multiline leading in %s EditText %i', async (file, id, leading, height) => {
     const { doc, diagnostics } = await parse(readFileSync(file));
     const { symbolTable } = decode(doc, diagnostics);
@@ -1492,7 +1492,7 @@ describe('programmatic editable text overlays', () => {
   });
 
   it.each([true, false])('applies live Raze 3 text leading to native and Canvas rows with AVM1=%s', async avm1 => {
-    const { doc, diagnostics } = await parse(readFileSync('Swf/raze-3.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/Swf/raze-3.swf'));
     const { symbolTable } = decode(doc, diagnostics);
     const selected = new SymbolTable();
     const id = 3668;
@@ -1542,7 +1542,7 @@ describe('programmatic editable text overlays', () => {
   });
 
   it.each([true, false])('keeps live textColor on the authored Plazma Burst 2 nickname field with AVM1=%s', async avm1 => {
-    const { doc, diagnostics } = await parse(readFileSync('Swf/plazma-burst-2.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/Swf/plazma-burst-2.swf'));
     const { symbolTable } = decode(doc, diagnostics);
     const selected = new SymbolTable();
     const id = 1151;
@@ -1578,7 +1578,7 @@ describe('programmatic editable text overlays', () => {
   });
 
   it('applies authored horizontal margins within a Plazma Burst 2 native input’s bounds', async () => {
-    const { doc, diagnostics } = await parse(readFileSync('Swf/plazma-burst-2.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/Swf/plazma-burst-2.swf'));
     const { symbolTable } = decode(doc, diagnostics);
     const selected = new SymbolTable();
     const inputId = 1151;
@@ -1822,7 +1822,7 @@ describe('programmatic editable text overlays', () => {
   });
 
   it.each([true, false])('synchronizes native scrolling and wheel input for wrapped Super Smash Flash text with AVM1=%s', async avm1 => {
-    const source = readFileSync(new URL('../../flasharchive/Super Smash Flash.swf', import.meta.url));
+    const source = readFileSync(new URL('../../archive/flasharchive/Super Smash Flash.swf', import.meta.url));
     const { doc, diagnostics } = await parse(source);
     const { symbolTable } = decode(doc, diagnostics);
     const selected = new SymbolTable();
@@ -2035,7 +2035,7 @@ describe('programmatic editable text overlays', () => {
   });
 
   it('wheel-scrolls the authored Plazma Burst 2 read-only Canvas field after a primary press', async () => {
-    const source = readFileSync(new URL('../../Swf/plazma-burst-2.swf', import.meta.url));
+    const source = readFileSync(new URL('../../archive/Swf/plazma-burst-2.swf', import.meta.url));
     const { doc, diagnostics } = await parse(source);
     const { symbolTable } = decode(doc, diagnostics);
     const selected = new SymbolTable();

@@ -10,7 +10,7 @@ import { buildDisplayList, buildFramesFromTags, buildSymbolClasses } from '../tr
 import { generateTimelineEngine } from '../transpiler/timeline/timeline-codegen.js';
 
 it('seeds native superclass dimensions before laying out the original Raze 3 pause radio', async () => {
-  const { doc, diagnostics } = await parse(readFileSync('Swf/raze-3.swf'));
+  const { doc, diagnostics } = await parse(readFileSync('archive/Swf/raze-3.swf'));
   const radioId = 1450, artworkIds = [radioId, 1384, 1383], hudId = 3292;
   const definitions = [TAG.DefineSprite, TAG.DefineShape, TAG.DefineShape2, TAG.DefineShape3, TAG.DefineShape4];
   const symbols = new SymbolTable();
@@ -88,11 +88,11 @@ it('seeds native superclass dimensions before laying out the original Raze 3 pau
 
 it.each([
   {
-    file: 'Swf/strike-force-heroes-2.swf', owner: 1595, id: 1591, artwork: [1585],
+    file: 'archive/Swf/strike-force-heroes-2.swf', owner: 1595, id: 1591, artwork: [1585],
     frame: 3, name: 'rarity', expected: [117.4, 14.2],
   },
   {
-    file: 'Swf/plazma-burst-2.swf', id: 1482, artwork: [1480, 1481],
+    file: 'archive/Swf/plazma-burst-2.swf', id: 1482, artwork: [1480, 1481],
     linkage: 'pb2_re34_fla.new_active_94', frame: 6, name: 'new_active', expected: [32, 24],
   },
 ])('sizes $file $name after its initially blank frames', async ({ file, owner, id, artwork, linkage, frame, name, expected }) => {

@@ -13,7 +13,7 @@ import { generateTimelineEngine, timelineEngineFactorySource, timelineHelpersSou
 
 describe('embedded timeline input', () => {
   it('routes native clicks to the imported Age of War 2 tutorial artwork on the host stage', async () => {
-    const { doc } = await parse(readFileSync('Swf/age-of-war-2.swf'));
+    const { doc } = await parse(readFileSync('archive/Swf/age-of-war-2.swf'));
     const hudPayload = doc.tags.find(tag => tag.code === TAG.DefineBinaryData && tag.data[0] === 81 && tag.data[1] === 0);
     const { doc: hud, diagnostics } = await parse(hudPayload.data.subarray(6));
     const symbolTable = new SymbolTable();
@@ -105,7 +105,7 @@ describe('embedded timeline input', () => {
     blocker.removeEventListener('click', onClick);
     blocker.addEventListener('mouseWheel', event => events.push(event));
     runtime.renderDisplayTree(ctx, host);
-    expect(runtime.canvasProgrammaticPointerAt(220, 265)).not.toBe(blocker);
+    expect(runtime.canvasProgrammaticPointerAt(220, 265)).toBe(blocker);
     for (const listener of canvasListeners.wheel || []) {
       listener({ clientX: 220, clientY: 265, deltaMode: 1, deltaY: -2, preventDefault() {} });
     }
@@ -321,4 +321,100 @@ describe('embedded timeline input', () => {
     expect(taps).toHaveLength(1);
     expect(unrelatedEnds).toEqual([false]);
   });
+});
+
+function mountEmbeddedAvm1Host() {
+  const canvasListeners = {};
+  const windowListeners = {};
+  const focuses = [];
+  const stageCanvas = {
+    width: 200, height: 100, style: {}, tabIndex: -1,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 200, height: 100 }),
+    addEventListener: (type, listener) => { (canvasListeners[type] ||= []).push(listener); },
+    setPointerCapture() {},
+    focus(options) { focuses.push(options || true); },
+  };
+  const movieCanvas = { width: 80, height: 40, style: {} };
+  const calls = [];
+  movieCanvas._swoofAvm1Embed = {
+    move: (x, y) => calls.push(['move', x, y]),
+    down: (x, y) => calls.push(['down', x, y]),
+    up: (x, y, _event, cancelled) => calls.push(['up', x, y, !!cancelled]),
+    wheel: (x, y, delta) => calls.push(['wheel', x, y, delta]),
+    keyDown: event => calls.push(['keyDown', event.key]),
+    keyUp: event => calls.push(['keyUp', event.key]),
+  };
+  const sandbox = {
+    PointerEvent: class {},
+    KeyboardEvent: class {},
+    document: {
+      readyState: 'complete',
+      activeElement: null,
+      getElementById: id => id === 'stage' ? stageCanvas : null,
+      createElement: () => ({ getContext: () => null }),
+    },
+    addEventListener: (type, listener) => { (windowListeners[type] ||= []).push(listener); },
+  };
+  sandbox.window = sandbox;
+  const { stage, MovieClip } = runInNewContext(`
+    ${SWFLIB_SOURCE}
+    ({ stage: __swoof_swflib.stage, MovieClip });
+  `, sandbox);
+  const clip = stage.addChild(new MovieClip());
+  clip.x = 30;
+  clip.y = 10;
+  clip._swoofTimelineCanvas = movieCanvas;
+  const pointer = (type, x, y, extra) => {
+    const handlers = type === 'pointerup' || type === 'pointercancel' ? windowListeners : canvasListeners;
+    handlers[type][0]({
+      clientX: x, clientY: y, button: 0, buttons: type === 'pointerdown' ? 1 : 0,
+      pointerId: 1, pointerType: 'mouse', isPrimary: true, preventDefault() {}, ...extra,
+    });
+  };
+  const key = (type, keyName) => windowListeners[type][0]({
+    key: keyName, code: 'KeyA', keyCode: 65, location: 0, preventDefault() {},
+  });
+  return { stage, clip, movieCanvas, calls, focuses, stageCanvas, pointer, key, canvasListeners };
+}
+
+it('forwards a host pointer and later keys into an embedded AVM1 movie', () => {
+  const { calls, focuses, pointer, key, canvasListeners } = mountEmbeddedAvm1Host();
+  pointer('pointerdown', 40, 20);
+  expect(focuses.length).toBeGreaterThan(0);
+  pointer('pointermove', 45, 22);
+  pointer('pointerup', 45, 22);
+  canvasListeners.wheel[0]({ clientX: 40, clientY: 20, deltaMode: 1, deltaY: -2, preventDefault() {} });
+  key('keydown', 'a');
+  key('keyup', 'a');
+  expect(calls).toEqual([
+    ['down', 10, 10],
+    ['move', 15, 12],
+    ['up', 15, 12, false],
+    ['wheel', 10, 10, 2],
+    ['keyDown', 'a'],
+    ['keyUp', 'a'],
+  ]);
+});
+
+it('routes Space into the sole embedded AVM1 movie before any pointer hit', () => {
+  const { calls, key } = mountEmbeddedAvm1Host();
+  key('keydown', ' ');
+  key('keyup', ' ');
+  expect(calls).toEqual([
+    ['keyDown', ' '],
+    ['keyUp', ' '],
+  ]);
+});
+
+it('keeps forwarding embedded AVM1 move and up after the pointer leaves the child canvas', () => {
+  const { calls, pointer } = mountEmbeddedAvm1Host();
+  pointer('pointerdown', 40, 20);
+  // Stage point (5, 5) is outside the child canvas at (30,10)-(110,50).
+  pointer('pointermove', 5, 5);
+  pointer('pointerup', 5, 5);
+  expect(calls).toEqual([
+    ['down', 10, 10],
+    ['move', -25, -5],
+    ['up', -25, -5, false],
+  ]);
 });

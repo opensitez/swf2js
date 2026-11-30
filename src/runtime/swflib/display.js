@@ -21,24 +21,139 @@ export function isStageDescendant(stage, target) {
   return false;
 }
 
-export function DisplayObject() {
-  EventDispatcher.call(this);
-  initializeDisplayGeometry(this);
-  this.z = 0;
-  this.scaleZ = 1;
-  this.rotation = 0; this.rotationX = 0; this.rotationY = 0; this.rotationZ = 0;
-  this.name = '';
-  this.parent = null; this._stageOverride = null; this.filters = null;
-  this._cacheAsBitmap = false;
-  this.cacheAsBitmapMatrix = null;
-  this.opaqueBackground = null;
-  this._rootOverride = null;
-  this._colorTransform = null;
-  this.transform = new Transform(this);
-  this._loaderInfo = null;
+export class DisplayObject extends EventDispatcher {
+  constructor() {
+    super();
+    initializeDisplayGeometry(this);
+    this.z = 0;
+    this.scaleZ = 1;
+    this.rotation = 0; this.rotationX = 0; this.rotationY = 0; this.rotationZ = 0;
+    this.name = '';
+    this.parent = null; this._stageOverride = null; this.filters = null;
+    this._cacheAsBitmap = false;
+    this.cacheAsBitmapMatrix = null;
+    this.opaqueBackground = null;
+    this._rootOverride = null;
+    this._colorTransform = null;
+    this.transform = new Transform(this);
+    this._loaderInfo = null;
+  }
+
+  getBounds(target) {
+    if (this._scrollRect || target) return displayBoundsInTarget(this, target, true);
+    var projected = matrix3DProjectedBounds(this);
+    if (projected) return projected;
+    return new Rectangle(this.x, this.y, this.width || 0, this.height || 0);
+  }
+
+  getRect(target) {
+    if (this._scrollRect || target) return displayBoundsInTarget(this, target, false);
+    return this.getBounds();
+  }
+
+  hitTestObject(obj) {
+    if (!obj || this.visible === false || obj.visible === false) return false;
+    var a = displayTreePixelBounds(this), b = displayTreePixelBounds(obj);
+    return !!(a && b && a.intersects(b));
+  }
+
+  hitTestPoint(x, y, shapeFlag) {
+    if (this.visible === false || !pointPassesScrollRects(this, x, y)) return false;
+    var authored = authoredMaskSources.get(this);
+    var authoredButtonHit = authored?.hitButton?.(this, x, y, shapeFlag);
+    if (authoredButtonHit !== undefined) return authoredButtonHit;
+    var hasProjectedPlane = !!displayMatrix3DInfo(this);
+    var projectedPoint = matrix3DUnprojectPoint(this, x, y);
+    if (hasProjectedPlane) {
+      if (!projectedPoint) return false;
+      var projectedBounds = localDisplayBounds(this);
+      var pbx = projectedBounds.x, pby = projectedBounds.y;
+      if (!(projectedPoint.x >= pbx && projectedPoint.y >= pby && projectedPoint.x < pbx + projectedBounds.width && projectedPoint.y < pby + projectedBounds.height)) return false;
+      if (shapeFlag && this.graphics && this.graphics.containsPoint) return this.graphics.containsPoint(projectedPoint.x, projectedPoint.y);
+      if (shapeFlag && this.bitmapData && this.bitmapData.getPixel32 && this.bitmapData._ctx) {
+        return (this.bitmapData.getPixel32(Math.floor(projectedPoint.x), Math.floor(projectedPoint.y)) >>> 24) !== 0;
+      }
+      return true;
+    }
+    if (shapeFlag && authored?.hitArtwork?.(this, x, y)) return true;
+    var p = this.globalToLocal(new Point(x, y));
+    if (shapeFlag && this.graphics && this.graphics.containsPoint && typeof document !== 'undefined' &&
+        typeof Path2D !== 'undefined' && typeof Path2D.prototype?.moveTo === 'function') {
+      var graphicsMatrix = new Matrix();
+      for (var node = this; node; node = node.parent) {
+        if (displayMatrix3DInfo(node)) { graphicsMatrix = null; break; }
+        if (node._scrollRect) {
+          graphicsMatrix.translate(-Math.trunc(node._scrollRect.x), -Math.trunc(node._scrollRect.y));
+        }
+        graphicsMatrix.concat(displayObjectMatrix(node));
+      }
+      if (graphicsMatrix) return this.graphics.containsPoint(p.x, p.y, graphicsMatrix);
+    }
+    var bounds = authoredSpriteSizing.has(this) ? displayBoundsInTarget(this, this, true) : localDisplayBounds(this);
+    if (!(p.x >= bounds.x && p.y >= bounds.y && p.x < bounds.right && p.y < bounds.bottom)) {
+      if (shapeFlag || !isSprite(this)) return false;
+      // Unnamed timeline artwork may have no native child or Graphics commands.
+      var authoredBounds = authored?.bounds?.(this);
+      return !!authoredBounds && p.x >= authoredBounds.x && p.y >= authoredBounds.y &&
+        p.x < authoredBounds.x + authoredBounds.w && p.y < authoredBounds.y + authoredBounds.h;
+    }
+    if (shapeFlag && this.graphics && this.graphics.containsPoint && typeof document !== 'undefined' &&
+        typeof Path2D !== 'undefined' && typeof Path2D.prototype?.moveTo === 'function') {
+      return this.graphics.containsPoint(p.x, p.y);
+    }
+    if (shapeFlag && this.bitmapData && this.bitmapData.getPixel32 && this.bitmapData._ctx) {
+      return (this.bitmapData.getPixel32(Math.floor(p.x), Math.floor(p.y)) >>> 24) !== 0;
+    }
+    return true;
+  }
+
+  localToGlobal(p) {
+    return localPointToStage(this, p ? new Point(p.x, p.y) : new Point(), 0);
+  }
+
+  local3DToGlobal(point) {
+    if (point == null) throw new TypeError('Error #2007: Parameter point3d must be non-null.');
+    return localPointToStage(this, new Point(point.x, point.y), Number(point.z) || 0);
+  }
+
+  globalToLocal(p) {
+    p = p ? new Point(p.x, p.y) : new Point();
+    var chain = [];
+    var node = this;
+    var avm1LocalMatrix = node._swoofAvm1LocalMatrix;
+    while (node) { chain.push(node); node = node.parent; }
+    for (var i = chain.length - 1; i >= 0; i--) {
+      node = chain[i];
+      var info3d = displayMatrix3DInfo(node);
+      if (info3d) {
+        var local = matrix3DUnprojectInParent(info3d, p.x, p.y, true);
+        if (!local) return invalidPoint();
+        p = local;
+      } else {
+        var m = avm1LocalMatrix?.(node) || displayObjectMatrix(node);
+        var det = m.a * m.d - m.b * m.c;
+        var x = p.x - m.tx, y = p.y - m.ty;
+        if (Math.abs(det) < 1e-12) return invalidPoint();
+        p.x = (m.d * x - m.c * y) / det;
+        p.y = (-m.b * x + m.a * y) / det;
+      }
+      var rect = node._scrollRect;
+      if (rect) {
+        p.x += Math.trunc(rect.x);
+        p.y += Math.trunc(rect.y);
+      }
+    }
+    return p;
+  }
+
+  globalToLocal3D(point) {
+    if (point == null) throw new TypeError('Error #2007: Parameter point must be non-null.');
+    var local = this.globalToLocal(point), result = new Vector3D();
+    result.x = local.x;
+    result.y = local.y;
+    return result;
+  }
 }
-DisplayObject.prototype = Object.create(EventDispatcher.prototype);
-DisplayObject.prototype.constructor = DisplayObject;
 DisplayObject.prototype[displayObjectMark] = true;
 export var displayGeometryDefaults = { x: 0, y: 0, scaleX: 1, scaleY: 1, width: 0, height: 0, visible: true };
 export var displayGeometrySlots = Object.create(null);
@@ -159,68 +274,6 @@ Object.defineProperty(DisplayObject.prototype, 'colorTransform', {
     else this._colorTransform = value;
   },
 });
-DisplayObject.prototype.getBounds = function (target) {
-  if (this._scrollRect || target) return displayBoundsInTarget(this, target, true);
-  var projected = matrix3DProjectedBounds(this);
-  if (projected) return projected;
-  return new Rectangle(this.x, this.y, this.width || 0, this.height || 0);
-};
-DisplayObject.prototype.getRect = function (target) {
-  if (this._scrollRect || target) return displayBoundsInTarget(this, target, false);
-  return this.getBounds();
-};
-DisplayObject.prototype.hitTestObject = function (obj) {
-  if (!obj || this.visible === false || obj.visible === false) return false;
-  var a = displayTreePixelBounds(this), b = displayTreePixelBounds(obj);
-  return !!(a && b && a.intersects(b));
-};
-DisplayObject.prototype.hitTestPoint = function (x, y, shapeFlag) {
-  if (this.visible === false || !pointPassesScrollRects(this, x, y)) return false;
-  var authored = authoredMaskSources.get(this);
-  var authoredButtonHit = authored?.hitButton?.(this, x, y, shapeFlag);
-  if (authoredButtonHit !== undefined) return authoredButtonHit;
-  var hasProjectedPlane = !!displayMatrix3DInfo(this);
-  var projectedPoint = matrix3DUnprojectPoint(this, x, y);
-  if (hasProjectedPlane) {
-    if (!projectedPoint) return false;
-    var projectedBounds = localDisplayBounds(this);
-    var pbx = projectedBounds.x, pby = projectedBounds.y;
-    if (!(projectedPoint.x >= pbx && projectedPoint.y >= pby && projectedPoint.x < pbx + projectedBounds.width && projectedPoint.y < pby + projectedBounds.height)) return false;
-    if (shapeFlag && this.graphics && this.graphics.containsPoint) return this.graphics.containsPoint(projectedPoint.x, projectedPoint.y);
-    if (shapeFlag && this.bitmapData && this.bitmapData.getPixel32 && this.bitmapData._ctx) {
-      return (this.bitmapData.getPixel32(Math.floor(projectedPoint.x), Math.floor(projectedPoint.y)) >>> 24) !== 0;
-    }
-    return true;
-  }
-  if (shapeFlag && authored?.hitArtwork?.(this, x, y)) return true;
-  var p = this.globalToLocal(new Point(x, y));
-  if (shapeFlag && this.graphics && this.graphics.containsPoint && typeof document !== 'undefined' && typeof Path2D !== 'undefined') {
-    var graphicsMatrix = new Matrix();
-    for (var node = this; node; node = node.parent) {
-      if (displayMatrix3DInfo(node)) { graphicsMatrix = null; break; }
-      if (node._scrollRect) {
-        graphicsMatrix.translate(-Math.trunc(node._scrollRect.x), -Math.trunc(node._scrollRect.y));
-      }
-      graphicsMatrix.concat(displayObjectMatrix(node));
-    }
-    if (graphicsMatrix) return this.graphics.containsPoint(p.x, p.y, graphicsMatrix);
-  }
-  var bounds = authoredSpriteSizing.has(this) ? displayBoundsInTarget(this, this, true) : localDisplayBounds(this);
-  if (!(p.x >= bounds.x && p.y >= bounds.y && p.x < bounds.right && p.y < bounds.bottom)) {
-    if (shapeFlag || !isSprite(this)) return false;
-    // Unnamed timeline artwork may have no native child or Graphics commands.
-    var authoredBounds = authored?.bounds?.(this);
-    return !!authoredBounds && p.x >= authoredBounds.x && p.y >= authoredBounds.y &&
-      p.x < authoredBounds.x + authoredBounds.w && p.y < authoredBounds.y + authoredBounds.h;
-  }
-  if (shapeFlag && this.graphics && this.graphics.containsPoint && typeof document !== 'undefined' && typeof Path2D !== 'undefined') {
-    return this.graphics.containsPoint(p.x, p.y);
-  }
-  if (shapeFlag && this.bitmapData && this.bitmapData.getPixel32 && this.bitmapData._ctx) {
-    return (this.bitmapData.getPixel32(Math.floor(p.x), Math.floor(p.y)) >>> 24) !== 0;
-  }
-  return true;
-};
 export function displayObjectMatrix(node) {
   var matrix = node.transform?.matrix;
   if (matrix) return matrix;
@@ -243,13 +296,6 @@ export function pointPassesScrollRects(node, x, y) {
   }
   return true;
 }
-DisplayObject.prototype.localToGlobal = function (p) {
-  return localPointToStage(this, p ? new Point(p.x, p.y) : new Point(), 0);
-};
-DisplayObject.prototype.local3DToGlobal = function (point) {
-  if (point == null) throw new TypeError('Error #2007: Parameter point3d must be non-null.');
-  return localPointToStage(this, new Point(point.x, point.y), Number(point.z) || 0);
-};
 export function localPointToStage(node, p, z) {
   var avm1LocalMatrix = node?._swoofAvm1LocalMatrix;
   while (node) {
@@ -284,52 +330,22 @@ export function localPointToStage(node, p, z) {
   }
   return p;
 }
-DisplayObject.prototype.globalToLocal = function (p) {
-  p = p ? new Point(p.x, p.y) : new Point();
-  var chain = [];
-  var node = this;
-  var avm1LocalMatrix = node._swoofAvm1LocalMatrix;
-  while (node) { chain.push(node); node = node.parent; }
-  for (var i = chain.length - 1; i >= 0; i--) {
-    node = chain[i];
-    var info3d = displayMatrix3DInfo(node);
-    if (info3d) {
-      var local = matrix3DUnprojectInParent(info3d, p.x, p.y, true);
-      if (!local) return invalidPoint();
-      p = local;
-    } else {
-      var m = avm1LocalMatrix?.(node) || displayObjectMatrix(node);
-      var det = m.a * m.d - m.b * m.c;
-      var x = p.x - m.tx, y = p.y - m.ty;
-      if (Math.abs(det) < 1e-12) return invalidPoint();
-      p.x = (m.d * x - m.c * y) / det;
-      p.y = (-m.b * x + m.a * y) / det;
-    }
-    var rect = node._scrollRect;
-    if (rect) {
-      p.x += Math.trunc(rect.x);
-      p.y += Math.trunc(rect.y);
-    }
-  }
-  return p;
-};
-DisplayObject.prototype.globalToLocal3D = function (point) {
-  if (point == null) throw new TypeError('Error #2007: Parameter point must be non-null.');
-  var local = this.globalToLocal(point), result = new Vector3D();
-  result.x = local.x;
-  result.y = local.y;
-  return result;
-};
 export function invalidPoint() { var p = new Point(); p.x = NaN; p.y = NaN; return p; }
 
-export function InteractiveObject() {
-  DisplayObject.call(this);
-  this.mouseEnabled = true;
-  this.contextMenu = null;
-  this.doubleClickEnabled = false;
+/** Sprite → InteractiveObject that designated it as hitArea (Flash: that Sprite receives no mouse). */
+export const hitAreaOwners = new WeakMap();
+
+export class InteractiveObject extends DisplayObject {
+  constructor() {
+    super();
+    this.mouseEnabled = true;
+    this.contextMenu = null;
+    this.doubleClickEnabled = false;
+    this._hitArea = null;
+    /** Flash default null → obey Stage.stageFocusRect. */
+    this._focusRect = null;
+  }
 }
-InteractiveObject.prototype = Object.create(DisplayObject.prototype);
-InteractiveObject.prototype.constructor = InteractiveObject;
 Object.defineProperties(InteractiveObject.prototype, {
   tabEnabled: {
     get: function () { return this._tabEnabled ?? (isSprite(this) && this.buttonMode); },
@@ -350,12 +366,204 @@ Object.defineProperties(InteractiveObject.prototype, {
     },
     configurable: true,
   },
+  hitArea: {
+    get: function () { return this._hitArea; },
+    set: function (value) {
+      var previous = this._hitArea;
+      if (previous && hitAreaOwners.get(previous) === this) hitAreaOwners.delete(previous);
+      var next = value && isSprite(value) ? value : null;
+      this._hitArea = next;
+      if (next) hitAreaOwners.set(next, this);
+    },
+    configurable: true,
+  },
+  focusRect: {
+    get: function () { return this._focusRect; },
+    set: function (value) {
+      if (value === null || value === undefined) this._focusRect = null;
+      else this._focusRect = !!value;
+    },
+    configurable: true,
+  },
 });
 
-export function DisplayObjectContainer() {
-  InteractiveObject.call(this);
-  this._children = [];
-  this.mouseChildren = true;
+export class DisplayObjectContainer extends InteractiveObject {
+  constructor() {
+    super();
+    this._children = [];
+    this.mouseChildren = true;
+  }
+
+  addChild(c) {
+    return this.addChildAt(c, this._children.length, true);
+  }
+
+  addChildAt(c, i, appending) {
+    if (!c) return c;
+    // addChild appends to the live list and leaves unnamed authored sprites
+    // lazy. An explicit index counts those sprites, so the added listener
+    // sees the place the caller asked for.
+    if (!appending) materializeIndexedAuthoredChildren(this);
+    i = i | 0;
+    if (i < 0 || i > this._children.length) throw new RangeError('The supplied index is out of bounds.');
+    if (isStageDescendant(c, this)) throw new Error('A display object cannot be added to its own subtree.');
+
+    var oldParent = c.parent;
+    var oldIndex = oldParent === this ? this._children.indexOf(c) : -1;
+    if (oldIndex >= 0) {
+      moveDisplayChildToIndex(this, c, oldIndex, Math.min(i, this._children.length - 1));
+      return c;
+    }
+    if (oldParent && typeof oldParent.removeChild === 'function') oldParent.removeChild(c);
+    // The old container remains responsible for a removal already in progress.
+    if (c.parent && c.parent._children && c.parent._children.indexOf(c) >= 0) return c;
+    if (isStageDescendant(c, this)) throw new Error('A display object cannot be added to its own subtree.');
+    c.parent = this;
+    if (c._swoofReleasedFromTimeline && c._swoofCharacterId != null && !c._swoofStandaloneArtworkId) {
+      c._swoofStandaloneArtworkId = 'released';
+    }
+    detachedAuthoredMaskBases.delete(c);
+    this._children.splice(i, 0, c);
+    try {
+      if (typeof globalThis.__swoof_bindAs3SymbolInstance === 'function') globalThis.__swoof_bindAs3SymbolInstance(c);
+    } catch (_) {}
+    var stage = c.stage;
+    var stageTree = stage && stageLifecycleTree(c);
+    dispatchChildEvent(c, Event.ADDED, true);
+    if (stageTree) dispatchStageLifecycle(stageTree, Event.ADDED_TO_STAGE, stage, this);
+    return c;
+  }
+
+  removeChild(c) {
+    var i = this._children.indexOf(c);
+    if (i < 0 || childrenBeingRemoved.has(c)) return c;
+    childrenBeingRemoved.add(c);
+    var stage = c.stage;
+    try {
+      pointerBridge.childRemoved(c);
+      dispatchChildEvent(c, Event.REMOVED, true);
+      if (stage) {
+        // Flash clears focus (focusOut) after removed, before removedFromStage.
+        if (isStageDescendant(c, stage.focus)) stage.focus = null;
+        dispatchStageLifecycle(stageLifecycleTree(c), Event.REMOVED_FROM_STAGE, stage, this);
+      }
+    } finally {
+      childrenBeingRemoved.delete(c);
+    }
+    i = this._children.indexOf(c);
+    if (i >= 0) this._children.splice(i, 1);
+      if (c.parent === this) {
+        if (c._swoofAs3TimelineAttached) {
+          c._swoofReleasedFromTimeline = true;
+          c._swoofAs3Placement = null;
+        }
+        // The assigned stencil can outlive its placement in the authored timeline.
+      if (c._swoofAs3TimelineAttached && displayMaskOwners.has(c)) {
+        var matrix = maskAncestorMatrix(this);
+        var determinant = matrix && matrix.a * matrix.d - matrix.b * matrix.c;
+        if (Number.isFinite(determinant) && determinant !== 0 && Number.isFinite(matrix.tx) && Number.isFinite(matrix.ty)) {
+          detachedAuthoredMaskBases.set(c, { matrix: matrix, inverse: matrix.clone().invert() });
+        }
+      }
+      c.parent = null;
+    }
+    return c;
+  }
+
+  removeChildAt(i) {
+    materializeIndexedAuthoredChildren(this);
+    return this.removeChild(this._children[i | 0]);
+  }
+
+  removeChildren(beginIndex, endIndex) {
+    var begin = beginIndex | 0;
+    var end = endIndex === undefined ? 0x7fffffff : endIndex | 0;
+    materializeIndexedAuthoredChildren(this);
+    var length = this._children.length;
+    if (begin > end || end !== 0x7fffffff && (begin < 0 || end >= length)) {
+      throw new RangeError('Error #2006: The supplied index is out of bounds.');
+    }
+    if (begin < 0 || begin >= length) return;
+    for (var child of this._children.slice(begin, end + 1)) child.parent?.removeChild(child);
+  }
+
+  getChildAt(i) {
+    materializeIndexedAuthoredChildren(this);
+    return this._children[i | 0];
+  }
+
+  getChildIndex(c) {
+    materializeIndexedAuthoredChildren(this);
+    return this._children.indexOf(c);
+  }
+
+  getChildByName(n) {
+    for (var i = 0; i < this._children.length; i++) {
+      if (this._children[i].name === n) return this._children[i];
+    }
+    return null;
+  }
+
+  contains(c) {
+    return c instanceof DisplayObject && isStageDescendant(this, c);
+  }
+
+  setChildIndex(c, i) {
+    materializeIndexedAuthoredChildren(this);
+    var old = this._children.indexOf(c);
+    i = i | 0;
+    if (old < 0) throw new Error('The supplied DisplayObject must be a child of the caller.');
+    if (i < 0 || i >= this._children.length) throw new RangeError('The supplied index is out of bounds.');
+    moveDisplayChildToIndex(this, c, old, i);
+  }
+
+  swapChildren(a, b) {
+    materializeIndexedAuthoredChildren(this);
+    var ai = this._children.indexOf(a), bi = this._children.indexOf(b);
+    if (ai < 0 || bi < 0) throw new Error('Both DisplayObjects must be children of the caller.');
+    this.swapChildrenAt(ai, bi);
+  }
+
+  swapChildrenAt(a, b) {
+    materializeIndexedAuthoredChildren(this);
+    a = a | 0; b = b | 0;
+    if (a < 0 || b < 0 || a >= this._children.length || b >= this._children.length) {
+      throw new RangeError('The supplied index is out of bounds.');
+    }
+    var tmp = this._children[a];
+    this._children[a] = this._children[b];
+    this._children[b] = tmp;
+  }
+
+  getObjectsUnderPoint(point) {
+    materializeIndexedAuthoredChildren(this);
+    var out = [];
+    if (!point) return out;
+    var x = +point.x || 0, y = +point.y || 0;
+    var self = this;
+    function visit(container) {
+      var children = container && container._children;
+      if (!children) return;
+      for (var i = children.length - 1; i >= 0; i--) {
+        var child = children[i];
+        if (!child || child.visible === false || displayMaskOwners.has(child)) continue;
+        if (child.mask && !pointerBridge.maskContains(child.mask, x, y)) continue;
+        if (child instanceof DisplayObjectContainer) visit(child);
+        if (typeof child.hitTestPoint === 'function' && child.hitTestPoint(x, y, true)) out.push(child);
+      }
+    }
+    visit(self);
+    return out;
+  }
+
+  hitTestPoint(x, y, shapeFlag) {
+    materializeIndexedAuthoredChildren(this);
+    for (var i = this._children.length - 1; i >= 0; i--) {
+      var child = this._children[i];
+      if (child && child.visible !== false && !displayMaskOwners.has(child) && child.hitTestPoint(x, y, shapeFlag)) return true;
+    }
+    return super.hitTestPoint(x, y, shapeFlag);
+  }
 }
 export var indexedAuthoredChildren = new WeakMap();
 export function materializeIndexedAuthoredChildren(container) {
@@ -364,8 +572,6 @@ export function materializeIndexedAuthoredChildren(container) {
   indexedAuthoredChildren.delete(container);
   materialize();
 }
-DisplayObjectContainer.prototype = Object.create(InteractiveObject.prototype);
-DisplayObjectContainer.prototype.constructor = DisplayObjectContainer;
 Object.defineProperty(DisplayObjectContainer.prototype, 'numChildren', {
   get: function () {
     materializeIndexedAuthoredChildren(this);
@@ -398,153 +604,11 @@ export function dispatchStageLifecycle(tree, type, stage, parent) {
     dispatchStageLifecycle(tree.children[i], type, stage, child);
   }
 }
-DisplayObjectContainer.prototype.addChild = function (c) {
-  return this.addChildAt(c, this._children.length);
-};
-DisplayObjectContainer.prototype.addChildAt = function (c, i) {
-  if (!c) return c;
-  i = i | 0;
-  if (i < 0 || i > this._children.length) throw new RangeError('The supplied index is out of bounds.');
-  if (isStageDescendant(c, this)) throw new Error('A display object cannot be added to its own subtree.');
-
-  var oldParent = c.parent;
-  var oldIndex = oldParent === this ? this._children.indexOf(c) : -1;
-  if (oldIndex >= 0) {
-    moveDisplayChildToIndex(this, c, oldIndex, Math.min(i, this._children.length - 1));
-    return c;
-  }
-  if (oldParent && typeof oldParent.removeChild === 'function') oldParent.removeChild(c);
-  // The old container remains responsible for a removal already in progress.
-  if (c.parent && c.parent._children && c.parent._children.indexOf(c) >= 0) return c;
-  if (isStageDescendant(c, this)) throw new Error('A display object cannot be added to its own subtree.');
-  c.parent = this;
-  detachedAuthoredMaskBases.delete(c);
-  this._children.splice(i, 0, c);
-  try {
-    if (typeof globalThis.__swoof_bindAs3SymbolInstance === 'function') globalThis.__swoof_bindAs3SymbolInstance(c);
-  } catch (_) {}
-  var stage = c.stage;
-  var stageTree = stage && stageLifecycleTree(c);
-  dispatchChildEvent(c, Event.ADDED, true);
-  if (stageTree) dispatchStageLifecycle(stageTree, Event.ADDED_TO_STAGE, stage, this);
-  return c;
-};
-DisplayObjectContainer.prototype.removeChild = function (c) {
-  var i = this._children.indexOf(c);
-  if (i < 0 || childrenBeingRemoved.has(c)) return c;
-  childrenBeingRemoved.add(c);
-  var stage = c.stage;
-  try {
-    pointerBridge.childRemoved(c);
-    dispatchChildEvent(c, Event.REMOVED, true);
-    if (stage) {
-      dispatchStageLifecycle(stageLifecycleTree(c), Event.REMOVED_FROM_STAGE, stage, this);
-      if (isStageDescendant(c, stage.focus)) stage.focus = null;
-    }
-  } finally {
-    childrenBeingRemoved.delete(c);
-  }
-  i = this._children.indexOf(c);
-  if (i >= 0) this._children.splice(i, 1);
-  if (c.parent === this) {
-    // The assigned stencil can outlive its placement in the authored timeline.
-    if (c._swoofAs3TimelineAttached && displayMaskOwners.has(c)) {
-      var matrix = maskAncestorMatrix(this);
-      var determinant = matrix && matrix.a * matrix.d - matrix.b * matrix.c;
-      if (Number.isFinite(determinant) && determinant !== 0 && Number.isFinite(matrix.tx) && Number.isFinite(matrix.ty)) {
-        detachedAuthoredMaskBases.set(c, { matrix: matrix, inverse: matrix.clone().invert() });
-      }
-    }
-    c.parent = null;
-  }
-  return c;
-};
-DisplayObjectContainer.prototype.removeChildAt = function (i) {
-  materializeIndexedAuthoredChildren(this);
-  return this.removeChild(this._children[i | 0]);
-};
-DisplayObjectContainer.prototype.removeChildren = function (beginIndex, endIndex) {
-  var begin = beginIndex | 0;
-  var end = endIndex === undefined ? 0x7fffffff : endIndex | 0;
-  materializeIndexedAuthoredChildren(this);
-  var length = this._children.length;
-  if (begin > end || end !== 0x7fffffff && (begin < 0 || end >= length)) {
-    throw new RangeError('Error #2006: The supplied index is out of bounds.');
-  }
-  if (begin < 0 || begin >= length) return;
-  for (var child of this._children.slice(begin, end + 1)) child.parent?.removeChild(child);
-};
-DisplayObjectContainer.prototype.getChildAt = function (i) {
-  materializeIndexedAuthoredChildren(this);
-  return this._children[i | 0];
-};
-DisplayObjectContainer.prototype.getChildIndex = function (c) {
-  materializeIndexedAuthoredChildren(this);
-  return this._children.indexOf(c);
-};
-DisplayObjectContainer.prototype.getChildByName = function (n) {
-  for (var i = 0; i < this._children.length; i++) {
-    if (this._children[i].name === n) return this._children[i];
-  }
-  return null;
-};
-DisplayObjectContainer.prototype.contains = function (c) {
-  return c instanceof DisplayObject && isStageDescendant(this, c);
-};
 export function moveDisplayChildToIndex(container, child, old, i) {
   if (old === i) return;
   container._children.splice(old, 1);
   container._children.splice(i, 0, child);
 }
-DisplayObjectContainer.prototype.setChildIndex = function (c, i) {
-  materializeIndexedAuthoredChildren(this);
-  var old = this._children.indexOf(c);
-  i = i | 0;
-  if (old < 0) throw new Error('The supplied DisplayObject must be a child of the caller.');
-  if (i < 0 || i >= this._children.length) throw new RangeError('The supplied index is out of bounds.');
-  moveDisplayChildToIndex(this, c, old, i);
-};
-DisplayObjectContainer.prototype.swapChildren = function (a, b) {
-  materializeIndexedAuthoredChildren(this);
-  var ai = this._children.indexOf(a), bi = this._children.indexOf(b);
-  if (ai < 0 || bi < 0) throw new Error('Both DisplayObjects must be children of the caller.');
-  this.swapChildrenAt(ai, bi);
-};
-DisplayObjectContainer.prototype.swapChildrenAt = function (a, b) {
-  materializeIndexedAuthoredChildren(this);
-  a = a | 0; b = b | 0;
-  if (a < 0 || b < 0 || a >= this._children.length || b >= this._children.length) {
-    throw new RangeError('The supplied index is out of bounds.');
-  }
-  var tmp = this._children[a];
-  this._children[a] = this._children[b];
-  this._children[b] = tmp;
-};
-DisplayObjectContainer.prototype.getObjectsUnderPoint = function (point) {
-  var out = [];
-  if (!point) return out;
-  var x = +point.x || 0, y = +point.y || 0;
-  function visit(container) {
-    var children = container && container._children;
-    if (!children) return;
-    for (var i = children.length - 1; i >= 0; i--) {
-      var child = children[i];
-      if (!child || child.visible === false || displayMaskOwners.has(child)) continue;
-      if (child.mask && !pointerBridge.maskContains(child.mask, x, y)) continue;
-      if (child instanceof DisplayObjectContainer) visit(child);
-      if (typeof child.hitTestPoint === 'function' && child.hitTestPoint(x, y, true)) out.push(child);
-    }
-  }
-  visit(this);
-  return out;
-};
-DisplayObjectContainer.prototype.hitTestPoint = function (x, y, shapeFlag) {
-  for (var i = this._children.length - 1; i >= 0; i--) {
-    var child = this._children[i];
-    if (child && child.visible !== false && !displayMaskOwners.has(child) && child.hitTestPoint(x, y, shapeFlag)) return true;
-  }
-  return DisplayObject.prototype.hitTestPoint.call(this, x, y, shapeFlag);
-};
 
 export function globalBounds(object, localBounds) {
   if (!object) return null;
@@ -578,6 +642,7 @@ export function mapBounds(bounds, mapPoint) {
 }
 
 export function displayBoundsInTarget(object, target, includeStrokes) {
+  materializeIndexedAuthoredChildren(object);
   function subtreeBounds(node) {
     if (node._scrollRect) return scrollViewportBounds(node);
     var bounds = localDisplayBounds(node, includeStrokes);

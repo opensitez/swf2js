@@ -161,7 +161,7 @@ describe('TextField.htmlText subset', () => {
   });
 
   it('condenses formatted Stats XML on the original Age of War 2 text field', async () => {
-    const { doc, diagnostics } = await parse(readFileSync('Swf/age-of-war-2.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/Swf/age-of-war-2.swf'));
     const { tags } = decode(doc, diagnostics);
     const { fullJs } = transpileActionScript(tags.filter(tag => tag.type === 'DoABC'), diagnostics,
       { sharedAvm2Runtime: true, deferAvm2Initializers: true });
@@ -221,8 +221,8 @@ describe('TextField.htmlText subset', () => {
   });
 
   it.each([
-    ['Swf/bubble-tanks-2.swf', 765, [1, 6]],
-    ['Swf/strike-force-heroes-2.swf', 1572, [1]],
+    ['archive/Swf/bubble-tanks-2.swf', 765, [1, 6]],
+    ['archive/Swf/strike-force-heroes-2.swf', 1572, [1]],
   ])('retains authored blank paragraphs in %s EditText %i', async (file, id, blankOffsets) => {
     const { doc, diagnostics } = await parse(readFileSync(file));
     const { symbolTable } = decode(doc, diagnostics);

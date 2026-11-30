@@ -109,6 +109,150 @@ describe('AS3 SimpleButton pointer input', () => {
     }
   });
 
+  it('keeps Sprite.startDrag tracking after the pointer leaves the canvas', () => {
+    const harness = createHarness(true);
+    try {
+      const { stage, builtins: { Sprite }, canvasListeners, windowListeners, canvas } = harness;
+      const sprite = stage.addChild(new Sprite());
+      Object.assign(sprite, { x: 10, y: 12 });
+      canvasListeners.pointermove[0](event({
+        clientX: 20, clientY: 24, pointerId: 1, pointerType: 'mouse', buttons: 0, target: canvas,
+      }));
+      sprite.startDrag(true);
+      expect([sprite.x, sprite.y]).toEqual([20, 24]);
+      windowListeners.pointermove[0](event({
+        clientX: 70, clientY: 55, pointerId: 1, pointerType: 'mouse', buttons: 0, target: {},
+      }));
+      expect([sprite.x, sprite.y]).toEqual([70, 55]);
+      sprite.stopDrag();
+      windowListeners.pointermove[0](event({
+        clientX: 5, clientY: 5, pointerId: 1, pointerType: 'mouse', buttons: 0, target: {},
+      }));
+      expect([sprite.x, sprite.y]).toEqual([70, 55]);
+    } finally {
+      harness.restore();
+    }
+  });
+
+  it('routes pointer hits through InteractiveObject.hitArea even when that Sprite is invisible', () => {
+    const harness = createHarness(true);
+    try {
+      const { stage, builtins: { Sprite }, canvasListeners, windowListeners, events } = harness;
+      const fill = (display, color, w = 40, h = 40) => {
+        display.graphics.beginFill(color);
+        display.graphics.drawRect(0, 0, w, h);
+        display.graphics.endFill();
+      };
+      const control = stage.addChild(new Sprite());
+      control.name = 'control';
+      control.x = 10;
+      control.y = 10;
+      fill(control, 0xff0000, 20, 20);
+      const area = stage.addChild(new Sprite());
+      area.name = 'area';
+      area.x = 60;
+      area.y = 10;
+      fill(area, 0x00ff00);
+      area.visible = false;
+      const clicks = [];
+      control.addEventListener('click', () => clicks.push('control'));
+      area.addEventListener('click', () => clicks.push('area'));
+      const click = (x, y) => {
+        canvasListeners.pointermove[0](event({
+          clientX: x, clientY: y, pointerId: 1, pointerType: 'mouse', buttons: 0,
+        }));
+        canvasListeners.pointerdown[0](event({
+          clientX: x, clientY: y, pointerId: 1, pointerType: 'mouse', buttons: 1,
+        }));
+        windowListeners.pointerup[0](event({
+          clientX: x, clientY: y, pointerId: 1, pointerType: 'mouse', buttons: 0,
+        }));
+      };
+
+      click(15, 15);
+      expect(clicks).toEqual(['control']);
+
+      control.hitArea = area;
+      click(15, 15);
+      expect(clicks).toEqual(['control']);
+      click(70, 20);
+      expect(clicks).toEqual(['control', 'control']);
+      expect(area.visible).toBe(false);
+
+      area.x = 20;
+      click(70, 20);
+      expect(clicks).toHaveLength(2);
+      click(30, 20);
+      expect(clicks).toHaveLength(3);
+
+      control.hitArea = null;
+      click(15, 15);
+      expect(clicks).toHaveLength(4);
+      click(30, 20);
+      expect(clicks).toHaveLength(4);
+    } finally {
+      harness.restore();
+    }
+  });
+
+  it('updates Sprite.dropTarget under the pointer during startDrag and keeps it after stopDrag', () => {
+    const harness = createHarness(true);
+    try {
+      const { stage, builtins: { Sprite, Shape }, canvasListeners } = harness;
+      const fill = (display, color) => {
+        display.graphics.beginFill(color);
+        display.graphics.drawRect(0, 0, 40, 40);
+        display.graphics.endFill();
+      };
+      const targetA = stage.addChild(new Sprite());
+      targetA.name = 'targetA';
+      targetA.x = 10;
+      targetA.y = 10;
+      fill(targetA, 0xff0000);
+      const targetB = stage.addChild(new Sprite());
+      targetB.name = 'targetB';
+      targetB.x = 60;
+      targetB.y = 10;
+      fill(targetB, 0x00ff00);
+      const dragged = stage.addChild(new Sprite());
+      dragged.name = 'dragged';
+      dragged.x = 0;
+      dragged.y = 0;
+      fill(dragged, 0x0000ff);
+      const move = (x, y) => canvasListeners.pointermove[0](event({
+        clientX: x, clientY: y, pointerId: 1, pointerType: 'mouse', buttons: 0,
+      }));
+
+      expect(dragged.dropTarget).toBe(null);
+      move(20, 20);
+      dragged.startDrag(true);
+      expect(dragged.dropTarget).toBe(targetA);
+      expect(dragged.dropTarget).not.toBe(dragged);
+
+      move(70, 20);
+      expect(dragged.dropTarget).toBe(targetB);
+
+      move(5, 80);
+      expect(dragged.dropTarget).toBe(null);
+
+      move(25, 25);
+      expect(dragged.dropTarget).toBe(targetA);
+      dragged.stopDrag();
+      move(70, 20);
+      expect(dragged.dropTarget).toBe(targetA);
+
+      const shapeSkin = stage.addChild(new Shape());
+      shapeSkin.x = 100;
+      shapeSkin.y = 10;
+      fill(shapeSkin, 0xffff00);
+      dragged.startDrag(true);
+      move(110, 20);
+      expect(dragged.dropTarget).toBe(shapeSkin);
+    } finally {
+      harness.restore();
+    }
+  });
+
   it('routes tip and eraser contacts with stable touch intent while leaving pen hover out', () => {
     const harness = createHarness(true);
     try {
@@ -145,6 +289,51 @@ describe('AS3 SimpleButton pointer input', () => {
       ]);
       expect(contacts[1].pressure).toBe(0.75);
       expect(contacts[4].clone().touchIntent).toBe(TouchEventIntent.ERASER);
+    } finally {
+      harness.restore();
+    }
+  });
+
+  it('routes stylus proximity hover separately from tip contact in touchPoint mode', () => {
+    const harness = createHarness(true);
+    try {
+      const { button, builtins, canvasListeners, windowListeners } = harness;
+      const { Multitouch, TouchEvent, TouchEventIntent } = builtins;
+      const proximity = [];
+      const contacts = [];
+      for (const type of [
+        TouchEvent.PROXIMITY_BEGIN, TouchEvent.PROXIMITY_MOVE, TouchEvent.PROXIMITY_END,
+        TouchEvent.PROXIMITY_OVER, TouchEvent.PROXIMITY_OUT,
+      ]) {
+        button.addEventListener(type, event => proximity.push(event));
+      }
+      for (const type of [TouchEvent.TOUCH_BEGIN, TouchEvent.TOUCH_END]) {
+        button.addEventListener(type, event => contacts.push(event.type));
+      }
+      function send(type, buttons, extra = {}) {
+        const callbacks = type === 'pointerup' || type === 'pointerleave' ? windowListeners : canvasListeners;
+        const list = callbacks[type] || canvasListeners[type];
+        list[0](event({ pointerType: 'pen', pointerId: 3, buttons, ...extra }));
+      }
+      Multitouch.inputMode = 'touchPoint';
+      Multitouch.mapTouchToMouse = false;
+      send('pointermove', 0);
+      send('pointermove', 0, { pressure: 0.1 });
+      send('pointerdown', 1, { pressure: 0.4 });
+      send('pointerup', 0, { pressure: 0 });
+      canvasListeners.pointerleave[0](event({ pointerType: 'pen', pointerId: 3, buttons: 0 }));
+      expect(contacts).toEqual(['touchBegin', 'touchEnd']);
+      expect(proximity.map(e => [e.type, e.touchPointID, e.touchIntent])).toEqual([
+        [TouchEvent.PROXIMITY_OVER, 3, TouchEventIntent.PEN],
+        [TouchEvent.PROXIMITY_BEGIN, 3, TouchEventIntent.PEN],
+        [TouchEvent.PROXIMITY_MOVE, 3, TouchEventIntent.PEN],
+        [TouchEvent.PROXIMITY_END, 3, TouchEventIntent.PEN],
+        [TouchEvent.PROXIMITY_OUT, 3, TouchEventIntent.PEN],
+        [TouchEvent.PROXIMITY_OVER, 3, TouchEventIntent.PEN],
+        [TouchEvent.PROXIMITY_BEGIN, 3, TouchEventIntent.PEN],
+        [TouchEvent.PROXIMITY_END, 3, TouchEventIntent.PEN],
+        [TouchEvent.PROXIMITY_OUT, 3, TouchEventIntent.PEN],
+      ]);
     } finally {
       harness.restore();
     }
@@ -406,7 +595,7 @@ describe('AS3 SimpleButton pointer input', () => {
     }
   });
 
-  it('bubbles touch roll transitions per contact and taps only a short same-target contact', () => {
+  it('dispatches touch roll transitions per contact without bubbling and taps only a short same-target contact', () => {
     const harness = createHarness(true);
     try {
       const { button, builtins, canvasListeners, windowListeners, stage } = harness;
@@ -419,8 +608,13 @@ describe('AS3 SimpleButton pointer input', () => {
       other.x = 30;
       other.width = other.height = 20;
       const events = [];
+      const record = e => events.push([e.type, e.touchPointID, e.target.name, e.relatedObject?.name, e.bubbles]);
       for (const type of ['touchOver', 'touchOut', 'touchRollOver', 'touchRollOut', 'touchTap']) {
-        stage.addEventListener(type, e => events.push([e.type, e.touchPointID, e.target.name, e.relatedObject?.name, e.bubbles]));
+        stage.addEventListener(type, record);
+      }
+      for (const clip of [button, other]) {
+        clip.addEventListener('touchRollOver', record);
+        clip.addEventListener('touchRollOut', record);
       }
       function contact(type, id, x, timeStamp) {
         const handlers = type === 'pointerdown' || type === 'pointermove' ? canvasListeners : windowListeners;
@@ -430,10 +624,10 @@ describe('AS3 SimpleButton pointer input', () => {
       contact('pointerdown', 2, 35, 0);
       contact('pointermove', 1, 35, 10);
       expect(events.splice(0)).toEqual([
-        ['touchOver', 1, 'first', undefined, true], ['touchRollOver', 1, 'first', undefined, true],
-        ['touchOver', 2, 'other', undefined, true], ['touchRollOver', 2, 'other', undefined, true],
-        ['touchOut', 1, 'first', 'other', true], ['touchRollOut', 1, 'first', 'other', true],
-        ['touchOver', 1, 'other', 'first', true], ['touchRollOver', 1, 'other', 'first', true],
+        ['touchRollOver', 1, 'first', undefined, false], ['touchOver', 1, 'first', undefined, true],
+        ['touchRollOver', 2, 'other', undefined, false], ['touchOver', 2, 'other', undefined, true],
+        ['touchOut', 1, 'first', 'other', true], ['touchRollOut', 1, 'first', 'other', false],
+        ['touchRollOver', 1, 'other', 'first', false], ['touchOver', 1, 'other', 'first', true],
       ]);
       contact('pointercancel', 2, 35, 20);
       contact('pointerup', 1, 5, 30);
@@ -443,7 +637,7 @@ describe('AS3 SimpleButton pointer input', () => {
       contact('pointerup', 4, 5, 1000);
       expect(events.filter(e => e[0] === 'touchTap')).toEqual([['touchTap', 3, 'first', undefined, true]]);
       expect(events.slice(0, 2)).toEqual([
-        ['touchOut', 2, 'other', undefined, true], ['touchRollOut', 2, 'other', undefined, true],
+        ['touchOut', 2, 'other', undefined, true], ['touchRollOut', 2, 'other', undefined, false],
       ]);
       expect(stage.focus).toBeNull();
     } finally {
@@ -898,6 +1092,33 @@ describe('AS3 SimpleButton pointer input', () => {
     }
   });
 
+  it('dispatches mouseWheelHorizontal for browser deltaX with the same hit target as vertical wheel', () => {
+    const { canvasListeners, stage, button, builtins, restore } = createHarness(true);
+    try {
+      button.x = 2;
+      const horizontal = [];
+      const vertical = [];
+      stage.addEventListener(builtins.MouseEvent.MOUSE_WHEEL_HORIZONTAL, (e) => {
+        horizontal.push([e.target === button ? 'button' : e.target === stage ? 'stage' : 'other',
+          e.type, e.stageX, e.localX, e.delta, e.bubbles]);
+      });
+      stage.addEventListener(builtins.MouseEvent.MOUSE_WHEEL, (e) => {
+        vertical.push([e.type, e.delta]);
+      });
+      canvasListeners.wheel[0](event({ buttons: 0, deltaMode: 1, deltaY: 0, deltaX: -2 }));
+      canvasListeners.wheel[0](event({ buttons: 0, deltaMode: 0, deltaY: 0, deltaX: 80 }));
+      canvasListeners.wheel[0](event({ buttons: 0, deltaMode: 1, deltaY: -1, deltaX: 3, clientX: 40 }));
+      expect(horizontal).toEqual([
+        ['button', 'mouseWheelHorizontal', 5, 3, 2, true],
+        ['button', 'mouseWheelHorizontal', 5, 3, -2, true],
+        ['stage', 'mouseWheelHorizontal', 40, 40, -3, true],
+      ]);
+      expect(vertical).toEqual([['mouseWheel', 1]]);
+    } finally {
+      restore();
+    }
+  });
+
   it('routes wheel input through the authored pointer pick in display order', () => {
     const { canvas, canvasListeners, stage, button, runtime, builtins, restore } = createHarness(true);
     try {
@@ -1003,6 +1224,136 @@ describe('AS3 SimpleButton pointer input', () => {
       expect(parentRolls).toEqual([parent, parent]);
     } finally {
       restore();
+    }
+  });
+
+  it('sends nested roll-over from the outside in and roll-out from the inside out', () => {
+    const { canvasListeners, stage, button, builtins, restore } = createHarness(false);
+    try {
+      const { MouseEvent, Sprite } = builtins;
+      const parent = new Sprite();
+      stage.addChild(parent);
+      stage.removeChild(button);
+      parent.addChild(button);
+      const order = [];
+      parent.addEventListener(MouseEvent.ROLL_OVER, () => order.push('parent-over'));
+      parent.addEventListener(MouseEvent.ROLL_OUT, () => order.push('parent-out'));
+      button.addEventListener(MouseEvent.ROLL_OVER, () => order.push('child-over'));
+      button.addEventListener(MouseEvent.ROLL_OUT, () => order.push('child-out'));
+      canvasListeners.mousemove[0](event({ buttons: 0 }));
+      expect(order).toEqual(['parent-over', 'child-over']);
+      canvasListeners.mouseleave[0](event({ clientX: 100, buttons: 0 }));
+      expect(order).toEqual(['parent-over', 'child-over', 'child-out', 'parent-out']);
+    } finally {
+      restore();
+    }
+  });
+
+  it('sends nested touch roll-over from the outside in and roll-out from the inside out', () => {
+    const harness = createHarness(true);
+    try {
+      const { canvasListeners, windowListeners, stage, button, builtins } = harness;
+      const { Multitouch, Sprite } = builtins;
+      Multitouch.inputMode = 'touchPoint';
+      Multitouch.mapTouchToMouse = false;
+      const parent = stage.addChild(new Sprite());
+      stage.removeChild(button);
+      parent.addChild(button);
+      parent.name = 'parent';
+      button.name = 'child';
+      const order = [];
+      const record = e => order.push(`${e.currentTarget.name}:${e.type}:${e.bubbles}`);
+      for (const type of ['touchRollOver', 'touchRollOut', 'touchOver', 'touchOut']) {
+        parent.addEventListener(type, record);
+        button.addEventListener(type, record);
+      }
+      function contact(type, x) {
+        const handlers = type === 'pointerup' || type === 'pointercancel' ? windowListeners : canvasListeners;
+        handlers[type][0](event({ pointerType: 'touch', pointerId: 1, clientX: x, clientY: 5 }));
+      }
+      contact('pointerdown', 5);
+      expect(order).toEqual([
+        'parent:touchRollOver:false', 'child:touchRollOver:false',
+        'child:touchOver:true', 'parent:touchOver:true',
+      ]);
+      contact('pointerup', 80);
+      expect(order.slice(4)).toEqual([
+        'child:touchOut:true', 'parent:touchOut:true',
+        'child:touchRollOut:false', 'parent:touchRollOut:false',
+      ]);
+    } finally {
+      harness.restore();
+    }
+  });
+
+  it('picks a programmatic control through Shape and linked skins under layout scale overrides', () => {
+    const harness = createHarness(true);
+    try {
+      const { canvasListeners, windowListeners, stage, button, builtins, runtime } = harness;
+      stage.removeChild(button);
+      const { Sprite, Shape, MouseEvent } = builtins;
+      class LayoutControl extends Sprite {
+        get scaleX() { return this.layoutScaleX ?? 1; }
+        set scaleX(value) { this.layoutScaleX = value; }
+        get scaleY() { return this.layoutScaleY ?? 1; }
+        set scaleY(value) { this.layoutScaleY = value; }
+      }
+      const control = stage.addChild(new LayoutControl());
+      control.x = 10;
+      control.y = 4;
+      control.scaleX = 3;
+      control.scaleY = 2;
+      const skin = control.addChild(new Shape());
+      skin.graphics.beginFill(0xff0000);
+      skin.graphics.drawRect(0, 0, 16, 10);
+      skin.graphics.endFill();
+      skin.x = 2;
+      skin.y = 1;
+      const events = [];
+      control.addEventListener(MouseEvent.CLICK, e => events.push(e.target));
+      function click(x, y) {
+        canvasListeners.pointerdown[0](event({
+          clientX: x, clientY: y, pointerId: 1, pointerType: 'mouse', isPrimary: true, buttons: 1,
+        }));
+        windowListeners.pointerup[0](event({
+          clientX: x, clientY: y, pointerId: 1, pointerType: 'mouse', isPrimary: true, buttons: 0,
+        }));
+      }
+      click(14, 7);
+      expect(events).toEqual([control]);
+      events.length = 0;
+      click(40, 7);
+      expect(events).toEqual([]);
+
+      control.removeChild(skin);
+      const linked = control.addChild(new Sprite());
+      linked.mouseEnabled = false;
+      linked.x = 20;
+      linked.y = 0;
+      linked.graphics.beginFill(0x00ff00);
+      linked.graphics.drawRect(0, 0, 8, 8);
+      linked.graphics.endFill();
+      click(32, 6);
+      expect(events).toEqual([control]);
+      events.length = 0;
+      click(14, 7);
+      expect(events).toEqual([]);
+
+      linked.mouseEnabled = true;
+      linked._swoofStandaloneArtworkId = 'skin';
+      const { Point } = builtins;
+      runtime.registerAuthoredMaskSource(linked, {
+        hitArtwork(clip, x, y) {
+          const local = clip.globalToLocal(new Point(x, y));
+          return local.x >= 0 && local.y >= 0 && local.x < 8 && local.y < 8;
+        },
+      });
+      // mouseEnabled skins still route to the control through the linked-artwork helper.
+      linked.mouseEnabled = false;
+      click(32, 6);
+      expect(events).toEqual([control]);
+    } finally {
+      harness.restore();
     }
   });
 

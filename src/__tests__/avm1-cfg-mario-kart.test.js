@@ -10,7 +10,7 @@ import { parse } from '../parser/swf-parser.js';
 import { transpileActionScript } from '../transpiler/actionscript.js';
 import { SWFLIB_SOURCE } from '../runtime/index.js';
 
-const fixture = 'flasharchive/Mario Kart Flash.swf';
+const fixture = 'archive/flasharchive/Mario Kart Flash.swf';
 
 it('runs Mario Kart Flash’s authored preloader using the adjacent action data', async () => {
   const bytes = new Uint8Array(readFileSync(fixture));

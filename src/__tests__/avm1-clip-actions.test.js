@@ -67,7 +67,7 @@ function mountAvm1Fixture(displayList, fullJs, frameRate = 24, {
 }
 
 it('keeps the authored Line Rider file dialog addressable when it contains a field named name', async () => {
-  const { doc, diagnostics } = await parse(readFileSync('Swf/linerider1.swf'));
+  const { doc, diagnostics } = await parse(readFileSync('archive/Swf/linerider1.swf'));
   const { tags, symbolTable } = decode(doc, diagnostics);
   const { characters } = buildDisplayList(tags, symbolTable, diagnostics);
   const dialog = characters[240].frames[0].places.find(place => place.name === 'fileDialog');
@@ -166,8 +166,42 @@ it('keeps a nested AVM1 input callback on the original timeline scope and its ow
   expect([root.loader.existingSetting, root.loader.receivedRelease]).toEqual([true, true]);
 });
 
+it('delivers one AVM1 press and release for a primary touch and ignores the compatibility mouse events', () => {
+  const { root, handlers, canvas } = mountAvm1Fixture({
+    frames: [{ places: [{ name: 'pad', depth: 1, characterId: 1 }] }],
+    characters: { 1: { type: 'sprite', frames: [{}], bounds: { x: 0, y: 0, w: 80, h: 40 } } },
+  }, AVM1_RUNTIME_STUB);
+  const order = [];
+  root.pad.onPress = function () { order.push('press'); };
+  root.pad.onRelease = function () { order.push('release'); };
+  let captured = null;
+  canvas.setPointerCapture = id => { captured = id; };
+  const send = (type, pointerType) => {
+    const event = {
+      target: canvas, pointerId: 7, pointerType, button: 0,
+      buttons: type.endsWith('down') ? 1 : 0, clientX: 5, clientY: 5, isPrimary: true,
+      preventDefault() { this.defaultPrevented = true; },
+    };
+    for (const handler of handlers.get(type) ?? []) handler(event);
+    return event;
+  };
+  const down = send('pointerdown', 'touch');
+  send('mousedown', 'touch');
+  send('pointerup', 'touch');
+  send('mouseup', 'touch');
+  expect(order).toEqual(['press', 'release']);
+  expect(captured).toBe(7);
+  expect(down.defaultPrevented).toBe(true);
+  order.length = 0;
+  send('pointerdown', 'mouse');
+  send('mousedown', 'mouse');
+  send('pointerup', 'mouse');
+  send('mouseup', 'mouse');
+  expect(order).toEqual(['press', 'release']);
+});
+
 it.each([true, false])('uses the original Minesweeper hit-area artwork with PointerEvent=%s', async pointerEvents => {
-  const { doc, diagnostics } = await parse(readFileSync('flasharchive/Minesweeper.swf'));
+  const { doc, diagnostics } = await parse(readFileSync('archive/flasharchive/Minesweeper.swf'));
   const { tags, symbolTable } = decode(doc, diagnostics);
   const { characters } = buildDisplayList(tags, symbolTable, diagnostics);
   const location = (x, y) => ({ a: 1, b: 0, c: 0, d: 1, tx: x * 20, ty: y * 20 });
@@ -208,7 +242,7 @@ it.each([true, false])('uses the original Minesweeper hit-area artwork with Poin
 });
 
 it('selects the original Minesweeper difficulty and keeps the covered board after Play', async () => {
-  const { doc, diagnostics } = await parse(readFileSync('flasharchive/Minesweeper.swf'));
+  const { doc, diagnostics } = await parse(readFileSync('archive/flasharchive/Minesweeper.swf'));
   const { tags, symbolTable } = decode(doc, diagnostics);
   const options = { swfVersion: doc.header.version };
   const { fullJs } = transpileActionScript(tags, diagnostics, options);
@@ -267,7 +301,7 @@ it('selects the original Minesweeper difficulty and keeps the covered board afte
 });
 
 it('follows the original Riddle Transfer 2 Play Game and Credits buttons', async () => {
-  const { doc, diagnostics } = await parse(readFileSync('flasharchive/Riddle School - Transfer 2.swf'));
+  const { doc, diagnostics } = await parse(readFileSync('archive/flasharchive/Riddle School - Transfer 2.swf'));
   const { tags, symbolTable } = decode(doc, diagnostics);
   const originalFrames = buildFramesFromTags(tags);
   const menu = originalFrames.findIndex(frame => frame.label === 'mainmenu');
@@ -298,7 +332,7 @@ it('follows the original Riddle Transfer 2 Play Game and Credits buttons', async
 });
 
 it('uses clip-local pointer coordinates and a wrapped angle in Portal Flash’s authored weapon action', async () => {
-  const { doc, diagnostics } = await parse(readFileSync('flasharchive/Portal Flash.swf'));
+  const { doc, diagnostics } = await parse(readFileSync('archive/flasharchive/Portal Flash.swf'));
   const { tags } = decode(doc, diagnostics);
   const actor = tags.find(tag => tag.type === 'Sprite' && tag.characterId === 972);
   const [weaponTag, weapon] = actor.tags.filter(tag => tag.code === TAG.PlaceObject2)
@@ -348,7 +382,7 @@ it('uses clip-local pointer coordinates and a wrapped angle in Portal Flash’s 
 });
 
 it('clears Riddle School 3’s authored mouse state on outside release or input cancellation', async () => {
-  const { doc, diagnostics } = await parse(readFileSync('flasharchive/Riddle School 3.swf'));
+  const { doc, diagnostics } = await parse(readFileSync('archive/flasharchive/Riddle School 3.swf'));
   const { tags } = decode(doc, diagnostics);
   const authored = tags.find(tag => tag.type === 'DoAction' && Buffer.from(tag.bytecode).includes('mouseIzDown\0'));
   const { fullJs } = transpileActionScript([authored], diagnostics, { swfVersion: doc.header.version });
@@ -404,7 +438,7 @@ it('clears Riddle School 3’s authored mouse state on outside release or input 
 });
 
 it('honors the Caps Lock state in N’s authored debug tick', async () => {
-  const { doc, diagnostics } = await parse(readFileSync('flasharchive/N.swf'));
+  const { doc, diagnostics } = await parse(readFileSync('archive/flasharchive/N.swf'));
   const { tags } = decode(doc, diagnostics);
   const authored = tags.find(tag => tag.type === 'DoAction' && Buffer.from(tag.bytecode).includes('App_Tick_RunningGame_Debug\0'));
   const { fullJs } = transpileActionScript([authored], diagnostics, { swfVersion: doc.header.version });
@@ -472,6 +506,52 @@ it('broadcasts AVM1 Key events to script listeners once until they are removed',
   keyup('d');
   expect(root.listener.events).toHaveLength(2);
   expect(root.panel.downCount).toBe(2);
+});
+
+it('delivers AVM1 key events from the parent through siblings from back to front', () => {
+  const { root, keydown } = mountAvm1Fixture({
+    frames: [{ places: [{ depth: 2, characterId: 2, name: 'authored' }] }],
+    characters: { 2: { type: 'sprite', frames: [{}] } },
+  }, `${AVM1_RUNTIME_STUB}
+    FRAME_SCRIPTS[0] = FRAME_SCRIPTS[0] || [];
+    FRAME_SCRIPTS[0].push(function () {
+      root.order = [];
+      root.onKeyDown = function () { root.order.push('root'); };
+      root.authored.onKeyDown = function () { root.order.push('authored'); };
+      var back = root.createEmptyMovieClip('back', -3);
+      var front = root.createEmptyMovieClip('front', 4);
+      back.onKeyDown = function () { root.order.push('back'); };
+      front.onKeyDown = function () { root.order.push('front'); };
+    });
+  `);
+  keydown('a', false, 65);
+  expect(root.authored.getDepth()).toBe(2 - 16384);
+  expect([root.back.getDepth(), root.front.getDepth()]).toEqual([-3, 4]);
+  expect(root.order).toEqual(['root', 'authored', 'back', 'front']);
+});
+
+it('runs AVM1 clip key events before listeners and holds new registrations for the next key', () => {
+  const { root, keydown } = mountAvm1Fixture({
+    frames: [{ places: [{ depth: 1, characterId: 2, name: 'panel' }] }],
+    characters: { 2: { type: 'sprite', frames: [{}] } },
+  }, `${AVM1_RUNTIME_STUB}
+    FRAME_SCRIPTS[0] = FRAME_SCRIPTS[0] || [];
+    FRAME_SCRIPTS[0].push(function () {
+      root.order = [];
+      root.early = { onKeyDown() { root.order.push('early'); globals.Key.removeListener(root.second); globals.Key.addListener(root.nested); } };
+      root.second = { onKeyDown() { root.order.push('second'); } };
+      root.nested = { onKeyDown() { root.order.push('nested'); } };
+      root.late = { onKeyDown() { root.order.push('late'); } };
+      root.panel.onKeyDown = function () { root.order.push('clip'); globals.Key.addListener(root.late); };
+      globals.Key.addListener(root.early);
+      globals.Key.addListener(root.second);
+    });
+  `);
+  keydown('a', false, 65);
+  expect(root.order).toEqual(['clip', 'early']);
+  root.order.length = 0;
+  keydown('b', false, 66);
+  expect(root.order).toEqual(['clip', 'early', 'late', 'nested']);
 });
 
 it('releases held AVM1 keys once on blur with their own key and character codes', () => {
@@ -543,7 +623,7 @@ it('writes timeline variables from an AVM1 listener while preserving its receive
 });
 
 it('changes the timeline level from Tetris’s authored difficulty button', async () => {
-  const { doc, diagnostics } = await parse(readFileSync('flasharchive/Tetris.swf'));
+  const { doc, diagnostics } = await parse(readFileSync('archive/flasharchive/Tetris.swf'));
   const { tags } = decode(doc, diagnostics);
   const settings = tags.find(tag => tag.type === 'DoAction' && Buffer.from(tag.bytecode).includes('checkButtons\0'));
   const { fullJs } = transpileActionScript([settings], diagnostics, { swfVersion: doc.header.version });
@@ -662,7 +742,7 @@ it('delivers held rollovers to AVM1 sprites while preserving captured releases',
 });
 
 it('shows and hides the HUD in Flash Sonic’s authored level keyboard action', async () => {
-  const { doc, diagnostics } = await parse(readFileSync('flasharchive/Flash Sonic.swf'));
+  const { doc, diagnostics } = await parse(readFileSync('archive/flasharchive/Flash Sonic.swf'));
   const tag = doc.tags.find(tag => tag.code === TAG.PlaceObject2 && Buffer.from(tag.data).includes('HOME\0'));
   const placed = decodeTag(tag, { header: doc.header }, diagnostics);
   expect(placed.name).toBe('sonic1');
@@ -688,7 +768,7 @@ it('shows and hides the HUD in Flash Sonic’s authored level keyboard action', 
 });
 
 it('uses the viewport for Line Rider’s authored AVM1 noScale stage', async () => {
-  const { doc, diagnostics } = await parse(readFileSync('Swf/linerider1.swf'));
+  const { doc, diagnostics } = await parse(readFileSync('archive/Swf/linerider1.swf'));
   const { tags } = decode(doc, diagnostics);
   const authored = tags.find(tag => tag.type === 'DoAction' && Buffer.from(tag.bytecode).includes('noScale\0'));
   const { fullJs } = transpileActionScript([authored], diagnostics, { swfVersion: doc.header.version });
@@ -760,7 +840,7 @@ it('picks authored buttons within the live AVM1 noScale viewport', () => {
 });
 
 it('runs Line Rider’s linked UIObject stop action on its own movie clip playhead', async () => {
-  const { doc, diagnostics } = await parse(readFileSync('Swf/linerider1.swf'));
+  const { doc, diagnostics } = await parse(readFileSync('archive/Swf/linerider1.swf'));
   const { tags } = decode(doc, diagnostics);
   const linkage = tags.filter(tag => tag.type === 'ExportAssets').flatMap(tag => tag.assets)
     .find(asset => asset.name === 'UIObject');
@@ -810,13 +890,31 @@ it('runs a dynamically attached linked class load before its first EnterFrame', 
   };
 
   timeline.tick();
-  const attached = [['replaced', 'construct'], ['replaced', 'first frame'],
-    ['runner', 'construct'], ['runner', 'first frame']];
+  const attached = [['replaced', 'construct'], ['runner', 'construct'],
+    ['replaced', 'first frame'], ['runner', 'first frame']];
   expect(root.events).toEqual(attached);
   timeline.tick();
   expect(root.events).toEqual([...attached, ['runner', 'load', 42], ['runner', 'frame']]);
   timeline.tick();
   expect(root.events).toEqual([...attached, ['runner', 'load', 42], ['runner', 'frame'], ['runner', 'frame']]);
+});
+
+it('lets an attached sprite frame see fields the caller assigns after attachMovie', () => {
+  const { root, timeline } = mountAvm1Fixture({
+    frames: [{}], characters: { 1: { type: 'sprite', frames: [{}] } },
+  }, `
+    var EXPORT_ASSETS = [{ id: 1, name: 'Unit' }];
+    ${AVM1_RUNTIME_STUB}
+    SPRITE_FRAME_SCRIPTS[1] = [[function () { this.reward = this.id * 2; }]];
+  `);
+  root.onEnterFrame = function () {
+    delete root.onEnterFrame;
+    const unit = root.attachMovie('Unit', 'unit', 1);
+    unit.id = 5;
+  };
+  timeline.tick();
+  expect(root.unit.id).toBe(5);
+  expect(root.unit.reward).toBe(10);
 });
 
 it.each([5, 6])('dispatches nested clip actions using SWF %i event flag widths', async version => {
@@ -1083,6 +1181,57 @@ it('broadcasts pointer down and up once and targets the separate button transiti
   expect(Array.from(root.events).sort()).toEqual(['button:onMouseUp', 'button:onReleaseOutside', 'other:onMouseUp']);
 });
 
+it('captures an AVM1 press so a release outside the browser window still broadcasts mouse-up', () => {
+  const { root, handlers, canvas } = mountAvm1Fixture({ frames: [{}], characters: {} }, `${AVM1_RUNTIME_STUB}
+    root.ups = [];
+    root.onMouseUp = function () { root.ups.push([root._xmouse, root._ymouse]); };
+  `);
+  const captured = [];
+  canvas.setPointerCapture = id => captured.push(id);
+  function send(type, x, y) {
+    const event = {
+      pointerId: 9, button: 0, buttons: type === 'pointerdown' ? 1 : 0, isPrimary: true,
+      pointerType: 'mouse', target: canvas, clientX: x, clientY: y, preventDefault() {},
+    };
+    for (const listener of handlers.get(type) ?? []) listener(event);
+  }
+  send('pointerdown', 10, 12);
+  expect(captured).toEqual([9]);
+  expect([root._xmouse, root._ymouse]).toEqual([10, 12]);
+  send('pointerup', -30, -8);
+  expect(root.ups).toEqual([[-30, -8]]);
+});
+
+it('broadcasts AVM1 mouse events from back to front and holds listener changes for the next event', () => {
+  const { root, handlers, canvas } = mountAvm1Fixture({
+    frames: [{ places: [{ depth: 2, characterId: 2, name: 'authored' }] }],
+    characters: { 2: { type: 'sprite', frames: [{}] } },
+  }, `${AVM1_RUNTIME_STUB}
+    FRAME_SCRIPTS[0] = FRAME_SCRIPTS[0] || [];
+    FRAME_SCRIPTS[0].push(function () {
+      root.order = [];
+      root.onMouseDown = function () { root.order.push('root'); };
+      root.authored.onMouseDown = function () { root.order.push('authored'); globals.Mouse.addListener(root.late); };
+      var back = root.createEmptyMovieClip('back', -3);
+      var front = root.createEmptyMovieClip('front', 4);
+      back.onMouseDown = function () { root.order.push('back'); };
+      front.onMouseDown = function () { root.order.push('front'); };
+      root.early = { onMouseDown() { root.order.push('early'); globals.Mouse.removeListener(root.second); } };
+      root.second = { onMouseDown() { root.order.push('second'); } };
+      root.late = { onMouseDown() { root.order.push('late'); } };
+      globals.Mouse.addListener(root.early);
+      globals.Mouse.addListener(root.second);
+    });
+  `);
+  const down = { pointerId: 1, button: 0, buttons: 1, isPrimary: true, target: canvas,
+    clientX: 5, clientY: 5, preventDefault() {} };
+  for (const listener of handlers.get('pointerdown') ?? []) listener(down);
+  expect(root.order).toEqual(['root', 'authored', 'back', 'front', 'early']);
+  root.order.length = 0;
+  for (const listener of handlers.get('pointerdown') ?? []) listener(down);
+  expect(root.order).toEqual(['root', 'authored', 'back', 'front', 'early', 'late']);
+});
+
 it.each(['pointermove', 'mousemove'])('broadcasts %s once after updating stage coordinates', input => {
   const { root, handlers, canvas } = mountAvm1Fixture({
     frames: [{ places: [
@@ -1261,7 +1410,7 @@ it.each([
   ['Motherload', 49],
   ['Super Smash Flash', 2528],
 ])('notifies the original %s scrollbar component registered with its TextField', async (title, spriteId) => {
-  const source = readFileSync(new URL(`../../flasharchive/${title}.swf`, import.meta.url));
+  const source = readFileSync(new URL(`../../archive/flasharchive/${title}.swf`, import.meta.url));
   const { doc, diagnostics } = await parse(source);
   const { tags } = decode(doc, diagnostics);
   const init = tags.find(tag => tag.type === 'DoInitAction' && tag.spriteId === spriteId);
@@ -1304,7 +1453,7 @@ it.each([
 });
 
 it('runs Motherload root library initializers when their frames are reached and only once per movie', async () => {
-  const { doc, diagnostics } = await parse(readFileSync('flasharchive/Motherload.swf'));
+  const { doc, diagnostics } = await parse(readFileSync('archive/flasharchive/Motherload.swf'));
   const { tags } = decode(doc, diagnostics);
   const initializers = new Map();
   let frame = 0;
@@ -1350,7 +1499,7 @@ it('runs Motherload root library initializers when their frames are reached and 
 });
 
 it('registers Minecraft TD library classes in tag order before the same frame’s placements', async () => {
-  const { doc, diagnostics } = await parse(readFileSync('flasharchive/Minecraft TD.swf'));
+  const { doc, diagnostics } = await parse(readFileSync('archive/flasharchive/Minecraft TD.swf'));
   const { tags } = decode(doc, diagnostics);
   const secondFrame = [];
   let frame = 0;
@@ -1438,6 +1587,27 @@ it('finishes the active load handler before dispatching loads from sprite naviga
   `);
   expect(root.events).toEqual([['initializations', 1], ['frame', 2, 'function'], ['first', true], ['second', true]]);
   expect(selection.getFocus()).toBe('_level0.map.second.focusTarget');
+});
+
+it('round-trips Selection focus through unnamed depth path segments', () => {
+  const { root, selection } = mountAvm1Fixture({
+    frames: [{ places: [] }],
+    characters: {},
+  }, AVM1_RUNTIME_STUB);
+  const holder = root.createEmptyMovieClip('holder', 1);
+  const unnamed = holder.createEmptyMovieClip('temp', 7);
+  unnamed.focusEnabled = true;
+  delete holder.temp;
+  unnamed.name = '';
+  expect(unnamed.getDepth()).toBe(7);
+  expect(selection.setFocus(unnamed)).toBe(true);
+  expect(selection.getFocus()).toBe('_level0.holder.#7');
+  expect(unnamed._target).toBe('/holder/#7');
+  selection.setFocus(null);
+  expect(selection.setFocus('_level0.holder.#7')).toBe(true);
+  expect(selection.getFocus()).toBe('_level0.holder.#7');
+  expect(selection.setFocus('/holder/#7')).toBe(true);
+  expect(selection.getFocus()).toBe('_level0.holder.#7');
 });
 
 it('resolves relative Selection focus paths from lifecycle, frame and mouse callback clips', () => {
@@ -1596,7 +1766,7 @@ it('picks script-drawn AVM1 controls by painted depth, geometry and masks on pri
 });
 
 it('dispatches authored roll events on a clip with no press or release handler', async () => {
-  const { doc, diagnostics } = await parse(readFileSync('flasharchive/Duck Life 2 - World Champion.swf'));
+  const { doc, diagnostics } = await parse(readFileSync('archive/flasharchive/Duck Life 2 - World Champion.swf'));
   const { tags, symbolTable } = decode(doc, diagnostics);
   const place = tags.find(tag => tag.characterId === 59 && tag.depth === 20 && tag.clipActions?.length === 2);
   expect(place.clipActions.map(action => action.eventFlags)).toEqual([0x2000, 0x4000]);
@@ -1623,7 +1793,7 @@ it('dispatches authored roll events on a clip with no press or release handler',
 });
 
 it('runs each unnamed Doodle Jump placement’s load and release actions on its own instance', async () => {
-  const { doc } = await parse(readFileSync('flasharchive/Doodle Jump.swf'));
+  const { doc } = await parse(readFileSync('archive/flasharchive/Doodle Jump.swf'));
   const { tags, symbolTable } = decode(doc);
   const displayList = buildDisplayList(tags, symbolTable);
   const { fullJs } = transpileActionScript(tags);
@@ -1671,6 +1841,53 @@ it('runs each unnamed Doodle Jump placement’s load and release actions on its 
   expect(releases).toBe(0);
   second.removeMovieClip();
   expect(selection.getFocus()).toBeNull();
+});
+
+it('activates focused controls with Space while the page body still has DOM focus', () => {
+  const engine = generateTimelineEngine({ frames: [{ places: [] }], characters: {} }, {
+    stageW: 240, stageH: 400, frameRate: 24, frameCount: 1,
+  });
+  const windowHandlers = { keydown: [], keyup: [] };
+  const canvas = { width: 240, height: 400, style: {}, focus() {}, setPointerCapture() {},
+    getBoundingClientRect: () => ({ width: 240, height: 400, left: 0, top: 0 }),
+    addEventListener() {},
+  };
+  const body = { nodeName: 'BODY' };
+  const document = {
+    activeElement: body,
+    body,
+    documentElement: { nodeName: 'HTML' },
+    getElementById: id => id === 'stage' ? canvas : null,
+    createElement: () => ({ getContext: () => null }),
+  };
+  const sandbox = {
+    STAGE_WIDTH: 240, STAGE_HEIGHT: 400, FRAME_RATE: 24, BACKGROUND: '#fff', loaded: {},
+    document, ctx: new Proxy({ canvas, globalAlpha: 1 }, { get: (t, k) => t[k] ?? (() => {}) }),
+    PointerEvent: function () {},
+    Path2D: class { moveTo() {} lineTo() {} closePath() {} },
+    requestAnimationFrame: () => 1,
+    addEventListener(type, handler) { (windowHandlers[type] ??= []).push(handler); },
+  };
+  sandbox.window = sandbox;
+  const { root, selection } = runInNewContext(`
+    ${SWFLIB_SOURCE}
+    ${engine}
+    var __swoof_root = timeline;
+    ${AVM1_RUNTIME_STUB}
+    window.__swoof = { root, timeline };
+    timeline.enter();
+    ({ root, selection: Selection });
+  `, sandbox);
+  const button = root.createEmptyMovieClip('start', 1);
+  button.focusEnabled = true;
+  button.buttonMode = true;
+  let clicks = 0;
+  button.onRelease = () => { clicks++; };
+  expect(selection.setFocus(button)).toBe(true);
+  const event = { target: body, key: ' ', keyCode: 32, preventDefault() { this.defaultPrevented = true; } };
+  for (const listener of windowHandlers.keydown) listener(event);
+  expect(clicks).toBe(1);
+  expect(event.defaultPrevented).toBe(true);
 });
 
 it('tabs to and activates an authored DefineButton with its transformed focus outline', () => {

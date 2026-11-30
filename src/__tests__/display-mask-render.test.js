@@ -115,7 +115,7 @@ describe('programmatic display masks', () => {
 
 describe('authored timeline masks', () => {
   it('preserves the original Blocks mask placement through removal, reattachment and explicit unset', async () => {
-    const { doc, diagnostics } = await parse(readFileSync('Swf/blocks.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/Swf/blocks.swf'));
     const symbolTable = new SymbolTable();
     for (const [id, tagCode] of [[67, TAG.DefineSprite], [50, TAG.DefineSprite], [49, TAG.DefineShape]]) {
       const tag = doc.tags.find(entry => entry.code === tagCode && (entry.data[0] | (entry.data[1] << 8)) === id);
@@ -432,7 +432,7 @@ describe('authored timeline masks', () => {
 
     expect(root.target.localToGlobal({ x: 2, y: 2 })).toEqual({ x: 43.5, y: 27 });
     expect(root.target.globalToLocal({ x: 43.5, y: 27 })).toEqual({ x: 2, y: 2 });
-    expect(root.target.hitTest(43.5, 27, true)).toBe(true);
+    expect(root.target.hitTest(9, 6, true)).toBe(true);
     const click = (x, y) => {
       for (const type of ['pointerdown', 'pointerup']) {
         const event = { clientX: x, clientY: y, button: 0, pointerId: 1, isPrimary: true,

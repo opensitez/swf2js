@@ -55,4 +55,25 @@ describe('TextField scrolling', () => {
     expect(field.maxScrollH).toBe(0);
     expect(field.scrollH).toBe(0);
   });
+
+  it('scrolls scrollH from mouseWheelHorizontal notches', () => {
+    const runtime = makeRuntime();
+    const field = new runtime.builtins.TextField();
+    field.width = 50;
+    field.height = 20;
+    field.wordWrap = false;
+    field.multiline = false;
+    field.text = 'abcdefghij';
+    runtime.renderDisplayTree(makeContext(), field);
+    expect(field.maxScrollH).toBe(50);
+    expect(runtime.scrollCanvasTextHorizontal(field, -1)).toBe(true);
+    expect(field.scrollH).toBe(40);
+    expect(runtime.scrollCanvasTextHorizontal(field, -1)).toBe(true);
+    expect(field.scrollH).toBe(50);
+    expect(runtime.scrollCanvasTextHorizontal(field, -1)).toBe(false);
+    expect(runtime.scrollCanvasTextHorizontal(field, 1)).toBe(true);
+    expect(field.scrollH).toBe(10);
+    field.wordWrap = true;
+    expect(runtime.scrollCanvasTextHorizontal(field, 1)).toBe(false);
+  });
 });

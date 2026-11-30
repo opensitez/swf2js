@@ -301,15 +301,38 @@ export class Rectangle {
   }
 }
 
-/** AS3 Vector.<T> — returns an Array, so this stays a function. */
-export function Vector(length, fixed) {
-  var a = [];
-  a.length = length | 0;
-  a.fixed = !!fixed;
-  Object.defineProperty(a, '__swoofVectorType', { value: 'Object', writable: true, configurable: true, enumerable: false });
-  Object.defineProperty(a, '__swoofVectorTypeName', { value: 'Object', writable: true, configurable: true, enumerable: false });
-  return a;
+/**
+ * AS3 `Vector.<Object>` — Array subclass with fixed-length + type tags.
+ * Callable without `new` (Flash cast / construction style).
+ */
+class VectorBase extends Array {
+  constructor(length = 0, fixed = false) {
+    const count = length == null ? 0 : Number(length) | 0;
+    if (count < 0) throw new RangeError('Vector length must not be negative');
+    super(count);
+    this.fixed = !!fixed;
+    Object.defineProperty(this, '__swoofVectorType', {
+      value: 'Object', writable: true, configurable: true, enumerable: false,
+    });
+    Object.defineProperty(this, '__swoofVectorTypeName', {
+      value: 'Object', writable: true, configurable: true, enumerable: false,
+    });
+  }
 }
+Object.defineProperty(VectorBase, '__swoofVector', { value: true });
+
+export const Vector = new Proxy(VectorBase, {
+  apply(_target, _thisArg, args) {
+    return Reflect.construct(VectorBase, args);
+  },
+  construct(_target, args) {
+    return Reflect.construct(VectorBase, args);
+  },
+  get(target, prop, receiver) {
+    if (prop === 'prototype') return VectorBase.prototype;
+    return Reflect.get(target, prop, receiver);
+  },
+});
 
 export class Vector3D {
   constructor(x, y, z, w) {

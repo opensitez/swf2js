@@ -131,51 +131,193 @@ export function bindAvm1TextFieldFormat(field) {
   field.getNewTextFormat = getAvm1NewTextFormat;
   field.setNewTextFormat = setAvm1NewTextFormat;
 }
-export function TextField() {
-  InteractiveObject.call(this);
-  this.width = 100;
-  this.height = 100;
-  this.type = TextFieldType.DYNAMIC;
-  this._text = '';
-  this._htmlText = '';
-  this._htmlTextExplicit = false;
-  this.defaultTextFormat = new TextFormat();
-  this.textColor = 0;
-  this.background = false;
-  this.backgroundColor = 0xffffff;
-  this.border = false;
-  this.borderColor = 0;
-  this.selectable = true;
-  this.wordWrap = false;
-  this.multiline = false;
-  this.embedFonts = false;
-  this.antiAliasType = AntiAliasType.NORMAL;
-  this.gridFitType = GridFitType.PIXEL;
-  this.thickness = 0;
-  this.sharpness = 0;
-  this.displayAsPassword = false;
-  this.autoSize = 'none';
-  this._maxChars = 0;
-  this._restrict = null;
-  this.scrollH = 0;
-  this.scrollV = 1;
-  this.length = 0;
-  this.mouseWheelEnabled = true;
-  this.selectionBeginIndex = 0;
-  this.selectionEndIndex = 0;
-  this.caretIndex = 0;
-  this._swoofSelectionPending = false;
+export class TextField extends InteractiveObject {
+  constructor() {
+    super();
+    this.width = 100;
+    this.height = 100;
+    this.type = TextFieldType.DYNAMIC;
+    this._text = '';
+    this._htmlText = '';
+    this._htmlTextExplicit = false;
+    this.defaultTextFormat = new TextFormat();
+    this.textColor = 0;
+    this.background = false;
+    this.backgroundColor = 0xffffff;
+    this.border = false;
+    this.borderColor = 0;
+    this.selectable = true;
+    this.wordWrap = false;
+    this.multiline = false;
+    this.embedFonts = false;
+    this.antiAliasType = AntiAliasType.NORMAL;
+    this.gridFitType = GridFitType.PIXEL;
+    this.thickness = 0;
+    this.sharpness = 0;
+    this.displayAsPassword = false;
+    this.autoSize = 'none';
+    this._maxChars = 0;
+    this._restrict = null;
+    this.scrollH = 0;
+    this.scrollV = 1;
+    this.length = 0;
+    this.mouseWheelEnabled = true;
+    this.selectionBeginIndex = 0;
+    this.selectionEndIndex = 0;
+    this.caretIndex = 0;
+    this._swoofSelectionPending = false;
+  }
+
+  appendText(s) {
+    this.text = (this.text || '') + (s == null ? '' : String(s));
+    this.length = this.text.length;
+  }
+
+  replaceText(begin, end, text) {
+    var t = this.text || '';
+    this.text = t.slice(0, begin | 0) + (text == null ? '' : String(text)) + t.slice(end | 0);
+    this.length = this.text.length;
+  }
+
+  setTextFormat(format, beginIndex, endIndex) {
+    if (!format) return;
+    var fromStart = beginIndex == null || beginIndex === -1 || beginIndex === 0;
+    var throughEnd = endIndex == null || endIndex === -1 || endIndex === this.length;
+    var wholeField = fromStart && throughEnd;
+    if (!wholeField && !this._htmlTextExplicit && format instanceof TextFormat && format.color != null &&
+        Object.keys(format).every(function (key) { return key === 'color' || format[key] == null; })) {
+      var start = fromStart ? 0 : Math.max(0, beginIndex | 0);
+      var end = throughEnd ? this.length : Math.min(this.length, endIndex | 0);
+      setTextColorRange(this, start, end, format.color);
+      return;
+    }
+    var authored = this._swoofAuthoredText || (this._swoofAvm1TextField && this._swoofCharacterId != null);
+    if (wholeField && authored && format instanceof TextFormat) {
+      var previous = this.defaultTextFormat;
+      var merged = new TextFormat();
+      for (var property of Object.keys(merged)) {
+        merged[property] = format[property] ?? previous?.[property] ?? null;
+      }
+      this.defaultTextFormat = merged;
+    } else this.defaultTextFormat = format;
+    if (wholeField && format.color != null) {
+      this._swoofAppliedTextColor = format.color;
+      textFieldColorRanges.delete(this);
+    }
+  }
+
+  getTextFormat() {
+    return this.defaultTextFormat ? this.defaultTextFormat.clone() : new TextFormat();
+  }
+
+  setSelection(beginIndex, endIndex) {
+    var len = String(this.text || '').length;
+    var begin = Math.max(0, Math.min(len, beginIndex | 0));
+    var end = Math.max(0, Math.min(len, endIndex | 0));
+    this.selectionBeginIndex = Math.min(begin, end);
+    this.selectionEndIndex = Math.max(begin, end);
+    this.caretIndex = end;
+    this._swoofSelectionPending = true;
+    try {
+      if (typeof globalThis !== 'undefined' && typeof globalThis.__swoof_applyTextSelection === 'function') {
+        globalThis.__swoof_applyTextSelection(this);
+      }
+    } catch (_) {}
+  }
+
+  getLineText(index) { return textLineAt(layoutTextField(this), index).text; }
+  getLineLength(index) { return textLineAt(layoutTextField(this), index).text.length; }
+  getLineOffset(index) { return textLineAt(layoutTextField(this), index).start; }
+  getLineMetrics(index) {
+    var layout = layoutTextField(this), line = textLineAt(layout, index);
+    var bounds = authoredTextLocalBounds(this);
+    return new TextLineMetrics((bounds?.x || 0) + line.x - textHorizontalScroll(this, layout), line.width, line.height,
+      line.ascent, line.descent, line.leading);
+  }
+  getLineIndexOfChar(charIndex) {
+    var index = charIndex | 0, lines = layoutTextField(this).lines;
+    if (index < 0 || index >= this.length) return -1;
+    return lines.findIndex(function (line) { return index < line.start + line.text.length; });
+  }
+  getLineIndexAtPoint(x, y) {
+    var layout = layoutTextField(this);
+    var bounds = authoredTextLocalBounds(this);
+    x = Number(x) - (bounds?.x || 0);
+    y = Number(y) - (bounds?.y || 0);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 ||
+        x >= layout.width || y >= layout.height) return -1;
+    var first = textFirstVisibleLine(this, layout);
+    var absoluteY = y + layout.lines[first].y;
+    for (var i = first + 1; i < layout.lines.length; i++) {
+      if (absoluteY < layout.lines[i].y) return i - 1;
+    }
+    return layout.lines.length - 1;
+  }
+
+  getFirstCharInParagraph(charIndex) {
+    return textParagraphAt(this, charIndex).paragraphStart;
+  }
+  getParagraphLength(charIndex) {
+    var line = textParagraphAt(this, charIndex);
+    return line.paragraphEnd - line.paragraphStart + ((charIndex | 0) === this.length ? 1 : 0);
+  }
+
+  getCharBoundaries(charIndex) {
+    var index = charIndex | 0, lineIndex = this.getLineIndexOfChar(index);
+    var layout = layoutTextField(this), first = textFirstVisibleLine(this, layout);
+    if (lineIndex < first) return null;
+    var line = layout.lines[lineIndex], y = line.y - layout.lines[first].y;
+    if (layout.height > 0 && y >= layout.height) return null;
+    var x = line.x - textHorizontalScroll(this, layout);
+    for (var run of line.runs) {
+      var start = index - run.start;
+      if (start >= 0 && start < run.text.length) {
+        if (start > 0 && run.text.codePointAt(start - 1) > 0xffff) start--;
+        var end = start + (run.text.codePointAt(start) > 0xffff ? 2 : 1);
+        var advance = textRunAdvance(run, start);
+        var bounds = authoredTextLocalBounds(this);
+        return new Rectangle((bounds?.x || 0) + x + advance, (bounds?.y || 0) + y + line.ascent - run.ascent,
+          textRunAdvance(run, end) - advance, run.ascent + run.descent);
+      }
+      x += run.width;
+    }
+    return null;
+  }
+
+  getCharIndexAtPoint(x, y) {
+    x = Number(x); y = Number(y);
+    var lineIndex = this.getLineIndexAtPoint(x, y);
+    if (lineIndex < 0) return -1;
+    var layout = layoutTextField(this), first = textFirstVisibleLine(this, layout);
+    var line = layout.lines[lineIndex], lineY = line.y - layout.lines[first].y;
+    var bounds = authoredTextLocalBounds(this);
+    x -= (bounds?.x || 0) + line.x - textHorizontalScroll(this, layout);
+    y -= bounds?.y || 0;
+    if (x < 0) return -1;
+    for (var run of line.runs) {
+      if (x < run.width) {
+        var runY = lineY + line.ascent - run.ascent;
+        if (y < runY || y >= runY + run.ascent + run.descent) return -1;
+        for (var index = 0; index < run.text.length;) {
+          var end = index + (run.text.codePointAt(index) > 0xffff ? 2 : 1);
+          if (x < textRunAdvance(run, end)) return run.start + index;
+          index = end;
+        }
+        return -1;
+      }
+      x -= run.width;
+    }
+    return -1;
+  }
 }
-TextField.prototype = Object.create(InteractiveObject.prototype);
-TextField.prototype.constructor = TextField;
 export function createMovieTextField(fontDefinitions, base = TextField) {
   if (base !== TextField) return base;
-  function MovieTextField() {
-    var field = Reflect.construct(TextField, [], new.target || MovieTextField);
-    field._swoofEmbeddedFontDefinitions = fontDefinitions;
-    return field;
+  class MovieTextField extends TextField {
+    constructor() {
+      super();
+      this._swoofEmbeddedFontDefinitions = fontDefinitions;
+    }
   }
-  MovieTextField.prototype = Object.create(TextField.prototype, { constructor: { value: MovieTextField } });
   Object.defineProperty(MovieTextField, Symbol.hasInstance, { value: function (value) {
     return Function.prototype[Symbol.hasInstance].call(this === MovieTextField ? TextField : this, value);
   } });
@@ -288,15 +430,6 @@ Object.defineProperty(TextField.prototype, 'htmlText', {
     this.length = this._text.length;
   },
 });
-TextField.prototype.appendText = function (s) {
-  this.text = (this.text || '') + (s == null ? '' : String(s));
-  this.length = this.text.length;
-};
-TextField.prototype.replaceText = function (begin, end, text) {
-  var t = this.text || '';
-  this.text = t.slice(0, begin | 0) + (text == null ? '' : String(text)) + t.slice(end | 0);
-  this.length = this.text.length;
-};
 export function setTextColorRange(field, start, end, color) {
   if (start >= end) return;
   var ranges = [];
@@ -311,56 +444,15 @@ export function setTextColorRange(field, start, end, color) {
   ranges.sort(function (a, b) { return a.start - b.start; });
   textFieldColorRanges.set(field, ranges);
 }
-TextField.prototype.setTextFormat = function (format, beginIndex, endIndex) {
-  if (!format) return;
-  var fromStart = beginIndex == null || beginIndex === -1 || beginIndex === 0;
-  var throughEnd = endIndex == null || endIndex === -1 || endIndex === this.length;
-  var wholeField = fromStart && throughEnd;
-  if (!wholeField && !this._htmlTextExplicit && format instanceof TextFormat && format.color != null &&
-      Object.keys(format).every(function (key) { return key === 'color' || format[key] == null; })) {
-    var start = fromStart ? 0 : Math.max(0, beginIndex | 0);
-    var end = throughEnd ? this.length : Math.min(this.length, endIndex | 0);
-    setTextColorRange(this, start, end, format.color);
-    return;
+export class TextLineMetrics {
+  constructor(x, width, height, ascent, descent, leading) {
+    this.x = +x || 0;
+    this.width = +width || 0;
+    this.height = +height || 0;
+    this.ascent = +ascent || 0;
+    this.descent = +descent || 0;
+    this.leading = +leading || 0;
   }
-  var authored = this._swoofAuthoredText || (this._swoofAvm1TextField && this._swoofCharacterId != null);
-  if (wholeField && authored && format instanceof TextFormat) {
-    var previous = this.defaultTextFormat;
-    var merged = new TextFormat();
-    for (var property of Object.keys(merged)) {
-      merged[property] = format[property] ?? previous?.[property] ?? null;
-    }
-    this.defaultTextFormat = merged;
-  } else this.defaultTextFormat = format;
-  if (wholeField && format.color != null) {
-    this._swoofAppliedTextColor = format.color;
-    textFieldColorRanges.delete(this);
-  }
-};
-TextField.prototype.getTextFormat = function () {
-  return this.defaultTextFormat ? this.defaultTextFormat.clone() : new TextFormat();
-};
-TextField.prototype.setSelection = function (beginIndex, endIndex) {
-  var len = String(this.text || '').length;
-  var begin = Math.max(0, Math.min(len, beginIndex | 0));
-  var end = Math.max(0, Math.min(len, endIndex | 0));
-  this.selectionBeginIndex = Math.min(begin, end);
-  this.selectionEndIndex = Math.max(begin, end);
-  this.caretIndex = end;
-  this._swoofSelectionPending = true;
-  try {
-    if (typeof globalThis !== 'undefined' && typeof globalThis.__swoof_applyTextSelection === 'function') {
-      globalThis.__swoof_applyTextSelection(this);
-    }
-  } catch (_) {}
-};
-export function TextLineMetrics(x, width, height, ascent, descent, leading) {
-  this.x = +x || 0;
-  this.width = +width || 0;
-  this.height = +height || 0;
-  this.ascent = +ascent || 0;
-  this.descent = +descent || 0;
-  this.leading = +leading || 0;
 }
 
 export function textLineAt(layout, index) {
@@ -368,43 +460,6 @@ export function textLineAt(layout, index) {
   if (!line) throw new RangeError('Line index is out of range.');
   return line;
 }
-
-TextField.prototype.getLineText = function (index) { return textLineAt(layoutTextField(this), index).text; };
-TextField.prototype.getLineLength = function (index) { return textLineAt(layoutTextField(this), index).text.length; };
-TextField.prototype.getLineOffset = function (index) { return textLineAt(layoutTextField(this), index).start; };
-TextField.prototype.getLineMetrics = function (index) {
-  var layout = layoutTextField(this), line = textLineAt(layout, index);
-  var bounds = authoredTextLocalBounds(this);
-  return new TextLineMetrics((bounds?.x || 0) + line.x - textHorizontalScroll(this, layout), line.width, line.height,
-    line.ascent, line.descent, line.leading);
-};
-TextField.prototype.getLineIndexOfChar = function (charIndex) {
-  var index = charIndex | 0, lines = layoutTextField(this).lines;
-  if (index < 0 || index >= this.length) return -1;
-  return lines.findIndex(function (line) { return index < line.start + line.text.length; });
-};
-TextField.prototype.getLineIndexAtPoint = function (x, y) {
-  var layout = layoutTextField(this);
-  var bounds = authoredTextLocalBounds(this);
-  x = Number(x) - (bounds?.x || 0);
-  y = Number(y) - (bounds?.y || 0);
-  if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 ||
-      x >= layout.width || y >= layout.height) return -1;
-  var first = textFirstVisibleLine(this, layout);
-  var absoluteY = y + layout.lines[first].y;
-  for (var i = first + 1; i < layout.lines.length; i++) {
-    if (absoluteY < layout.lines[i].y) return i - 1;
-  }
-  return layout.lines.length - 1;
-};
-
-TextField.prototype.getFirstCharInParagraph = function (charIndex) {
-  return textParagraphAt(this, charIndex).paragraphStart;
-};
-TextField.prototype.getParagraphLength = function (charIndex) {
-  var line = textParagraphAt(this, charIndex);
-  return line.paragraphEnd - line.paragraphStart + ((charIndex | 0) === this.length ? 1 : 0);
-};
 
 export function textParagraphAt(field, charIndex) {
   var index = charIndex | 0, lines = layoutTextField(field).lines;
@@ -426,54 +481,6 @@ export function textRunAdvance(run, index, ctx) {
   if (ctx) return measureTextRun(ctx, run.text.slice(0, index), run.style).width + addedSpacing;
   return run.width * Array.from(run.text.slice(0, index)).length / Array.from(run.text).length;
 }
-
-TextField.prototype.getCharBoundaries = function (charIndex) {
-  var index = charIndex | 0, lineIndex = this.getLineIndexOfChar(index);
-  var layout = layoutTextField(this), first = textFirstVisibleLine(this, layout);
-  if (lineIndex < first) return null;
-  var line = layout.lines[lineIndex], y = line.y - layout.lines[first].y;
-  if (layout.height > 0 && y >= layout.height) return null;
-  var x = line.x - textHorizontalScroll(this, layout);
-  for (var run of line.runs) {
-    var start = index - run.start;
-    if (start >= 0 && start < run.text.length) {
-      if (start > 0 && run.text.codePointAt(start - 1) > 0xffff) start--;
-      var end = start + (run.text.codePointAt(start) > 0xffff ? 2 : 1);
-      var advance = textRunAdvance(run, start);
-      var bounds = authoredTextLocalBounds(this);
-      return new Rectangle((bounds?.x || 0) + x + advance, (bounds?.y || 0) + y + line.ascent - run.ascent,
-        textRunAdvance(run, end) - advance, run.ascent + run.descent);
-    }
-    x += run.width;
-  }
-  return null;
-};
-
-TextField.prototype.getCharIndexAtPoint = function (x, y) {
-  x = Number(x); y = Number(y);
-  var lineIndex = this.getLineIndexAtPoint(x, y);
-  if (lineIndex < 0) return -1;
-  var layout = layoutTextField(this), first = textFirstVisibleLine(this, layout);
-  var line = layout.lines[lineIndex], lineY = line.y - layout.lines[first].y;
-  var bounds = authoredTextLocalBounds(this);
-  x -= (bounds?.x || 0) + line.x - textHorizontalScroll(this, layout);
-  y -= bounds?.y || 0;
-  if (x < 0) return -1;
-  for (var run of line.runs) {
-    if (x < run.width) {
-      var runY = lineY + line.ascent - run.ascent;
-      if (y < runY || y >= runY + run.ascent + run.descent) return -1;
-      for (var index = 0; index < run.text.length;) {
-        var end = index + (run.text.codePointAt(index) > 0xffff ? 2 : 1);
-        if (x < textRunAdvance(run, end)) return run.start + index;
-        index = end;
-      }
-      return -1;
-    }
-    x -= run.width;
-  }
-  return -1;
-};
 
 Object.defineProperties(TextField.prototype, {
   numLines: { get: function () { return layoutTextField(this).lines.length; } },

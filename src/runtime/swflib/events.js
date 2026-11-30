@@ -194,49 +194,231 @@ export class ContextMenuEvent extends Event {
   }
 }
 
-export var StageScaleMode = {
-  SHOW_ALL: 'showAll',
-  NO_SCALE: 'noScale',
-  EXACT_FIT: 'exactFit',
-  NO_BORDER: 'noBorder',
-};
-export var StageAlign = {
-  TOP: 'T', BOTTOM: 'B', LEFT: 'L', RIGHT: 'R',
-  TOP_LEFT: 'TL', TOP_RIGHT: 'TR', BOTTOM_LEFT: 'BL', BOTTOM_RIGHT: 'BR',
-};
-export var StageQuality = {
-  LOW: 'low', MEDIUM: 'medium', HIGH: 'high', BEST: 'best',
-};
-export var TextFieldType = {
-  DYNAMIC: 'dynamic', INPUT: 'input',
-};
-export var TextFieldAutoSize = {
-  NONE: 'none', LEFT: 'left', CENTER: 'center', RIGHT: 'right',
-};
-export var AntiAliasType = Object.freeze({ NORMAL: 'normal', ADVANCED: 'advanced' });
-export var GridFitType = Object.freeze({ NONE: 'none', PIXEL: 'pixel', SUBPIXEL: 'subpixel' });
+export class StageScaleMode {
+  static SHOW_ALL = 'showAll';
+  static NO_SCALE = 'noScale';
+  static EXACT_FIT = 'exactFit';
+  static NO_BORDER = 'noBorder';
+}
+export class StageAlign {
+  static TOP = 'T';
+  static BOTTOM = 'B';
+  static LEFT = 'L';
+  static RIGHT = 'R';
+  static TOP_LEFT = 'TL';
+  static TOP_RIGHT = 'TR';
+  static BOTTOM_LEFT = 'BL';
+  static BOTTOM_RIGHT = 'BR';
+}
+export class StageQuality {
+  static LOW = 'low';
+  static MEDIUM = 'medium';
+  static HIGH = 'high';
+  static BEST = 'best';
+}
+export class TextFieldType {
+  static DYNAMIC = 'dynamic';
+  static INPUT = 'input';
+}
+export class TextFieldAutoSize {
+  static NONE = 'none';
+  static LEFT = 'left';
+  static CENTER = 'center';
+  static RIGHT = 'right';
+}
+export class AntiAliasType {
+  static NORMAL = 'normal';
+  static ADVANCED = 'advanced';
+}
+export class GridFitType {
+  static NONE = 'none';
+  static PIXEL = 'pixel';
+  static SUBPIXEL = 'subpixel';
+}
 export var csmGridFitTypes = [GridFitType.NONE, GridFitType.PIXEL, GridFitType.SUBPIXEL];
-export var BlendMode = {
-  NORMAL: 'normal', LAYER: 'layer', MULTIPLY: 'multiply', SCREEN: 'screen',
-  LIGHTEN: 'lighten', DARKEN: 'darken', ADD: 'add', SUBTRACT: 'subtract',
-  DIFFERENCE: 'difference', INVERT: 'invert', OVERLAY: 'overlay', HARDLIGHT: 'hardlight',
-};
+export class BlendMode {
+  static NORMAL = 'normal';
+  static LAYER = 'layer';
+  static MULTIPLY = 'multiply';
+  static SCREEN = 'screen';
+  static LIGHTEN = 'lighten';
+  static DARKEN = 'darken';
+  static ADD = 'add';
+  static SUBTRACT = 'subtract';
+  static DIFFERENCE = 'difference';
+  static INVERT = 'invert';
+  static OVERLAY = 'overlay';
+  static HARDLIGHT = 'hardlight';
+}
 
-export function EventDispatcher() { this._listeners = Object.create(null); }
+export class EventDispatcher {
+  constructor() { this._listeners = Object.create(null); }
+
+  addEventListener(type, fn, useCapture, priority, useWeakReference) {
+    if (typeof fn !== 'function') return;
+    if (!this._listeners[type]) this._listeners[type] = [];
+    var list = this._listeners[type];
+    pruneEventListeners(list);
+    useCapture = !!useCapture;
+    for (var i = 0; i < list.length; i++) {
+      if (getEventListener(list[i]) === fn && list[i].useCapture === useCapture) return;
+    }
+    var weak = !!useWeakReference && typeof WeakRef === 'function';
+    var listenerPriority = priority == null ? 0 : Number(priority) | 0;
+    var item = weak
+      ? { ref: new WeakRef(fn), weak: true, useCapture: useCapture, priority: listenerPriority, order: EventDispatcher._listenerOrder++ }
+      : { fn: fn, useCapture: useCapture, priority: listenerPriority, order: EventDispatcher._listenerOrder++ };
+    list.push(item);
+    list.sort(function (a, b) { return b.priority - a.priority || a.order - b.order; });
+    if (isFrameBroadcast(type) && !useCapture && isDisplayObject(this) && !enterFrameSubscriptions.has(this)) {
+      var receiver = weakFrameReceivers ? new WeakRef(this) : this;
+      enterFrameReceivers.add(receiver);
+      enterFrameSubscriptions.set(this, receiver);
+    }
+    // Flash activate/deactivate/render broadcast to every EventDispatcher with a
+    // non-capturing listener, including objects that are not on the display list.
+    if (isStageBroadcast(type) && !useCapture && !stageBroadcastSubscriptions.has(this)) {
+      var stageReceiver = weakFrameReceivers ? new WeakRef(this) : this;
+      stageBroadcastReceivers.add(stageReceiver);
+      stageBroadcastSubscriptions.set(this, stageReceiver);
+    }
+  }
+
+  removeEventListener(type, fn, useCapture) {
+    var list = this._listeners[type];
+    if (!list) return;
+    useCapture = !!useCapture;
+    for (var i = list.length - 1; i >= 0; i--) {
+      if (!getEventListener(list[i]) || (getEventListener(list[i]) === fn && list[i].useCapture === useCapture)) list.splice(i, 1);
+    }
+    if (isFrameBroadcast(type) && !hasFrameBroadcast(this)) unregisterEnterFrameReceiver(this);
+    if (isStageBroadcast(type) && !hasStageBroadcast(this)) unregisterStageBroadcastReceiver(this);
+  }
+
+  dispatchEvent(e) {
+    if (!e || !e.type) return true;
+    if ((e instanceof Event ? e._eventTarget : e.target) && typeof e.clone === 'function') e = e.clone();
+    var nativeEvent = e instanceof Event;
+    if (nativeEvent) e._eventTarget = this;
+    else e.target = this;
+    function setCurrentTarget(target, phase) {
+      if (nativeEvent) {
+        e._eventCurrentTarget = target;
+        e._eventPhase = phase;
+      } else {
+        e.currentTarget = target;
+        e.eventPhase = phase;
+      }
+    }
+    e._propagationStopped = false;
+    e._immediatePropagationStopped = false;
+    var path = [];
+    var direct = directFrameEvents.has(e);
+    var node = direct ? null : this.parent;
+    while (node) { path.push(node); node = node.parent; }
+
+    function invoke(target, capture, phase) {
+      setCurrentTarget(target, phase);
+      e._immediatePropagationStopped = false;
+      var list = target && target._listeners && target._listeners[e.type];
+      if (!list) return;
+      // Copy in case a listener adds/removes listeners during dispatch.
+      list = list.slice();
+      for (var i = 0; i < list.length; i++) {
+        if (list[i].useCapture !== capture) continue;
+        var fn = getEventListener(list[i]);
+        if (!fn) continue;
+        try { fn.call(target, e); } catch (_) {}
+        if (e._immediatePropagationStopped) break;
+      }
+    }
+
+    for (var p = path.length - 1; p >= 0 && !e._propagationStopped; p--) {
+      invoke(path[p], true, Event.CAPTURING_PHASE);
+    }
+    if (!e._propagationStopped) {
+      if (!direct) invoke(this, true, Event.AT_TARGET);
+      if (!e._immediatePropagationStopped) invoke(this, false, Event.AT_TARGET);
+    }
+    if (e.bubbles && !e._propagationStopped) {
+      for (var b = 0; b < path.length && !e._propagationStopped; b++) {
+        invoke(path[b], false, Event.BUBBLING_PHASE);
+      }
+    }
+    setCurrentTarget(null, 0);
+    return !e.defaultPrevented;
+  }
+
+  hasEventListener(type) {
+    var list = this._listeners[type];
+    if (!list) return false;
+    pruneEventListeners(list);
+    return list.length > 0;
+  }
+
+  willTrigger(type) {
+    var node = this;
+    while (node) {
+      if (typeof node.hasEventListener === 'function' && node.hasEventListener(type)) return true;
+      node = node.parent || null;
+    }
+    return false;
+  }
+}
+EventDispatcher._listenerOrder = 0;
 export var enterFrameReceivers = new Set();
 export var enterFrameSubscriptions = new WeakMap();
+export var stageBroadcastReceivers = new Set();
+export var stageBroadcastSubscriptions = new WeakMap();
 export var directFrameEvents = new WeakSet();
 export var weakFrameReceivers = typeof WeakRef === 'function';
 export function unregisterEnterFrameReceiver(target) {
   enterFrameReceivers.delete(enterFrameSubscriptions.get(target));
   enterFrameSubscriptions.delete(target);
 }
+export function unregisterStageBroadcastReceiver(target) {
+  stageBroadcastReceivers.delete(stageBroadcastSubscriptions.get(target));
+  stageBroadcastSubscriptions.delete(target);
+}
 export function hasDirectFrameListener(target, type) {
   return target._listeners?.[type]?.some(function (listener) {
     return !listener.useCapture && getEventListener(listener);
   });
 }
+export function isFrameBroadcast(type) {
+  return type === Event.ENTER_FRAME || type === Event.FRAME_CONSTRUCTED || type === Event.EXIT_FRAME;
+}
+export function isStageBroadcast(type) {
+  return type === Event.ACTIVATE || type === Event.DEACTIVATE || type === Event.RENDER;
+}
+export function hasFrameBroadcast(target) {
+  return hasDirectFrameListener(target, Event.ENTER_FRAME) ||
+    hasDirectFrameListener(target, Event.FRAME_CONSTRUCTED) ||
+    hasDirectFrameListener(target, Event.EXIT_FRAME);
+}
+export function hasStageBroadcast(target) {
+  return hasDirectFrameListener(target, Event.ACTIVATE) ||
+    hasDirectFrameListener(target, Event.DEACTIVATE) ||
+    hasDirectFrameListener(target, Event.RENDER);
+}
+export function dispatchStageBroadcast(type) {
+  if (!isStageBroadcast(type)) return;
+  var registered = Array.from(stageBroadcastReceivers);
+  for (var receiver of registered) {
+    if (!stageBroadcastReceivers.has(receiver)) continue;
+    var target = weakFrameReceivers ? receiver.deref() : receiver;
+    if (!target) stageBroadcastReceivers.delete(receiver);
+    else if (!hasStageBroadcast(target)) unregisterStageBroadcastReceiver(target);
+    else if (hasDirectFrameListener(target, type)) dispatchDirectFrameEvent(target, type);
+  }
+}
+export var frameConstructedToken = 0;
+export function beginFrameConstruction() {
+  frameConstructedToken++;
+}
 export function dispatchOffstageFrameConstructed(target) {
+  if (!target) return;
+  target._swoofConstructedToken = frameConstructedToken;
   if (hasDirectFrameListener(target, Event.FRAME_CONSTRUCTED)) dispatchDirectFrameEvent(target, Event.FRAME_CONSTRUCTED);
 }
 export function dispatchDirectFrameEvent(target, type) {
@@ -250,107 +432,9 @@ export function getEventListener(item) {
 export function pruneEventListeners(list) {
   for (var i = list.length - 1; i >= 0; i--) if (!getEventListener(list[i])) list.splice(i, 1);
 }
-EventDispatcher.prototype.addEventListener = function (type, fn, useCapture, priority, useWeakReference) {
-  if (typeof fn !== 'function') return;
-  if (!this._listeners[type]) this._listeners[type] = [];
-  var list = this._listeners[type];
-  pruneEventListeners(list);
-  useCapture = !!useCapture;
-  for (var i = 0; i < list.length; i++) {
-    if (getEventListener(list[i]) === fn && list[i].useCapture === useCapture) return;
-  }
-  var weak = !!useWeakReference && typeof WeakRef === 'function';
-  var listenerPriority = priority == null ? 0 : Number(priority) | 0;
-  var item = weak
-    ? { ref: new WeakRef(fn), weak: true, useCapture: useCapture, priority: listenerPriority, order: EventDispatcher._listenerOrder++ }
-    : { fn: fn, useCapture: useCapture, priority: listenerPriority, order: EventDispatcher._listenerOrder++ };
-  list.push(item);
-  list.sort(function (a, b) { return b.priority - a.priority || a.order - b.order; });
-  if (type === Event.ENTER_FRAME && !useCapture && isDisplayObject(this) && !enterFrameSubscriptions.has(this)) {
-    var receiver = weakFrameReceivers ? new WeakRef(this) : this;
-    enterFrameReceivers.add(receiver);
-    enterFrameSubscriptions.set(this, receiver);
-  }
-};
-EventDispatcher._listenerOrder = 0;
-EventDispatcher.prototype.removeEventListener = function (type, fn, useCapture) {
-  var list = this._listeners[type];
-  if (!list) return;
-  useCapture = !!useCapture;
-  for (var i = list.length - 1; i >= 0; i--) {
-    if (!getEventListener(list[i]) || (getEventListener(list[i]) === fn && list[i].useCapture === useCapture)) list.splice(i, 1);
-  }
-  if (type === Event.ENTER_FRAME && !hasDirectFrameListener(this, type)) unregisterEnterFrameReceiver(this);
-};
-EventDispatcher.prototype.dispatchEvent = function (e) {
-  if (!e || !e.type) return true;
-  if ((e instanceof Event ? e._eventTarget : e.target) && typeof e.clone === 'function') e = e.clone();
-  var nativeEvent = e instanceof Event;
-  if (nativeEvent) e._eventTarget = this;
-  else e.target = this;
-  function setCurrentTarget(target, phase) {
-    if (nativeEvent) {
-      e._eventCurrentTarget = target;
-      e._eventPhase = phase;
-    } else {
-      e.currentTarget = target;
-      e.eventPhase = phase;
-    }
-  }
-  e._propagationStopped = false;
-  e._immediatePropagationStopped = false;
-  var path = [];
-  var direct = directFrameEvents.has(e);
-  var node = direct ? null : this.parent;
-  while (node) { path.push(node); node = node.parent; }
-
-  function invoke(target, capture, phase) {
-    setCurrentTarget(target, phase);
-    e._immediatePropagationStopped = false;
-    var list = target && target._listeners && target._listeners[e.type];
-    if (!list) return;
-    // Copy in case a listener adds/removes listeners during dispatch.
-    list = list.slice();
-    for (var i = 0; i < list.length; i++) {
-      if (list[i].useCapture !== capture) continue;
-      var fn = getEventListener(list[i]);
-      if (!fn) continue;
-      try { fn.call(target, e); } catch (_) {}
-      if (e._immediatePropagationStopped) break;
-    }
-  }
-
-  for (var p = path.length - 1; p >= 0 && !e._propagationStopped; p--) {
-    invoke(path[p], true, Event.CAPTURING_PHASE);
-  }
-  if (!e._propagationStopped) {
-    if (!direct) invoke(this, true, Event.AT_TARGET);
-    if (!e._immediatePropagationStopped) invoke(this, false, Event.AT_TARGET);
-  }
-  if (e.bubbles && !e._propagationStopped) {
-    for (var b = 0; b < path.length && !e._propagationStopped; b++) {
-      invoke(path[b], false, Event.BUBBLING_PHASE);
-    }
-  }
-  setCurrentTarget(null, 0);
-  return !e.defaultPrevented;
-};
-EventDispatcher.prototype.hasEventListener = function (type) {
-  var list = this._listeners[type];
-  if (!list) return false;
-  pruneEventListeners(list);
-  return list.length > 0;
-};
-EventDispatcher.prototype.willTrigger = function (type) {
-  var node = this;
-  while (node) {
-    if (typeof node.hasEventListener === 'function' && node.hasEventListener(type)) return true;
-    node = node.parent || null;
-  }
-  return false;
-};
-
-export function IEventDispatcher() { throw new TypeError('Interfaces cannot be instantiated'); }
+export class IEventDispatcher {
+  constructor() { throw new TypeError('Interfaces cannot be instantiated'); }
+}
 export var eventDispatcherInterfaceTraits = [
   'addEventListener', 'removeEventListener', 'dispatchEvent', 'hasEventListener', 'willTrigger',
 ].map(function (name) {
@@ -364,6 +448,46 @@ export var eventDispatcherInterfaceTraits = [
 });
 Object.defineProperty(IEventDispatcher, '__avm2InterfaceTraits', { value: eventDispatcherInterfaceTraits });
 Object.defineProperty(EventDispatcher, '__avm2Interfaces', { value: [IEventDispatcher] });
+
+export class Timer extends EventDispatcher {
+  constructor(delay, repeatCount) {
+    super();
+    this.delay = +delay || 0;
+    this.repeatCount = repeatCount | 0;
+    this.currentCount = 0;
+    this.running = false;
+    this._id = null;
+  }
+
+  start() {
+    if (this.running) return;
+    var self = this;
+    var scheduler = this._scheduler || rootTimers;
+    var id = scheduler.startTimer(this, function () {
+      self.currentCount++;
+      try { self.dispatchEvent(new TimerEvent(TimerEvent.TIMER)); } catch (_) {}
+      if (self._id === id && self.repeatCount > 0 && self.currentCount >= self.repeatCount) {
+        self.stop();
+        try { self.dispatchEvent(new TimerEvent(TimerEvent.TIMER_COMPLETE)); } catch (_) {}
+      }
+    }, function () { self.running = false; self._id = null; });
+    this._id = id || null;
+    this.running = !!id;
+  }
+
+  stop() {
+    this.running = false;
+    if (this._id != null) {
+      (this._scheduler || rootTimers).scheduling.clearInterval(this._id);
+      this._id = null;
+    }
+  }
+
+  reset() {
+    this.stop();
+    this.currentCount = 0;
+  }
+}
 
 export var nextMovieTimerId = 0;
 export function createMovieTimers() {
@@ -396,11 +520,12 @@ export function createMovieTimers() {
     clearInterval: clear,
     clearTimeout: clear,
   };
-  function MovieTimer(delay, repeatCount) {
-    this._scheduler = scope;
-    Timer.call(this, delay, repeatCount);
+  class MovieTimer extends Timer {
+    constructor(delay, repeatCount) {
+      super(delay, repeatCount);
+      this._scheduler = scope;
+    }
   }
-  MovieTimer.prototype = Object.create(Timer.prototype, { constructor: { value: MovieTimer } });
   Object.defineProperty(MovieTimer, Symbol.hasInstance, { value: function (value) {
     return Function.prototype[Symbol.hasInstance].call(this === MovieTimer ? Timer : this, value);
   } });
@@ -419,43 +544,6 @@ export function createMovieTimers() {
 }
 export var rootTimers = createMovieTimers();
 
-export function Timer(delay, repeatCount) {
-  EventDispatcher.call(this);
-  this.delay = +delay || 0;
-  this.repeatCount = repeatCount | 0;
-  this.currentCount = 0;
-  this.running = false;
-  this._id = null;
-}
-Timer.prototype = Object.create(EventDispatcher.prototype);
-Timer.prototype.constructor = Timer;
-Timer.prototype.start = function () {
-  if (this.running) return;
-  var self = this;
-  var scheduler = this._scheduler || rootTimers;
-  var id = scheduler.startTimer(this, function () {
-    self.currentCount++;
-    try { self.dispatchEvent(new TimerEvent(TimerEvent.TIMER)); } catch (_) {}
-    if (self._id === id && self.repeatCount > 0 && self.currentCount >= self.repeatCount) {
-      self.stop();
-      try { self.dispatchEvent(new TimerEvent(TimerEvent.TIMER_COMPLETE)); } catch (_) {}
-    }
-  }, function () { self.running = false; self._id = null; });
-  this._id = id || null;
-  this.running = !!id;
-};
-Timer.prototype.stop = function () {
-  this.running = false;
-  if (this._id != null) {
-    (this._scheduler || rootTimers).scheduling.clearInterval(this._id);
-    this._id = null;
-  }
-};
-Timer.prototype.reset = function () {
-  this.stop();
-  this.currentCount = 0;
-};
-
 export class MouseEvent extends Event {
   static CLICK = 'click';
   static DOUBLE_CLICK = 'doubleClick';
@@ -468,6 +556,8 @@ export class MouseEvent extends Event {
   static RIGHT_MOUSE_UP = 'rightMouseUp';
   static RIGHT_CLICK = 'rightClick';
   static MOUSE_WHEEL = 'mouseWheel';
+  /** AIR 51+ horizontal wheel / trackpad tilt. */
+  static MOUSE_WHEEL_HORIZONTAL = 'mouseWheelHorizontal';
   static MOUSE_MOVE = 'mouseMove';
   static MOUSE_OVER = 'mouseOver';
   static MOUSE_OUT = 'mouseOut';
@@ -500,7 +590,11 @@ export class MouseEvent extends Event {
   }
 }
 
-export var TouchEventIntent = Object.freeze({ UNKNOWN: 'unknown', PEN: 'pen', ERASER: 'eraser' });
+export class TouchEventIntent {
+  static UNKNOWN = 'unknown';
+  static PEN = 'pen';
+  static ERASER = 'eraser';
+}
 export function touchStagePoint(event) {
   return event._stagePoint || event.target?.localToGlobal?.(new Point(event.localX, event.localY));
 }
@@ -514,6 +608,12 @@ export class TouchEvent extends Event {
   static TOUCH_TAP = 'touchTap';
   static TOUCH_ROLL_OUT = 'touchRollOut';
   static TOUCH_ROLL_OVER = 'touchRollOver';
+  /** AIR stylus hover — browser pen pointers with buttons=0 while Multitouch is TOUCH_POINT. */
+  static PROXIMITY_BEGIN = 'proximityBegin';
+  static PROXIMITY_END = 'proximityEnd';
+  static PROXIMITY_MOVE = 'proximityMove';
+  static PROXIMITY_OUT = 'proximityOut';
+  static PROXIMITY_OVER = 'proximityOver';
 
   constructor(type, bubbles, cancelable, touchPointID, primary, localX, localY, sizeX, sizeY,
       pressure, relatedObject, ctrlKey, altKey, shiftKey, commandKey, controlKey,
@@ -567,7 +667,12 @@ export class TouchEvent extends Event {
   }
 }
 
-export var GesturePhase = Object.freeze({ BEGIN: 'begin', UPDATE: 'update', END: 'end', ALL: 'all' });
+export class GesturePhase {
+  static BEGIN = 'begin';
+  static UPDATE = 'update';
+  static END = 'end';
+  static ALL = 'all';
+}
 
 export class GestureEvent extends Event {
   static GESTURE_TWO_FINGER_TAP = 'gestureTwoFingerTap';

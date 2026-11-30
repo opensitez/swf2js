@@ -1,12 +1,14 @@
+import { cursorFlag, setCursorFlagChange } from './cursor-flag.js';
+export { cursorFlag };
 import { BitmapData } from './bitmap.js';
 import { DisplayObjectContainer, childrenBeingRemoved, displayBoundsInTarget, displayObjectMatrix, displayTreePixelBounds, isStageDescendant, mapBounds } from './display.js';
-import { Event, FocusEvent, KeyboardEvent, MouseEvent } from './events.js';
+import { Event, FocusEvent, KeyboardEvent, MouseEvent, dispatchStageBroadcast } from './events.js';
 import { MouseCursor } from './filters.js';
 import { Point } from './geom.js';
-import { Sprite } from './graphics.js';
+import { isSprite } from './marks.js';
 import { global } from './host.js';
 import { stageRef } from './stage-ref.js';
-import { _keyboardButtonCapture, dispatchButtonEvent, setKeyboardButtonCapture } from './input.js';
+import { _keyboardButtonCapture, dispatchButtonEvent, dispatchEmbeddedAvm1Key, setKeyboardButtonCapture } from './input.js';
 import { LoaderInfo, MovieClip, SimpleButton } from './loader.js';
 
 export var mouseCursorCanvas = null;
@@ -17,10 +19,12 @@ export var mouseCursorTarget = null;
 export var mouseCursorLegacyControl = false;
 export var registeredMouseCursors = new Map();
 export var mouseCursorAnimation = null;
-export function MouseCursorData() {
-  this.data = null;
-  this.frameRate = 0;
-  this.hotSpot = new Point();
+export class MouseCursorData {
+  constructor() {
+    this.data = null;
+    this.frameRate = 0;
+    this.hotSpot = new Point();
+  }
 }
 export function mouseCursorFrameStyle(bitmap, hotSpot) {
   if (!(bitmap instanceof BitmapData) || bitmap._disposed || !bitmap.width || !bitmap.height) {
@@ -49,15 +53,10 @@ export function syncMouseCursorAnimation(cursor) {
     updateMouseCursor();
   }, Math.max(1, 1000 / cursor.frameRate));
 }
-export function cursorFlag(field, fallback) {
-  return {
-    get: function () { return this[field] ?? fallback; },
-    set: function (value) {
-      this[field] = !!value;
-      if (this === mouseCursorTarget) updateMouseCursor();
-    },
-  };
-}
+setCursorFlagChange(function (target) {
+  if (target === mouseCursorTarget) updateMouseCursor();
+});
+
 export function cssMouseCursor() {
   if (Mouse._hidden) return 'none';
   var custom = registeredMouseCursors.get(Mouse._cursor);
@@ -234,7 +233,7 @@ export function setMovieClipButtonState(clip, label) {
   }
 }
 export function buttonIsKeyboardTarget(button) {
-  var buttonMode = button instanceof SimpleButton || button instanceof Sprite && button.buttonMode;
+  var buttonMode = button instanceof SimpleButton || isSprite(button) && button.buttonMode;
   if (!buttonMode || button.enabled === false || keyboardFocusTarget() !== button) return false;
   for (var node = button; node; node = node.parent) {
     if (node.visible === false) return false;
@@ -256,6 +255,7 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
     var target = keyboardFocusTarget();
     try { target.dispatchEvent(event); } catch (_) {}
     if (code === 9) advanceStageFocus(!!e.shiftKey, e);
+    dispatchEmbeddedAvm1Key('keyDown', e);
     if ((code === Keyboard.ENTER || code === Keyboard.SPACE) && buttonIsKeyboardTarget(target)) {
       if (!_keyboardButtonCapture && !e.repeat && !e.defaultPrevented) {
         setKeyboardButtonCapture({ button: target, code: code });
@@ -276,6 +276,7 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
     event.keyLocation = e.location | 0;
     var target = keyboardFocusTarget();
     try { target.dispatchEvent(event); } catch (_) {}
+    dispatchEmbeddedAvm1Key('keyUp', e);
     if (_keyboardButtonCapture && code === _keyboardButtonCapture.code) {
       releaseKeyboardButton(!e.defaultPrevented, e);
       if (e.preventDefault) e.preventDefault();
@@ -284,23 +285,26 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
   window.addEventListener('blur', clearKeyboardState, true);
 }
 
-export function StageClass() {
-  DisplayObjectContainer.call(this);
-  this._swoofIsStage = true;
-  this.name = 'stage';
-  this.stage = this;
-  this.root = this;
-  this.frameRate = 30;
-  this.stageWidth = 0;
-  this.stageHeight = 0;
-  this._scaleMode = 'showAll';
-  this._align = '';
-  this.quality = 'high';
-  this.showMenu = false;
-  this.loaderInfo = new LoaderInfo();
+export class StageClass extends DisplayObjectContainer {
+  constructor() {
+    super();
+    this._swoofIsStage = true;
+    this.name = 'stage';
+    this.stage = this;
+    this.root = this;
+    this.frameRate = 30;
+    this.stageWidth = 0;
+    this.stageHeight = 0;
+    this._scaleMode = 'showAll';
+    this._align = '';
+    this.quality = 'high';
+    this.showMenu = false;
+    this.stageFocusRect = true;
+    this.loaderInfo = new LoaderInfo();
+  }
+
+  invalidate() { stageRenderPending = true; }
 }
-StageClass.prototype = Object.create(DisplayObjectContainer.prototype);
-StageClass.prototype.constructor = StageClass;
 Object.defineProperty(StageClass.prototype, 'focus', {
   get: function () { return this._focus || null; },
   set: function (target) {
@@ -389,12 +393,11 @@ Object.defineProperty(StageClass.prototype, 'height', {
 });
 
 export var stageRenderPending = false, dispatchingStageRender = false;
-StageClass.prototype.invalidate = function () { stageRenderPending = true; };
 export function dispatchPendingStageRender() {
   if (!stageRenderPending || dispatchingStageRender) return;
   stageRenderPending = false;
   dispatchingStageRender = true;
-  try { stageSingleton.dispatchEvent(new Event(Event.RENDER)); }
+  try { dispatchStageBroadcast(Event.RENDER); }
   finally { dispatchingStageRender = false; }
 }
 
@@ -425,7 +428,7 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
     var active = stageWindowFocused && !stagePage?.hidden;
     if (active === stageWindowActive) return;
     stageWindowActive = active;
-    stageSingleton.dispatchEvent(new Event(active ? Event.ACTIVATE : Event.DEACTIVATE));
+    dispatchStageBroadcast(active ? Event.ACTIVATE : Event.DEACTIVATE);
   }
   window.addEventListener('focus', function () {
     stageWindowFocused = true;
@@ -440,9 +443,14 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
 export function keyboardFocusTarget() {
   var active = typeof document !== 'undefined' ? document.activeElement : null;
   var overlayTarget = active && active._swoofTextField;
-  if (overlayTarget && typeof overlayTarget.dispatchEvent === 'function') return overlayTarget;
+  if (overlayTarget && typeof overlayTarget.dispatchEvent === 'function') {
+    return overlayTarget.mouseEnabled === false ? stageSingleton : overlayTarget;
+  }
   var focused = stageSingleton.focus;
-  if (focused && isStageDescendant(stageSingleton, focused)) return focused;
+  if (focused && isStageDescendant(stageSingleton, focused)) {
+    // Flash: mouseEnabled=false blocks mouse and keyboard delivery on that object.
+    return focused.mouseEnabled === false ? stageSingleton : focused;
+  }
   if (focused) stageSingleton.focus = null;
   return stageSingleton;
 }

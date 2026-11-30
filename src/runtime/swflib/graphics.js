@@ -1,52 +1,60 @@
 import { bitmapDisplayImage } from './bitmap-image.js';
+import { cursorFlag } from './cursor-flag.js';
 import { DisplayObject, DisplayObjectContainer, cssColor, gradientStops } from './display.js';
 import { Matrix, Rectangle } from './geom.js';
 import { spriteMark } from './marks.js';
+import {
+  startSpriteMouseDrag, stopSpriteMouseDrag, startSpriteTouchDrag, stopSpriteTouchDrag,
+} from './sprite-drag.js';
 
-export function GraphicsPathCommand() {}
-GraphicsPathCommand.NO_OP = 0;
-GraphicsPathCommand.MOVE_TO = 1;
-GraphicsPathCommand.LINE_TO = 2;
-GraphicsPathCommand.CURVE_TO = 3;
-GraphicsPathCommand.WIDE_LINE_TO = 4;
-GraphicsPathCommand.WIDE_MOVE_TO = 5;
-GraphicsPathCommand.CUBIC_CURVE_TO = 6;
+export class GraphicsPathCommand {
+  static NO_OP = 0;
+  static MOVE_TO = 1;
+  static LINE_TO = 2;
+  static CURVE_TO = 3;
+  static WIDE_LINE_TO = 4;
+  static WIDE_MOVE_TO = 5;
+  static CUBIC_CURVE_TO = 6;
+}
 
-export function GraphicsPathWinding() {}
-GraphicsPathWinding.EVEN_ODD = 'evenOdd';
-GraphicsPathWinding.NON_ZERO = 'nonZero';
+export class GraphicsPathWinding {
+  static EVEN_ODD = 'evenOdd';
+  static NON_ZERO = 'nonZero';
+}
 
 /** Canvas-backed AS3/AS2 Graphics — records commands, replayed in renderTree. */
-export function Graphics() {
+
+export class Graphics {
+  constructor() {
+    this._cmds = [];
+    this._fill = null;
+    this._line = null;
+  }
+  clear() {
   this._cmds = [];
   this._fill = null;
   this._line = null;
-}
-Graphics.prototype.clear = function () {
-  this._cmds = [];
-  this._fill = null;
-  this._line = null;
-};
-Graphics.prototype.beginFill = function (color, alpha) {
+  }
+  beginFill(color, alpha) {
   this._fill = { color: cssColor(color, alpha), alpha: alpha == null ? 1 : +alpha };
   this._cmds.push({ op: 'fill', fill: this._fill });
-};
-Graphics.prototype.beginBitmapFill = function (bitmap, matrix, repeat, smooth) {
+  }
+  beginBitmapFill(bitmap, matrix, repeat, smooth) {
   this._fill = { bitmap: bitmap, matrix: matrix, repeat: repeat !== false, smooth: !!smooth };
   this._cmds.push({ op: 'fill', fill: this._fill });
-};
-Graphics.prototype.beginGradientFill = function (type, colors, alphas, ratios, matrix, spreadMethod, interpolationMethod, focalPointRatio) {
+  }
+  beginGradientFill(type, colors, alphas, ratios, matrix, spreadMethod, interpolationMethod, focalPointRatio) {
   this._fill = {
     gradientType: type || 'linear', colors: colors || [], alphas: alphas || [], ratios: ratios || [], matrix: matrix || null,
     spreadMethod: spreadMethod || 'pad', interpolationMethod: interpolationMethod || 'rgb', focalPointRatio: +focalPointRatio || 0,
-  };
+  }
   this._cmds.push({ op: 'fill', fill: this._fill });
-};
-Graphics.prototype.endFill = function () {
+  }
+  endFill() {
   this._cmds.push({ op: 'endFill' });
   this._fill = null;
-};
-Graphics.prototype.lineStyle = function (thickness, color, alpha, pixelHinting, scaleMode, caps, joints, miterLimit) {
+  }
+  lineStyle(thickness, color, alpha, pixelHinting, scaleMode, caps, joints, miterLimit) {
   this._line = {
     width: thickness == null ? NaN : Math.min(255, Math.max(0, +thickness)),
     color: cssColor(color == null ? 0 : color, alpha),
@@ -55,18 +63,18 @@ Graphics.prototype.lineStyle = function (thickness, color, alpha, pixelHinting, 
     cap: caps === 'none' ? 'butt' : (caps === 'square' || caps === 'round' ? caps : 'round'),
     join: joints === 'miter' || joints === 'bevel' || joints === 'round' ? joints : 'round',
     miterLimit: miterLimit == null || isNaN(+miterLimit) ? 3 : Math.min(255, Math.max(1, +miterLimit)),
-  };
+  }
   this._cmds.push({ op: 'lineStyle', line: this._line });
-};
-Graphics.prototype.moveTo = function (x, y) { this._cmds.push({ op: 'M', x: +x || 0, y: +y || 0 }); };
-Graphics.prototype.lineTo = function (x, y) { this._cmds.push({ op: 'L', x: +x || 0, y: +y || 0 }); };
-Graphics.prototype.curveTo = function (cx, cy, x, y) {
+  }
+  moveTo(x, y) { this._cmds.push({ op: 'M', x: +x || 0, y: +y || 0 }); };
+  lineTo(x, y) { this._cmds.push({ op: 'L', x: +x || 0, y: +y || 0 }); };
+  curveTo(cx, cy, x, y) {
   this._cmds.push({ op: 'Q', cx: +cx || 0, cy: +cy || 0, x: +x || 0, y: +y || 0 });
-};
-Graphics.prototype.cubicCurveTo = function (c1x, c1y, c2x, c2y, x, y) {
+  }
+  cubicCurveTo(c1x, c1y, c2x, c2y, x, y) {
   this._cmds.push({ op: 'C', c1x: +c1x || 0, c1y: +c1y || 0, c2x: +c2x || 0, c2y: +c2y || 0, x: +x || 0, y: +y || 0 });
-};
-Graphics.prototype.drawPath = function (commands, data, winding) {
+  }
+  drawPath(commands, data, winding) {
   if (!commands || !data) return;
   var values = data;
   var index = 0;
@@ -74,7 +82,7 @@ Graphics.prototype.drawPath = function (commands, data, winding) {
   var move = function () {
     if (index + 1 >= values.length) { index = values.length; return null; }
     return { x: +values[index++], y: +values[index++] };
-  };
+  }
   var rules = GraphicsPathWinding;
   var rule = winding === rules.EVEN_ODD || winding === 'evenodd' ? 'evenodd' : 'nonzero';
   for (var i = 0; i < commands.length; i++) {
@@ -116,8 +124,8 @@ Graphics.prototype.drawPath = function (commands, data, winding) {
   }
   this._cmds.push({ op: 'winding', rule: rule });
   for (var d = 0; d < decoded.length; d++) this._cmds.push(decoded[d]);
-};
-Graphics.prototype.drawTriangles = function (vertices, indices, uvtData, culling) {
+  }
+  drawTriangles(vertices, indices, uvtData, culling) {
   if (!vertices || vertices.length < 6) return;
   var count = indices && indices.length ? indices.length : vertices.length / 2;
   var mode = culling || 'none';
@@ -150,20 +158,20 @@ Graphics.prototype.drawTriangles = function (vertices, indices, uvtData, culling
     );
   }
   if (triangles.length) this._cmds.push({ op: 'triangles', triangles: triangles });
-};
-Graphics.prototype.drawRect = function (x, y, w, h) {
+  }
+  drawRect(x, y, w, h) {
   x = +x || 0; y = +y || 0; w = +w || 0; h = +h || 0;
   this.moveTo(x, y);
   this.lineTo(x + w, y);
   this.lineTo(x + w, y + h);
   this.lineTo(x, y + h);
   this._cmds.push({ op: 'Z' });
-};
-Graphics.prototype.drawCircle = function (x, y, r) {
+  }
+  drawCircle(x, y, r) {
   x = +x || 0; y = +y || 0; r = +r || 0;
   this._cmds.push({ op: 'circle', x: x, y: y, r: Math.abs(r) });
-};
-Graphics.prototype.drawEllipse = function (x, y, width, height) {
+  }
+  drawEllipse(x, y, width, height) {
   x = +x || 0; y = +y || 0; width = +width || 0; height = +height || 0;
   var cx = x + width / 2, cy = y + height / 2;
   var rx = Math.abs(width) / 2, ry = Math.abs(height) / 2;
@@ -176,14 +184,14 @@ Graphics.prototype.drawEllipse = function (x, y, width, height) {
     { op: 'C', c1x: cx + rx * k, c1y: cy - ry, c2x: cx + rx, c2y: cy - ry * k, x: cx + rx, y: cy },
     { op: 'Z' }
   );
-};
-Graphics.prototype.drawRoundRect = function (x, y, w, h, ellipseW, ellipseH) {
+  }
+  drawRoundRect(x, y, w, h, ellipseW, ellipseH) {
   x = +x || 0; y = +y || 0; w = +w || 0; h = +h || 0;
   var rx = Math.min(Math.abs(+ellipseW || 0) / 2, Math.abs(w) / 2);
   var ry = Math.min(Math.abs(ellipseH == null ? ellipseW : ellipseH) / 2, Math.abs(h) / 2);
   this.drawRoundRectComplex(x, y, w, h, rx, ry, rx, ry, rx, ry, rx, ry);
-};
-Graphics.prototype.drawRoundRectComplex = function (x, y, width, height,
+  }
+  drawRoundRectComplex(x, y, width, height,
     topLeftRadiusX, topLeftRadiusY, topRightRadiusX, topRightRadiusY,
     bottomLeftRadiusX, bottomLeftRadiusY, bottomRightRadiusX, bottomRightRadiusY) {
   x = +x || 0; y = +y || 0; width = +width || 0; height = +height || 0;
@@ -208,7 +216,290 @@ Graphics.prototype.drawRoundRectComplex = function (x, y, width, height,
     { op: 'C', c1x: left, c1y: top + tly - tly * k, c2x: left + tlx - tlx * k, c2y: top, x: left + tlx, y: top },
     { op: 'Z' }
   );
-};
+  }
+  getBounds(includeStrokes) {
+  var xs = [], ys = [], strokePadding = 0, line = null;
+  for (var i = 0; i < this._cmds.length; i++) {
+    var c = this._cmds[i];
+    if (c.op === 'lineStyle') line = c.line;
+    else if (includeStrokes !== false && line && line.width >= 0 && c.op !== 'M' &&
+        (c.x != null || c.op === 'Z' || c.op === 'triangles' || c.op === 'path')) {
+      // The local envelope is conservative for square caps and miter joins.
+      var extension = Math.max(line.cap === 'square' ? Math.SQRT2 : 1, line.join === 'miter' ? line.miterLimit : 1);
+      strokePadding = Math.max(strokePadding, (line.width || 1) * extension / 2);
+    }
+    if (c.x != null) xs.push(c.x);
+    if (c.y != null) ys.push(c.y);
+    if (c.cx != null) xs.push(c.cx);
+    if (c.cy != null) ys.push(c.cy);
+    if (c.c1x != null) { xs.push(c.c1x, c.c2x); ys.push(c.c1y, c.c2y); }
+    if (c.r != null) { xs.push(c.x - c.r, c.x + c.r); ys.push(c.y - c.r, c.y + c.r); }
+    if (c.bounds) { xs.push(c.bounds[0], c.bounds[2]); ys.push(c.bounds[1], c.bounds[3]); }
+    if (c.op === 'triangles') for (var ti = 0; ti < c.triangles.length; ti++) {
+      for (var pi = 0; pi < c.triangles[ti].points.length; pi++) {
+        xs.push(c.triangles[ti].points[pi][0]); ys.push(c.triangles[ti].points[pi][1]);
+      }
+    }
+  }
+  if (!xs.length || !ys.length) return new Rectangle();
+  var x0 = Math.min.apply(Math, xs), y0 = Math.min.apply(Math, ys);
+  return new Rectangle(x0 - strokePadding, y0 - strokePadding,
+    Math.max.apply(Math, xs) - x0 + strokePadding * 2,
+    Math.max.apply(Math, ys) - y0 + strokePadding * 2);
+  }
+  containsPoint(x, y, matrix, fillsOnly) {
+  if (typeof Path2D === 'undefined' || typeof Path2D.prototype?.moveTo !== 'function' ||
+      typeof document === 'undefined') return false;
+  var ctx = Graphics._hitCtx;
+  if (!ctx) {
+    var canvas = document.createElement('canvas'); canvas.width = canvas.height = 1;
+    ctx = Graphics._hitCtx = canvas.getContext('2d');
+  }
+  if (!ctx) return false;
+  var path = new Path2D(), found = false, filling = false;
+  var fillRule = 'nonzero', strokes = graphicsStrokeRuns();
+  function hitStroke(run) {
+    if (fillsOnly || typeof ctx.isPointInStroke !== 'function') return false;
+    var plan = graphicsStrokePlan(run.line, matrix);
+    var point = plan.control ? plan.control(x, y) : [x, y];
+    applyGraphicsLineStyle(ctx, run.line, plan.width);
+    return ctx.isPointInStroke(buildGraphicsStrokePath(run, plan), point[0], point[1]);
+  }
+  function flush() {
+    return (found && filling && ctx.isPointInPath(path, x, y, fillRule)) || strokes.flush(hitStroke);
+  }
+  for (var i = 0; i < this._cmds.length; i++) {
+    var c = this._cmds[i];
+    if (c.op === 'winding' || c.op === 'fill' || c.op === 'endFill') {
+      if (flush()) return true;
+      path = new Path2D(); found = false;
+      if (c.op === 'winding') fillRule = c.rule || 'nonzero';
+      else filling = c.op === 'fill';
+    } else if (c.op === 'lineStyle') {
+      strokes.setLine(c.line);
+    } else if (c.op === 'path') {
+      if (flush()) return true;
+      path = new Path2D(); found = false;
+      if ((filling && ctx.isPointInPath(c.path, x, y)) || strokes.visit({ path: c.path }, hitStroke)) return true;
+    } else if (c.op === 'triangles') {
+      if (flush()) return true;
+      path = new Path2D(); found = false;
+      for (var ti = 0; ti < c.triangles.length; ti++) {
+        var triangleRun = { commands: graphicsTriangleCommands(c.triangles[ti].points) };
+        if ((filling && ctx.isPointInPath(buildGraphicsStrokePath(triangleRun, {}), x, y, fillRule)) ||
+            strokes.visit(triangleRun, hitStroke)) return true;
+      }
+    } else {
+      appendGraphicsPath(path, c);
+      strokes.append(c);
+      found = true;
+    }
+  }
+  return flush();
+  }
+  _paint(ctx, maskFill) {
+  if (!ctx || !this._cmds.length) return;
+  var path = null;
+  var pathHasCommands = false;
+  var filling = false;
+  var fillStyle = null;
+  var activeFill = null;
+  var strokes = graphicsStrokeRuns();
+  var fillRule = 'nonzero';
+  function paintStroke(run) {
+    var matrix = null;
+    if ((run.line.width === 0 || run.line.pixelHinting || run.line.scaleMode !== 'normal') && typeof ctx.getTransform === 'function') {
+      var m = ctx.getTransform();
+      matrix = new Matrix(m.a, m.b, m.c, m.d, m.e, m.f);
+    }
+    var plan = graphicsStrokePlan(run.line, matrix);
+    var strokePath = buildGraphicsStrokePath(run, plan);
+    applyGraphicsLineStyle(ctx, run.line, plan.width);
+    ctx.strokeStyle = run.line.color;
+    if (plan.pen && typeof ctx.getTransform === 'function') {
+      var pen = plan.pen;
+      ctx.save();
+      ctx.setTransform(pen.a, pen.b, pen.c, pen.d, pen.tx, pen.ty);
+      ctx.stroke(strokePath);
+      ctx.restore();
+    } else ctx.stroke(strokePath);
+  }
+  function paintFill(path, rule) {
+    ctx.fillStyle = fillStyle;
+    if (activeFill?.bitmap) {
+      var smoothing = ctx.imageSmoothingEnabled;
+      ctx.imageSmoothingEnabled = activeFill.smooth;
+      try { ctx.fill(path, rule); }
+      finally { ctx.imageSmoothingEnabled = smoothing; }
+      return;
+    }
+    var m = activeFill?.gradientType && activeFill.matrix;
+    if (m && typeof path.addPath === 'function' && typeof ctx.transform === 'function') {
+      var determinant = m.a * m.d - m.b * m.c;
+      if (determinant && Number.isFinite(determinant)) {
+        var a = m.d / determinant, b = -m.b / determinant;
+        var c = -m.c / determinant, d = m.a / determinant;
+        var e = -a * m.tx - c * m.ty, f = -b * m.tx - d * m.ty;
+        if ([a, b, c, d, e, f].every(Number.isFinite)) {
+          // Canvas uses the current transform when painting a gradient.
+          var gradientPath = new Path2D();
+          gradientPath.addPath(path, { a: a, b: b, c: c, d: d, e: e, f: f });
+          ctx.save();
+          try {
+            ctx.transform(m.a, m.b, m.c, m.d, m.tx, m.ty);
+            ctx.fill(gradientPath, rule);
+          } finally { ctx.restore(); }
+          return;
+        }
+      }
+    }
+    ctx.fill(path, rule);
+  }
+  function flush() {
+    if (!path) return;
+    if (pathHasCommands && filling && fillStyle) paintFill(path, fillRule);
+    strokes.flush(paintStroke);
+    path = null;
+    pathHasCommands = false;
+  }
+  function paintTexturedTriangle(triangle, img) {
+    var p = triangle.points, uv = triangle.uvs;
+    var w = img.naturalWidth || img.videoWidth || img.width || 0;
+    var h = img.naturalHeight || img.videoHeight || img.height || 0;
+    if (!w || !h) return false;
+    var source = uv.map(function (value) { return [value.u * w, value.v * h]; });
+    var det = (source[1][0] - source[0][0]) * (source[2][1] - source[0][1]) - (source[2][0] - source[0][0]) * (source[1][1] - source[0][1]);
+    if (Math.abs(det) < 1e-10) return false;
+    var x1 = p[1][0] - p[0][0], y1 = p[1][1] - p[0][1];
+    var x2 = p[2][0] - p[0][0], y2 = p[2][1] - p[0][1];
+    var a = (x1 * (source[2][1] - source[0][1]) - x2 * (source[1][1] - source[0][1])) / det;
+    var c = (x2 * (source[1][0] - source[0][0]) - x1 * (source[2][0] - source[0][0])) / det;
+    var b = (y1 * (source[2][1] - source[0][1]) - y2 * (source[1][1] - source[0][1])) / det;
+    var d = (y2 * (source[1][0] - source[0][0]) - y1 * (source[2][0] - source[0][0])) / det;
+    var e = p[0][0] - a * source[0][0] - c * source[0][1];
+    var f = p[0][1] - b * source[0][0] - d * source[0][1];
+    try {
+      ctx.save();
+      var clip = new Path2D(); clip.moveTo(p[0][0], p[0][1]); clip.lineTo(p[1][0], p[1][1]); clip.lineTo(p[2][0], p[2][1]); clip.closePath();
+      ctx.clip(clip);
+      ctx.transform(a, b, c, d, e, f);
+      ctx.imageSmoothingEnabled = activeFill.smooth;
+      ctx.drawImage(img, 0, 0);
+      ctx.restore();
+      return true;
+    } catch (_) { try { ctx.restore(); } catch (_) {} return false; }
+  }
+  function lerpPoint(a, b, t) { return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]; }
+  function perspectiveUv(vertices, weights) {
+    var denominator = 0, u = 0, v = 0;
+    for (var k = 0; k < 3; k++) {
+      var q = weights[k] / vertices[k].t;
+      denominator += q; u += q * vertices[k].u; v += q * vertices[k].v;
+    }
+    return { u: u / denominator, v: v / denominator, t: 1 };
+  }
+  function paintTriangle(triangle, img) {
+    var p = triangle.points, uv = triangle.uvs;
+    var minT = Math.min(uv[0].t, uv[1].t, uv[2].t), maxT = Math.max(uv[0].t, uv[1].t, uv[2].t);
+    var subdivisions = maxT / minT > 1.05 ? Math.min(12, Math.max(2, Math.ceil(Math.log(maxT / minT) / Math.log(1.2)))) : 1;
+    if (subdivisions === 1) { paintTexturedTriangle(triangle, img); return; }
+    var grid = [];
+    for (var row = 0; row <= subdivisions; row++) {
+      grid[row] = [];
+      for (var col = 0; col <= row; col++) {
+        var wa = 1 - row / subdivisions, wb = (row - col) / subdivisions, wc = col / subdivisions;
+        var weights = [wa, wb, wc];
+        grid[row][col] = {
+          p: [wa * p[0][0] + wb * p[1][0] + wc * p[2][0], wa * p[0][1] + wb * p[1][1] + wc * p[2][1]],
+          uv: perspectiveUv(uv, weights), weights: weights,
+  }
+      }
+    }
+    for (var r = 0; r < subdivisions; r++) for (var c = 0; c <= r; c++) {
+      var a = grid[r][c], b = grid[r + 1][c], d = grid[r + 1][c + 1];
+      paintTexturedTriangle({ points: [a.p, b.p, d.p], uvs: [a.uv, b.uv, d.uv] }, img);
+      if (c < r) {
+        var e = grid[r + 1][c + 1], f = grid[r][c + 1];
+        paintTexturedTriangle({ points: [a.p, e.p, f.p], uvs: [a.uv, e.uv, f.uv] }, img);
+      }
+    }
+  }
+  for (var i = 0; i < this._cmds.length; i++) {
+    var c = this._cmds[i];
+    if (c.op === 'winding') {
+      flush();
+      fillRule = c.rule || 'nonzero';
+    } else if (c.op === 'fill') {
+      flush();
+      filling = true;
+      activeFill = maskFill ? null : c.fill || null;
+      if (maskFill) {
+        fillStyle = '#fff';
+      } else if (c.fill && c.fill.gradientType) {
+        var focal = c.fill.focalPointRatio * 819.2;
+        var grad = c.fill.gradientType === 'radial'
+          ? ctx.createRadialGradient(focal, 0, 0, 0, 0, 819.2)
+          : ctx.createLinearGradient(-819.2, 0, 819.2, 0);
+        var stops = gradientStops(c.fill);
+        for (var gi = 0; gi < stops.length; gi++) {
+          try { grad.addColorStop(stops[gi].ratio, cssColor(stops[gi].color, stops[gi].alpha)); } catch (_) {}
+        }
+        fillStyle = grad;
+      } else if (c.fill && c.fill.bitmap) {
+        var bmp = c.fill.bitmap;
+        var img = bmp && (bitmapDisplayImage(bmp.bitmapData || bmp) || bmp);
+        if (img && typeof document !== 'undefined') {
+          try {
+            fillStyle = ctx.createPattern(img, c.fill.repeat ? 'repeat' : 'no-repeat') || '#888';
+            if (fillStyle && c.fill.matrix && typeof fillStyle.setTransform === 'function') {
+              var bm = c.fill.matrix;
+              fillStyle.setTransform(typeof DOMMatrix !== 'undefined'
+                ? new DOMMatrix([bm.a, bm.b, bm.c, bm.d, bm.tx, bm.ty])
+                : { a: bm.a, b: bm.b, c: bm.c, d: bm.d, e: bm.tx, f: bm.ty });
+            }
+          } catch (_) { fillStyle = '#888'; }
+        } else fillStyle = '#888';
+      } else {
+        fillStyle = (c.fill && c.fill.color) || '#000';
+      }
+      path = new Path2D();
+    } else if (c.op === 'endFill') {
+      flush();
+      filling = false;
+      fillStyle = null;
+      activeFill = null;
+    } else if (c.op === 'lineStyle') {
+      if (!maskFill) strokes.setLine(c.line);
+    } else if (c.op === 'path') {
+      flush();
+      if (filling && fillStyle) paintFill(c.path, 'nonzero');
+      strokes.visit({ path: c.path }, paintStroke);
+    } else if (c.op === 'triangles') {
+      flush();
+      var bitmap = activeFill && activeFill.bitmap;
+      var image = bitmap && (bitmapDisplayImage(bitmap.bitmapData || bitmap) || bitmap);
+      for (var ti = 0; ti < c.triangles.length; ti++) {
+        var triangle = c.triangles[ti];
+        var triangleRun = { commands: graphicsTriangleCommands(triangle.points) };
+        if (filling && triangle.uvs && image && typeof ctx.clip === 'function' && typeof ctx.transform === 'function' && typeof ctx.drawImage === 'function') {
+          paintTriangle(triangle, image);
+        } else if (filling && fillStyle) {
+          paintFill(buildGraphicsStrokePath(triangleRun, {}), fillRule);
+        }
+        strokes.visit(triangleRun, paintStroke);
+      }
+    } else {
+      if (!path) path = new Path2D();
+      appendGraphicsPath(path, c);
+      strokes.append(c);
+      pathHasCommands = true;
+    }
+  }
+  flush();
+  }
+
+}
+
 export function appendGraphicsPath(path, command, anchor, control, offset) {
   var op = command.op;
   if (op === 'Z') { path.closePath(); return; }
@@ -401,300 +692,44 @@ export function graphicsStrokeRuns() {
   };
 }
 
-Graphics.prototype.getBounds = function (includeStrokes) {
-  var xs = [], ys = [], strokePadding = 0, line = null;
-  for (var i = 0; i < this._cmds.length; i++) {
-    var c = this._cmds[i];
-    if (c.op === 'lineStyle') line = c.line;
-    else if (includeStrokes !== false && line && line.width >= 0 && c.op !== 'M' &&
-        (c.x != null || c.op === 'Z' || c.op === 'triangles' || c.op === 'path')) {
-      // The local envelope is conservative for square caps and miter joins.
-      var extension = Math.max(line.cap === 'square' ? Math.SQRT2 : 1, line.join === 'miter' ? line.miterLimit : 1);
-      strokePadding = Math.max(strokePadding, (line.width || 1) * extension / 2);
-    }
-    if (c.x != null) xs.push(c.x);
-    if (c.y != null) ys.push(c.y);
-    if (c.cx != null) xs.push(c.cx);
-    if (c.cy != null) ys.push(c.cy);
-    if (c.c1x != null) { xs.push(c.c1x, c.c2x); ys.push(c.c1y, c.c2y); }
-    if (c.r != null) { xs.push(c.x - c.r, c.x + c.r); ys.push(c.y - c.r, c.y + c.r); }
-    if (c.bounds) { xs.push(c.bounds[0], c.bounds[2]); ys.push(c.bounds[1], c.bounds[3]); }
-    if (c.op === 'triangles') for (var ti = 0; ti < c.triangles.length; ti++) {
-      for (var pi = 0; pi < c.triangles[ti].points.length; pi++) {
-        xs.push(c.triangles[ti].points[pi][0]); ys.push(c.triangles[ti].points[pi][1]);
-      }
-    }
-  }
-  if (!xs.length || !ys.length) return new Rectangle();
-  var x0 = Math.min.apply(Math, xs), y0 = Math.min.apply(Math, ys);
-  return new Rectangle(x0 - strokePadding, y0 - strokePadding,
-    Math.max.apply(Math, xs) - x0 + strokePadding * 2,
-    Math.max.apply(Math, ys) - y0 + strokePadding * 2);
-};
-Graphics.prototype.containsPoint = function (x, y, matrix, fillsOnly) {
-  if (typeof Path2D === 'undefined' || typeof document === 'undefined') return false;
-  var ctx = Graphics._hitCtx;
-  if (!ctx) {
-    var canvas = document.createElement('canvas'); canvas.width = canvas.height = 1;
-    ctx = Graphics._hitCtx = canvas.getContext('2d');
-  }
-  if (!ctx) return false;
-  var path = new Path2D(), found = false, filling = false;
-  var fillRule = 'nonzero', strokes = graphicsStrokeRuns();
-  function hitStroke(run) {
-    if (fillsOnly || typeof ctx.isPointInStroke !== 'function') return false;
-    var plan = graphicsStrokePlan(run.line, matrix);
-    var point = plan.control ? plan.control(x, y) : [x, y];
-    applyGraphicsLineStyle(ctx, run.line, plan.width);
-    return ctx.isPointInStroke(buildGraphicsStrokePath(run, plan), point[0], point[1]);
-  }
-  function flush() {
-    return (found && filling && ctx.isPointInPath(path, x, y, fillRule)) || strokes.flush(hitStroke);
-  }
-  for (var i = 0; i < this._cmds.length; i++) {
-    var c = this._cmds[i];
-    if (c.op === 'winding' || c.op === 'fill' || c.op === 'endFill') {
-      if (flush()) return true;
-      path = new Path2D(); found = false;
-      if (c.op === 'winding') fillRule = c.rule || 'nonzero';
-      else filling = c.op === 'fill';
-    } else if (c.op === 'lineStyle') {
-      strokes.setLine(c.line);
-    } else if (c.op === 'path') {
-      if (flush()) return true;
-      path = new Path2D(); found = false;
-      if ((filling && ctx.isPointInPath(c.path, x, y)) || strokes.visit({ path: c.path }, hitStroke)) return true;
-    } else if (c.op === 'triangles') {
-      if (flush()) return true;
-      path = new Path2D(); found = false;
-      for (var ti = 0; ti < c.triangles.length; ti++) {
-        var triangleRun = { commands: graphicsTriangleCommands(c.triangles[ti].points) };
-        if ((filling && ctx.isPointInPath(buildGraphicsStrokePath(triangleRun, {}), x, y, fillRule)) ||
-            strokes.visit(triangleRun, hitStroke)) return true;
-      }
-    } else {
-      appendGraphicsPath(path, c);
-      strokes.append(c);
-      found = true;
-    }
-  }
-  return flush();
-};
-Graphics.prototype._paint = function (ctx, maskFill) {
-  if (!ctx || !this._cmds.length) return;
-  var path = null;
-  var pathHasCommands = false;
-  var filling = false;
-  var fillStyle = null;
-  var activeFill = null;
-  var strokes = graphicsStrokeRuns();
-  var fillRule = 'nonzero';
-  function paintStroke(run) {
-    var matrix = null;
-    if ((run.line.width === 0 || run.line.pixelHinting || run.line.scaleMode !== 'normal') && typeof ctx.getTransform === 'function') {
-      var m = ctx.getTransform();
-      matrix = new Matrix(m.a, m.b, m.c, m.d, m.e, m.f);
-    }
-    var plan = graphicsStrokePlan(run.line, matrix);
-    var strokePath = buildGraphicsStrokePath(run, plan);
-    applyGraphicsLineStyle(ctx, run.line, plan.width);
-    ctx.strokeStyle = run.line.color;
-    if (plan.pen && typeof ctx.getTransform === 'function') {
-      var pen = plan.pen;
-      ctx.save();
-      ctx.setTransform(pen.a, pen.b, pen.c, pen.d, pen.tx, pen.ty);
-      ctx.stroke(strokePath);
-      ctx.restore();
-    } else ctx.stroke(strokePath);
-  }
-  function paintFill(path, rule) {
-    ctx.fillStyle = fillStyle;
-    if (activeFill?.bitmap) {
-      var smoothing = ctx.imageSmoothingEnabled;
-      ctx.imageSmoothingEnabled = activeFill.smooth;
-      try { ctx.fill(path, rule); }
-      finally { ctx.imageSmoothingEnabled = smoothing; }
-      return;
-    }
-    var m = activeFill?.gradientType && activeFill.matrix;
-    if (m && typeof path.addPath === 'function' && typeof ctx.transform === 'function') {
-      var determinant = m.a * m.d - m.b * m.c;
-      if (determinant && Number.isFinite(determinant)) {
-        var a = m.d / determinant, b = -m.b / determinant;
-        var c = -m.c / determinant, d = m.a / determinant;
-        var e = -a * m.tx - c * m.ty, f = -b * m.tx - d * m.ty;
-        if ([a, b, c, d, e, f].every(Number.isFinite)) {
-          // Canvas uses the current transform when painting a gradient.
-          var gradientPath = new Path2D();
-          gradientPath.addPath(path, { a: a, b: b, c: c, d: d, e: e, f: f });
-          ctx.save();
-          try {
-            ctx.transform(m.a, m.b, m.c, m.d, m.tx, m.ty);
-            ctx.fill(gradientPath, rule);
-          } finally { ctx.restore(); }
-          return;
-        }
-      }
-    }
-    ctx.fill(path, rule);
-  }
-  function flush() {
-    if (!path) return;
-    if (pathHasCommands && filling && fillStyle) paintFill(path, fillRule);
-    strokes.flush(paintStroke);
-    path = null;
-    pathHasCommands = false;
-  }
-  function paintTexturedTriangle(triangle, img) {
-    var p = triangle.points, uv = triangle.uvs;
-    var w = img.naturalWidth || img.videoWidth || img.width || 0;
-    var h = img.naturalHeight || img.videoHeight || img.height || 0;
-    if (!w || !h) return false;
-    var source = uv.map(function (value) { return [value.u * w, value.v * h]; });
-    var det = (source[1][0] - source[0][0]) * (source[2][1] - source[0][1]) - (source[2][0] - source[0][0]) * (source[1][1] - source[0][1]);
-    if (Math.abs(det) < 1e-10) return false;
-    var x1 = p[1][0] - p[0][0], y1 = p[1][1] - p[0][1];
-    var x2 = p[2][0] - p[0][0], y2 = p[2][1] - p[0][1];
-    var a = (x1 * (source[2][1] - source[0][1]) - x2 * (source[1][1] - source[0][1])) / det;
-    var c = (x2 * (source[1][0] - source[0][0]) - x1 * (source[2][0] - source[0][0])) / det;
-    var b = (y1 * (source[2][1] - source[0][1]) - y2 * (source[1][1] - source[0][1])) / det;
-    var d = (y2 * (source[1][0] - source[0][0]) - y1 * (source[2][0] - source[0][0])) / det;
-    var e = p[0][0] - a * source[0][0] - c * source[0][1];
-    var f = p[0][1] - b * source[0][0] - d * source[0][1];
-    try {
-      ctx.save();
-      var clip = new Path2D(); clip.moveTo(p[0][0], p[0][1]); clip.lineTo(p[1][0], p[1][1]); clip.lineTo(p[2][0], p[2][1]); clip.closePath();
-      ctx.clip(clip);
-      ctx.transform(a, b, c, d, e, f);
-      ctx.imageSmoothingEnabled = activeFill.smooth;
-      ctx.drawImage(img, 0, 0);
-      ctx.restore();
-      return true;
-    } catch (_) { try { ctx.restore(); } catch (_) {} return false; }
-  }
-  function lerpPoint(a, b, t) { return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]; }
-  function perspectiveUv(vertices, weights) {
-    var denominator = 0, u = 0, v = 0;
-    for (var k = 0; k < 3; k++) {
-      var q = weights[k] / vertices[k].t;
-      denominator += q; u += q * vertices[k].u; v += q * vertices[k].v;
-    }
-    return { u: u / denominator, v: v / denominator, t: 1 };
-  }
-  function paintTriangle(triangle, img) {
-    var p = triangle.points, uv = triangle.uvs;
-    var minT = Math.min(uv[0].t, uv[1].t, uv[2].t), maxT = Math.max(uv[0].t, uv[1].t, uv[2].t);
-    var subdivisions = maxT / minT > 1.05 ? Math.min(12, Math.max(2, Math.ceil(Math.log(maxT / minT) / Math.log(1.2)))) : 1;
-    if (subdivisions === 1) { paintTexturedTriangle(triangle, img); return; }
-    var grid = [];
-    for (var row = 0; row <= subdivisions; row++) {
-      grid[row] = [];
-      for (var col = 0; col <= row; col++) {
-        var wa = 1 - row / subdivisions, wb = (row - col) / subdivisions, wc = col / subdivisions;
-        var weights = [wa, wb, wc];
-        grid[row][col] = {
-          p: [wa * p[0][0] + wb * p[1][0] + wc * p[2][0], wa * p[0][1] + wb * p[1][1] + wc * p[2][1]],
-          uv: perspectiveUv(uv, weights), weights: weights,
-        };
-      }
-    }
-    for (var r = 0; r < subdivisions; r++) for (var c = 0; c <= r; c++) {
-      var a = grid[r][c], b = grid[r + 1][c], d = grid[r + 1][c + 1];
-      paintTexturedTriangle({ points: [a.p, b.p, d.p], uvs: [a.uv, b.uv, d.uv] }, img);
-      if (c < r) {
-        var e = grid[r + 1][c + 1], f = grid[r][c + 1];
-        paintTexturedTriangle({ points: [a.p, e.p, f.p], uvs: [a.uv, e.uv, f.uv] }, img);
-      }
-    }
-  }
-  for (var i = 0; i < this._cmds.length; i++) {
-    var c = this._cmds[i];
-    if (c.op === 'winding') {
-      flush();
-      fillRule = c.rule || 'nonzero';
-    } else if (c.op === 'fill') {
-      flush();
-      filling = true;
-      activeFill = maskFill ? null : c.fill || null;
-      if (maskFill) {
-        fillStyle = '#fff';
-      } else if (c.fill && c.fill.gradientType) {
-        var focal = c.fill.focalPointRatio * 819.2;
-        var grad = c.fill.gradientType === 'radial'
-          ? ctx.createRadialGradient(focal, 0, 0, 0, 0, 819.2)
-          : ctx.createLinearGradient(-819.2, 0, 819.2, 0);
-        var stops = gradientStops(c.fill);
-        for (var gi = 0; gi < stops.length; gi++) {
-          try { grad.addColorStop(stops[gi].ratio, cssColor(stops[gi].color, stops[gi].alpha)); } catch (_) {}
-        }
-        fillStyle = grad;
-      } else if (c.fill && c.fill.bitmap) {
-        var bmp = c.fill.bitmap;
-        var img = bmp && (bitmapDisplayImage(bmp.bitmapData || bmp) || bmp);
-        if (img && typeof document !== 'undefined') {
-          try {
-            fillStyle = ctx.createPattern(img, c.fill.repeat ? 'repeat' : 'no-repeat') || '#888';
-            if (fillStyle && c.fill.matrix && typeof fillStyle.setTransform === 'function') {
-              var bm = c.fill.matrix;
-              fillStyle.setTransform(typeof DOMMatrix !== 'undefined'
-                ? new DOMMatrix([bm.a, bm.b, bm.c, bm.d, bm.tx, bm.ty])
-                : { a: bm.a, b: bm.b, c: bm.c, d: bm.d, e: bm.tx, f: bm.ty });
-            }
-          } catch (_) { fillStyle = '#888'; }
-        } else fillStyle = '#888';
-      } else {
-        fillStyle = (c.fill && c.fill.color) || '#000';
-      }
-      path = new Path2D();
-    } else if (c.op === 'endFill') {
-      flush();
-      filling = false;
-      fillStyle = null;
-      activeFill = null;
-    } else if (c.op === 'lineStyle') {
-      if (!maskFill) strokes.setLine(c.line);
-    } else if (c.op === 'path') {
-      flush();
-      if (filling && fillStyle) paintFill(c.path, 'nonzero');
-      strokes.visit({ path: c.path }, paintStroke);
-    } else if (c.op === 'triangles') {
-      flush();
-      var bitmap = activeFill && activeFill.bitmap;
-      var image = bitmap && (bitmapDisplayImage(bitmap.bitmapData || bitmap) || bitmap);
-      for (var ti = 0; ti < c.triangles.length; ti++) {
-        var triangle = c.triangles[ti];
-        var triangleRun = { commands: graphicsTriangleCommands(triangle.points) };
-        if (filling && triangle.uvs && image && typeof ctx.clip === 'function' && typeof ctx.transform === 'function' && typeof ctx.drawImage === 'function') {
-          paintTriangle(triangle, image);
-        } else if (filling && fillStyle) {
-          paintFill(buildGraphicsStrokePath(triangleRun, {}), fillRule);
-        }
-        strokes.visit(triangleRun, paintStroke);
-      }
-    } else {
-      if (!path) path = new Path2D();
-      appendGraphicsPath(path, c);
-      strokes.append(c);
-      pathHasCommands = true;
-    }
-  }
-  flush();
-};
 
-export function Sprite() {
-  DisplayObjectContainer.call(this);
-  this.graphics = new Graphics();
-  this.buttonMode = false;
-  this.useHandCursor = true;
+export class Sprite extends DisplayObjectContainer {
+  constructor() {
+    super();
+    this.graphics = new Graphics();
+    this._dropTarget = null;
+  }
+
+  startDrag(lockCenter, bounds) {
+    startSpriteMouseDrag(this, lockCenter, bounds);
+  }
+
+  stopDrag() {
+    stopSpriteMouseDrag(this);
+  }
+
+  startTouchDrag(id, lockCenter, bounds) {
+    startSpriteTouchDrag(this, id, lockCenter, bounds);
+  }
+
+  stopTouchDrag(id) {
+    stopSpriteTouchDrag(this, id);
+  }
 }
-Sprite.prototype = Object.create(DisplayObjectContainer.prototype);
-Sprite.prototype.constructor = Sprite;
 Sprite.prototype[spriteMark] = true;
+Object.defineProperties(Sprite.prototype, {
+  buttonMode: cursorFlag('_buttonMode', false),
+  useHandCursor: cursorFlag('_useHandCursor', true),
+  dropTarget: {
+    configurable: true,
+    enumerable: true,
+    get: function () { return this._dropTarget == null ? null : this._dropTarget; },
+  },
+});
 
-export function Shape() {
-  DisplayObject.call(this);
-  this.graphics = new Graphics();
+export class Shape extends DisplayObject {
+  constructor() {
+    super();
+    this.graphics = new Graphics();
+  }
 }
-Shape.prototype = Object.create(DisplayObject.prototype);
-Shape.prototype.constructor = Shape;
-

@@ -5,7 +5,7 @@ import { decode } from '../decoder/tag-decoder.js';
 import { AVM1_RUNTIME_STUB, transpileAvm1 } from '../transpiler/avm1/avm1-transpiler.js';
 
 it('leaves the authored nested slope-search loops when both probes find the floor', async () => {
-  const { doc } = await parse(readFileSync('flasharchive/Super Mario 63.swf'));
+  const { doc } = await parse(readFileSync('archive/flasharchive/Super Mario 63.swf'));
   const action = decode(doc).tags.find(tag => tag.type === 'DoAction' &&
     Buffer.from(tag.bytecode).includes('CharRotationCode\0Course\0Char\0rotation\0'));
   const script = transpileAvm1(action.bytecode);

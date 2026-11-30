@@ -35,7 +35,7 @@ describe('Boxhead 2 AVM1 execution budget', () => {
   });
 
   it('keeps all authored DoAction and DoInitAction blocks below the runaway-loop guard', async () => {
-    const swf = fs.readFileSync(new URL('../../Swf/boxhead_2play.swf', import.meta.url));
+    const swf = fs.readFileSync(new URL('../../archive/Swf/boxhead_2play.swf', import.meta.url));
     const { doc } = await parse(new Uint8Array(swf));
     const actionBlocks = [];
 

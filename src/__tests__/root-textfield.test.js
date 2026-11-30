@@ -93,7 +93,7 @@ it('gives compiled AVM2 TextFields the root movie’s outlines while raw JavaScr
   expect(main.field).toBeInstanceOf(rawClass);
   expect(main.lexicalClass).toBe(main.field.constructor);
   expect(sandbox.TextField).toBe(rawClass);
-  expect(sandbox.flash.text.TextField).toBe(rawClass);
+  expect(sandbox.swoof.text.TextField).toBe(rawClass);
   runtime.renderDisplayTree(ctx, main.field);
   expect(outlines).toEqual([[100, 0], [101, 12]]);
   expect(device).toEqual([]);
@@ -109,8 +109,8 @@ it('gives compiled AVM2 TextFields the root movie’s outlines while raw JavaScr
 
 it('applies authored AS3 TextField defaults before first-frame ActionScript', async () => {
   const authored = [
-    ['../../flasharchive/Super Smash Flash.swf', 3559, 'tutorial'],
-    ['../../Swf/plazma-burst-2.swf', 1277, 'credits'],
+    ['../../archive/flasharchive/Super Smash Flash.swf', 3559, 'tutorial'],
+    ['../../archive/Swf/plazma-burst-2.swf', 1277, 'credits'],
   ];
   const symbols = (await Promise.all(authored.map(async ([path, id]) => {
     const source = readFileSync(new URL(path, import.meta.url));

@@ -30,6 +30,10 @@ export function createAvm2Runtime(globalThis, swflib) {
   }
   if (_avm2UtilsPackage?.Proxy) _classes['flash.utils.Proxy'] = _avm2UtilsPackage.Proxy;
   if (_classes.Vector) _classes['__AS3__.vec.Vector'] = _classes.Vector;
+  // A leftover `flash.filters.GlowFilter` lookup is the same class as `swoof.filters.GlowFilter`.
+  // The qualified name is stored beside the short name so a bracket read of the original
+  // string still finds the catalog class.
+  _aliasSwoofPackages(swflib && swflib.packages, '');
   var _avm2Int = _classes.int || (_classes.int = function int(value) { return value | 0; });
   var _avm2Uint = _classes.uint || (_classes.uint = function uint(value) { return value >>> 0; });
   var _avm2ClassMarker = globalThis.Symbol.for('swoof.avm2Class');
@@ -907,6 +911,41 @@ export function createAvm2Runtime(globalThis, swflib) {
     return _avm2ArrayProperty(target, key);
   }
 
+  function _aliasSwoofPackages(node, prefix) {
+    if (!node || typeof node !== 'object') return;
+    for (var key in node) {
+      if (!Object.prototype.hasOwnProperty.call(node, key) || node[key] == null) continue;
+      var value = node[key];
+      var path = prefix ? prefix + '.' + key : key;
+      if (typeof value === 'function' || typeof value === 'object') _aliasSwoofName(path, value);
+      if (value && typeof value === 'object') _aliasSwoofPackages(value, path);
+    }
+  }
+
+  function _aliasSwoofName(path, value) {
+    var names = ['flash.' + path, 'swoof.' + path];
+    var dot = path.lastIndexOf('.');
+    if (dot > 0) {
+      var head = path.slice(0, dot), tail = path.slice(dot + 1);
+      names.push('flash.' + head + '::' + tail, 'swoof.' + head + '::' + tail);
+    }
+    for (var i = 0; i < names.length; i++) {
+      if (!Object.prototype.hasOwnProperty.call(_classes, names[i])) _classes[names[i]] = value;
+    }
+  }
+
+  function _readAliasedPackage(key) {
+    if (typeof key !== 'string') return undefined;
+    var normalized = key.replace(/::/g, '.');
+    var source = normalized.startsWith('flash.') ? normalized.slice(6)
+      : normalized.startsWith('swoof.') ? normalized.slice(6) : '';
+    if (!source) return undefined;
+    var pkg = swflib && swflib.packages;
+    var parts = source.split('.');
+    for (var i = 0; i < parts.length && pkg != null; i++) pkg = pkg[parts[i]];
+    return pkg == null ? undefined : pkg;
+  }
+
   function _avm2ReadProperty(target, key) {
     if (target === _avm2FontDescription && key === 'isFontCompatible' && _avm2MovieFontLookup) {
       return _avm2MovieFontLookup.isFontCompatible;
@@ -914,7 +953,10 @@ export function createAvm2Runtime(globalThis, swflib) {
     if (typeof target === 'function' && _isAvm2StaticProtectedKey(key) &&
         !Object.prototype.hasOwnProperty.call(target, key)) return undefined;
     var builtin = _avm2BuiltinProperty(target, key);
-    return builtin !== undefined && !(key in target) ? builtin : target[key];
+    if (builtin !== undefined && !(key in target)) return builtin;
+    if (key in target) return target[key];
+    var aliased = _readAliasedPackage(key);
+    return aliased !== undefined ? aliased : target[key];
   }
 
   function _avm2PropertyExists(target, key) {
@@ -1134,6 +1176,14 @@ export function createAvm2Runtime(globalThis, swflib) {
     return n || name;
   }
 
+  function _swoofPackage(read, redirect) {
+    try {
+      var resolved = read();
+      if (resolved != null) return resolved;
+    } catch (_) {}
+    return redirect();
+  }
+
   function _getlex(name) {
     if (typeof name === 'string') {
       // AS3 undefined/null/NaN lex — never stub these as classes
@@ -1142,8 +1192,8 @@ export function createAvm2Runtime(globalThis, swflib) {
       if (name === 'NaN') return NaN;
       if (name === 'Infinity') return Infinity;
       if (name === 'TextField' && movieTextField && globalThis.TextField === _avm2PublicTextField) return _classes.TextField;
-      if (name.startsWith('flash.utils')) {
-        var timer = _avm2TimerFunctions[name.replace('::', '.')];
+      if (name.startsWith('flash.utils') || name.startsWith('swoof.utils')) {
+        var timer = _avm2TimerFunctions[name.replace('::', '.').replace(/^swoof\./, 'flash.')];
         if (timer) return timer;
       }
       // Timeline/instance props wrongly emitted as getlex — prefer document class / root
@@ -1170,7 +1220,7 @@ export function createAvm2Runtime(globalThis, swflib) {
       try {
         if (swflib && swflib.packages) {
           var parts = name.replace(/::/g, '.').split('.');
-          if (parts[0] === 'flash' && parts.length >= 2) {
+            if ((parts[0] === 'flash' || parts[0] === 'swoof') && parts.length >= 2) {
             var pkg = swflib.packages;
             for (var i = 1; i < parts.length; i++) {
               if (!pkg) break;
@@ -1558,7 +1608,7 @@ export function createAvm2Runtime(globalThis, swflib) {
     _queueAvm2ClassInitializer, _queueAvm2ScriptInitializer, _runAvm2Initializers,
     _registerAvm2Interfaces, _registerAvm2ProtectedTraits, _avm2SuperKey, _avm2Call, _avm2CallProperty,
     _avm2MarkMethod, _avm2BindMethod, _avm2GetProperty, _avm2GetMethod, _avm2SetProperty, _avm2DeleteProperty, _findProp,
-    _applyType, _seedScriptTrait, _getlex, _getlexScoped, _getDefinition, _avm2NamespacedConstructor,
+    _applyType, _seedScriptTrait, _swoofPackage, _getlex, _getlexScoped, _getDefinition, _avm2NamespacedConstructor,
     _avm2MethodEntry, _callStatic, _callMethodById, _callSuperById, _createAvm2ExecutionBudget,
     _registerAvm2ActivationSlots, _createAvm2Activation, _getSlot, _setSlot,
     _avm2HasNext, _avm2NextName, _avm2NextValue, _avm2In,
@@ -1575,7 +1625,7 @@ _createAvm2ScriptScope, _createAvm2ScriptScopes, _captureAvm2ClassScopes, _getAv
 _queueAvm2ClassInitializer, _queueAvm2ScriptInitializer, _runAvm2Initializers,
 _registerAvm2Interfaces, _registerAvm2ProtectedTraits, _avm2SuperKey, _avm2Call, _avm2CallProperty,
 _avm2MarkMethod, _avm2BindMethod, _avm2GetProperty, _avm2GetMethod, _avm2SetProperty, _avm2DeleteProperty, _findProp,
-_applyType, _seedScriptTrait, _getlex, _getlexScoped, _getDefinition, _avm2NamespacedConstructor,
+_applyType, _seedScriptTrait, _swoofPackage, _getlex, _getlexScoped, _getDefinition, _avm2NamespacedConstructor,
 _avm2MethodEntry, _callStatic, _callMethodById, _callSuperById, _createAvm2ExecutionBudget,
 _registerAvm2ActivationSlots, _createAvm2Activation, _getSlot, _setSlot,
 _avm2HasNext, _avm2NextName, _avm2NextValue, _avm2In,

@@ -38,7 +38,7 @@ afterEach(() => vi.unstubAllGlobals());
 
 describe('TextField line layout', () => {
   it('fits the plain LEFT autosize field created by the original Strike Force Heroes 2 DebugTracker', async () => {
-    const { doc, diagnostics } = await parse(readFileSync('Swf/strike-force-heroes-2.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/Swf/strike-force-heroes-2.swf'));
     const { tags } = decode(doc, diagnostics);
     const { fullJs } = transpileActionScript(tags.filter(tag => tag.type === 'DoABC'), diagnostics,
       { sharedAvm2Runtime: true, deferAvm2Initializers: true });

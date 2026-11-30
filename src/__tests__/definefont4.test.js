@@ -230,7 +230,7 @@ describe('DefineFont4', () => {
       expect(sandbox.__swoof.fontLookup.findCffFont('Café', 'normal', 'normal')).toMatchObject({
         id: 0x1234, fontVersion: 4, fontName: 'Café', family: expect.stringMatching(/^swoof-/),
       });
-      const engine = sandbox.flash.text.engine;
+      const engine = sandbox.swoof.text.engine;
       function newBlock(Block, weight, posture, fontLookup = 'embeddedCFF') {
         const description = new engine.FontDescription('Missing, Café', weight, posture, fontLookup);
         return new Block(new engine.TextElement('A', new engine.ElementFormat(description)));

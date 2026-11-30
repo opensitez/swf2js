@@ -261,7 +261,7 @@ describe('bundle-emitter', () => {
   });
 
   it('emits index.html + bundle.js + assets for age-of-war.swf', async () => {
-    const swfPath = join(process.cwd(), 'Swf/age-of-war.swf');
+    const swfPath = join(process.cwd(), 'archive/Swf/age-of-war.swf');
     const bytes = new Uint8Array(readFileSync(swfPath));
     const diag = new DiagnosticsCollector();
     const { doc } = await parse(bytes, diag);
@@ -288,9 +288,9 @@ describe('bundle-emitter', () => {
 
     const html = readFileSync(result.htmlPath, 'utf8');
     expect(html).toContain('<canvas');
-    expect(html).toContain('swflib.js');
+    expect(html).toContain('swoof.js');
     expect(html).toContain('bundle.js');
-    expect(html.indexOf('swflib.js')).toBeLessThan(html.indexOf('bundle.js'));
+    expect(html.indexOf('swoof.js')).toBeLessThan(html.indexOf('bundle.js'));
     expect(html).toContain('width="650"'); // 13000/20
     expect(html).toContain('height="450"');
 
@@ -311,7 +311,7 @@ describe('bundle-emitter', () => {
       symbolTable: new SymbolTable(),
       actionScript: { needsSwflib: false, fullJs: '' },
     }, 'no-script.swf', tmp, diag, { externalTimelineData: true });
-    expect(readFileSync(noScript.htmlPath, 'utf8')).toContain('src="swflib.js"');
+    expect(readFileSync(noScript.htmlPath, 'utf8')).toContain('src="swoof.js"');
     expect(readFileSync(noScript.swflibPath, 'utf8') === swflib).toBe(true);
 
     const js = readFileSync(result.jsPath, 'utf8');
@@ -328,5 +328,33 @@ describe('bundle-emitter', () => {
     expect(js).not.toContain("document.createElement('button')");
     expect(js).not.toContain('function syncStreamAudio(');
     expect(js).not.toContain('global.__swoof_swflib =');
+  });
+
+  it('writes the player as swoof.js or as modules in swoof/', () => {
+    const input = {
+      header: { frameSize: { xMin: 0, xMax: 400, yMin: 0, yMax: 300 }, frameRate: 12, frameCount: 1, version: 9, fileLength: 20 },
+      tags: [{ type: 'ShowFrame' }],
+      symbolTable: new SymbolTable(),
+      actionScript: { needsSwflib: false, fullJs: '', avm1Scripts: [], avm2Blocks: [] },
+    };
+    const diag = new DiagnosticsCollector();
+    const file = emit(input, 'layout-file.swf', tmp, diag, { externalTimelineData: true, swoof: 'file' });
+    expect(existsSync(file.swflibPath)).toBe(true);
+    expect(file.swflibPath.endsWith('swoof.js')).toBe(true);
+    expect(readFileSync(file.htmlPath, 'utf8')).toContain('src="swoof.js"');
+    expect(existsSync(join(file.bundleDir, 'swoof'))).toBe(false);
+
+    const split = emit(input, 'layout-split.swf', tmp, diag, { externalTimelineData: true, swoof: 'split' });
+    expect(split.swflibPath.endsWith(join('swoof', 'boot.js'))).toBe(true);
+    expect(existsSync(join(split.bundleDir, 'swoof', 'builtins.js'))).toBe(true);
+    expect(existsSync(join(split.bundleDir, 'swoof', 'geom.js'))).toBe(true);
+    expect(existsSync(join(split.bundleDir, 'swoof.js'))).toBe(false);
+    const html = readFileSync(split.htmlPath, 'utf8');
+    expect(html).toContain('type="module" src="swoof/boot.js"');
+    expect(html).not.toContain('src="bundle.js"');
+    const boot = readFileSync(split.swflibPath, 'utf8');
+    expect(boot).toContain("import './builtins.js'");
+    expect(boot).toContain("await import(\"../timeline-data.js\")");
+    expect(boot).toContain("await import(\"../bundle.js\")");
   });
 });

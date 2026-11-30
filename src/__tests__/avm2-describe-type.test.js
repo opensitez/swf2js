@@ -42,7 +42,7 @@ it('reflects public ABC traits, parameter optionality, inheritance and ordered a
     _registerAvm2Interfaces(Marker, [], []);
     _registerAvm2Interfaces(Fixture, ['test.Marker'], null);
     _runAvm2Initializers();
-    const describe = flash.utils.describeType;
+    const describe = swoof.utils.describeType;
     [describe(Fixture).toXMLString(), describe(Object.create(Fixture.prototype)).toXMLString()];
   `);
   expect(result[0]).toContain('<factory type="Fixture"><extendsClass type="Object"/><implementsInterface type="test::Marker"/>');
@@ -56,12 +56,12 @@ it('reflects public ABC traits, parameter optionality, inheritance and ordered a
 it('calls the native IEventDispatcher trait on a Sprite and recognizes its interface type', () => {
   const result = runInNewContext(`${SWFLIB_SOURCE}
     ${AVM2_RUNTIME_STUB}
-    const sprite = new flash.display.Sprite();
+    const sprite = new swoof.display.Sprite();
     const ns = new (_getlex('Namespace'))('flash.events:IEventDispatcher');
     let received = 0;
     _avm2CallLateProperty(sprite, [ns, 'addEventListener'], ['ready', () => received++]);
     _avm2CallLateProperty(sprite, [ns, 'dispatchEvent'], [new Event('ready')]);
-    const dispatcher = flash.events.IEventDispatcher;
+    const dispatcher = swoof.events.IEventDispatcher;
     [received, _isType(sprite, dispatcher), _avm2Call(dispatcher, null, [sprite]) === sprite];
   `);
   expect(result).toEqual([1, true, true]);
@@ -81,14 +81,14 @@ it('decodes ABC signed and unsigned variable-length constant pools without early
 it('coerces native package classes when called as functions', () => {
   const result = runInNewContext(`${SWFLIB_SOURCE}
     ${AVM2_RUNTIME_STUB}
-    const TextField = flash.text.TextField;
+    const TextField = swoof.text.TextField;
     const field = new TextField();
-    const storage = flash.net.SharedObject.getLocal('example');
+    const storage = swoof.net.SharedObject.getLocal('example');
     [
       _avm2Call(TextField, null, [field]) === field,
       _avm2Call(TextField, null, [null]) === null,
-      _avm2Call(_getlex('Class'), null, [flash.net.SharedObject]) === storage.constructor,
-      storage instanceof flash.events.EventDispatcher,
+      _avm2Call(_getlex('Class'), null, [swoof.net.SharedObject]) === storage.constructor,
+      storage instanceof swoof.events.EventDispatcher,
       _getlex('flash.utils.Proxy') !== globalThis.Proxy,
     ];
   `);

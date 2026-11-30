@@ -3,12 +3,19 @@ import { GestureEvent, PressAndTapGestureEvent, TransformGestureEvent } from './
 import { Point, Vector } from './geom.js';
 import { global } from './host.js';
 
-export function BitmapFilter() {}
-BitmapFilter.prototype.clone = function () { return new BitmapFilter(); };
+export class BitmapFilter {
+  clone() { return new BitmapFilter(); }
+}
 
-export var DisplacementMapFilterMode = { WRAP: 'wrap', CLAMP: 'clamp', IGNORE: 'ignore', COLOR: 'color' };
-export function DisplacementMapFilter(mapBitmap, mapPoint, componentX, componentY, scaleX, scaleY, mode, color, alpha) {
-  BitmapFilter.call(this);
+export class DisplacementMapFilterMode {
+  static WRAP = 'wrap';
+  static CLAMP = 'clamp';
+  static IGNORE = 'ignore';
+  static COLOR = 'color';
+}
+export class DisplacementMapFilter extends BitmapFilter {
+  constructor(mapBitmap, mapPoint, componentX, componentY, scaleX, scaleY, mode, color, alpha) {
+    super();
   this._mapBitmap = mapBitmap ?? null;
   this._mapPoint = mapPoint == null ? new Point() : new Point(mapPoint.x, mapPoint.y);
   this.componentX = componentX >>> 0;
@@ -18,9 +25,13 @@ export function DisplacementMapFilter(mapBitmap, mapPoint, componentX, component
   this.mode = mode === undefined ? DisplacementMapFilterMode.WRAP : mode;
   this.color = color >>> 0;
   this.alpha = alpha === undefined ? 0 : +alpha;
+  }
+
+  clone() {
+    return new DisplacementMapFilter(this._mapBitmap, this._mapPoint, this.componentX, this.componentY,
+      this.scaleX, this.scaleY, this.mode, this.color, this.alpha);
+  }
 }
-DisplacementMapFilter.prototype = Object.create(BitmapFilter.prototype);
-DisplacementMapFilter.prototype.constructor = DisplacementMapFilter;
 Object.defineProperties(DisplacementMapFilter.prototype, {
   mapBitmap: {
     get: function () { return this._mapBitmap; },
@@ -50,28 +61,26 @@ Object.defineProperties(DisplacementMapFilter.prototype, {
     },
   },
 });
-DisplacementMapFilter.prototype.clone = function () {
-  return new DisplacementMapFilter(this._mapBitmap, this._mapPoint, this.componentX, this.componentY,
-    this.scaleX, this.scaleY, this.mode, this.color, this.alpha);
-};
 
-export function ColorMatrixFilter(matrix) {
-  BitmapFilter.call(this);
-  this.matrix = matrix || [
-    1, 0, 0, 0, 0,
-    0, 1, 0, 0, 0,
-    0, 0, 1, 0, 0,
-    0, 0, 0, 1, 0,
-  ];
+export class ColorMatrixFilter extends BitmapFilter {
+  constructor(matrix) {
+    super();
+    this.matrix = matrix || [
+      1, 0, 0, 0, 0,
+      0, 1, 0, 0, 0,
+      0, 0, 1, 0, 0,
+      0, 0, 0, 1, 0,
+    ];
+  }
+
+  clone() {
+    return new ColorMatrixFilter(this.matrix.slice());
+  }
 }
-ColorMatrixFilter.prototype = Object.create(BitmapFilter.prototype);
-ColorMatrixFilter.prototype.constructor = ColorMatrixFilter;
-ColorMatrixFilter.prototype.clone = function () {
-  return new ColorMatrixFilter(this.matrix.slice());
-};
 
-export function ConvolutionFilter(matrixX, matrixY, matrix, divisor, bias, preserveAlpha, clamp, color, alpha) {
-  BitmapFilter.call(this);
+export class ConvolutionFilter extends BitmapFilter {
+  constructor(matrixX, matrixY, matrix, divisor, bias, preserveAlpha, clamp, color, alpha) {
+    super();
   this.matrixX = Math.max(0, matrixX | 0);
   this.matrixY = Math.max(0, matrixY | 0);
   this.matrix = Array.isArray(matrix) ? matrix.slice() : [];
@@ -82,20 +91,29 @@ export function ConvolutionFilter(matrixX, matrixY, matrix, divisor, bias, prese
   this.color = color >>> 0;
   this.alpha = Math.min(1, Math.max(0, +alpha || 0));
   this._swoofFilterKind = 'convolution';
+  }
+
+  clone() {
+    return new ConvolutionFilter(this.matrixX, this.matrixY, this.matrix, this.divisor, this.bias,
+      this.preserveAlpha, this.clamp, this.color, this.alpha);
+  }
 }
-ConvolutionFilter.prototype = Object.create(BitmapFilter.prototype);
-ConvolutionFilter.prototype.constructor = ConvolutionFilter;
-ConvolutionFilter.prototype.clone = function () {
-  return new ConvolutionFilter(this.matrixX, this.matrixY, this.matrix, this.divisor, this.bias,
-    this.preserveAlpha, this.clamp, this.color, this.alpha);
-};
 
-export var BitmapFilterType = { INNER: 'inner', OUTER: 'outer', FULL: 'full' };
-export var BitmapFilterQuality = { LOW: 1, MEDIUM: 2, HIGH: 3 };
+export class BitmapFilterType {
+  static INNER = 'inner';
+  static OUTER = 'outer';
+  static FULL = 'full';
+}
+export class BitmapFilterQuality {
+  static LOW = 1;
+  static MEDIUM = 2;
+  static HIGH = 3;
+}
 
-export function BevelFilter(distance, angle, highlightColor, highlightAlpha, shadowColor, shadowAlpha,
-  blurX, blurY, strength, quality, type, knockout) {
-  BitmapFilter.call(this);
+export class BevelFilter extends BitmapFilter {
+  constructor(distance, angle, highlightColor, highlightAlpha, shadowColor, shadowAlpha,
+    blurX, blurY, strength, quality, type, knockout) {
+    super();
   this.distance = distance === undefined ? 4 : +distance;
   this.angle = angle === undefined ? 45 : +angle;
   this.highlightColor = highlightColor === undefined ? 0xffffff : highlightColor >>> 0;
@@ -109,16 +127,17 @@ export function BevelFilter(distance, angle, highlightColor, highlightAlpha, sha
   this.type = type === undefined ? BitmapFilterType.INNER : String(type);
   this.knockout = !!knockout;
   this._swoofFilterKind = 'bevel';
-}
-BevelFilter.prototype = Object.create(BitmapFilter.prototype);
-BevelFilter.prototype.constructor = BevelFilter;
-BevelFilter.prototype.clone = function () {
-  return new BevelFilter(this.distance, this.angle, this.highlightColor, this.highlightAlpha,
-    this.shadowColor, this.shadowAlpha, this.blurX, this.blurY, this.strength, this.quality, this.type, this.knockout);
-};
+  }
 
-export function GradientEffectFilter(distance, angle, colors, alphas, ratios, blurX, blurY, strength, quality, type, knockout) {
-  BitmapFilter.call(this);
+  clone() {
+    return new BevelFilter(this.distance, this.angle, this.highlightColor, this.highlightAlpha,
+      this.shadowColor, this.shadowAlpha, this.blurX, this.blurY, this.strength, this.quality, this.type, this.knockout);
+  }
+}
+
+export class GradientEffectFilter extends BitmapFilter {
+  constructor(distance, angle, colors, alphas, ratios, blurX, blurY, strength, quality, type, knockout) {
+    super();
   this.distance = distance === undefined ? 4 : +distance;
   this.angle = angle === undefined ? 45 : +angle;
   this._colors = Array.isArray(colors) ? colors.slice() : [];
@@ -130,8 +149,13 @@ export function GradientEffectFilter(distance, angle, colors, alphas, ratios, bl
   this.quality = quality === undefined ? 1 : quality | 0;
   this.type = type === undefined ? BitmapFilterType.INNER : String(type);
   this.knockout = !!knockout;
+  }
+
+  clone() {
+    return new this.constructor(this.distance, this.angle, this._colors, this._alphas, this._ratios,
+      this.blurX, this.blurY, this.strength, this.quality, this.type, this.knockout);
+  }
 }
-GradientEffectFilter.prototype = Object.create(BitmapFilter.prototype);
 ['colors', 'alphas', 'ratios'].forEach(function (name) {
   Object.defineProperty(GradientEffectFilter.prototype, name, {
     get: function () { return this['_' + name].slice(); },
@@ -141,34 +165,36 @@ GradientEffectFilter.prototype = Object.create(BitmapFilter.prototype);
     },
   });
 });
-GradientEffectFilter.prototype.clone = function () {
-  return new this.constructor(this.distance, this.angle, this._colors, this._alphas, this._ratios,
-    this.blurX, this.blurY, this.strength, this.quality, this.type, this.knockout);
-};
 
-export function GradientGlowFilter() { GradientEffectFilter.apply(this, arguments); }
-GradientGlowFilter.prototype = Object.create(GradientEffectFilter.prototype);
-GradientGlowFilter.prototype.constructor = GradientGlowFilter;
-GradientGlowFilter.prototype._swoofFilterKind = 'gradientGlow';
+export class GradientGlowFilter extends GradientEffectFilter {
+  constructor(...args) {
+    super(...args);
+    this._swoofFilterKind = 'gradientGlow';
+  }
+}
 
-export function GradientBevelFilter() { GradientEffectFilter.apply(this, arguments); }
-GradientBevelFilter.prototype = Object.create(GradientEffectFilter.prototype);
-GradientBevelFilter.prototype.constructor = GradientBevelFilter;
-GradientBevelFilter.prototype._swoofFilterKind = 'gradientBevel';
+export class GradientBevelFilter extends GradientEffectFilter {
+  constructor(...args) {
+    super(...args);
+    this._swoofFilterKind = 'gradientBevel';
+  }
+}
 
-export function BlurFilter(blurX, blurY, quality) {
-  BitmapFilter.call(this);
+export class BlurFilter extends BitmapFilter {
+  constructor(blurX, blurY, quality) {
+    super();
   this.blurX = blurX == null ? 4 : +blurX;
   this.blurY = blurY == null ? 4 : +blurY;
   this.quality = quality == null ? 1 : quality | 0;
   this._swoofFilterKind = 'blur';
-}
-BlurFilter.prototype = Object.create(BitmapFilter.prototype);
-BlurFilter.prototype.constructor = BlurFilter;
-BlurFilter.prototype.clone = function () { return new BlurFilter(this.blurX, this.blurY, this.quality); };
+  }
 
-export function DropShadowFilter(distance, angle, color, alpha, blurX, blurY, strength, quality, inner, knockout, hideObject) {
-  BitmapFilter.call(this);
+  clone() { return new BlurFilter(this.blurX, this.blurY, this.quality); }
+}
+
+export class DropShadowFilter extends BitmapFilter {
+  constructor(distance, angle, color, alpha, blurX, blurY, strength, quality, inner, knockout, hideObject) {
+    super();
   this.distance = distance == null ? 4 : +distance;
   this.angle = angle == null ? 45 : +angle;
   this.color = color == null ? 0 : color;
@@ -181,16 +207,17 @@ export function DropShadowFilter(distance, angle, color, alpha, blurX, blurY, st
   this.knockout = !!knockout;
   this.hideObject = !!hideObject;
   this._swoofFilterKind = 'shadow';
-}
-DropShadowFilter.prototype = Object.create(BitmapFilter.prototype);
-DropShadowFilter.prototype.constructor = DropShadowFilter;
-DropShadowFilter.prototype.clone = function () {
-  return new DropShadowFilter(this.distance, this.angle, this.color, this.alpha, this.blurX, this.blurY,
-    this.strength, this.quality, this.inner, this.knockout, this.hideObject);
-};
+  }
 
-export function GlowFilter(color, alpha, blurX, blurY, strength, quality, inner, knockout) {
-  BitmapFilter.call(this);
+  clone() {
+    return new DropShadowFilter(this.distance, this.angle, this.color, this.alpha, this.blurX, this.blurY,
+      this.strength, this.quality, this.inner, this.knockout, this.hideObject);
+  }
+}
+
+export class GlowFilter extends BitmapFilter {
+  constructor(color, alpha, blurX, blurY, strength, quality, inner, knockout) {
+    super();
   this.color = color === undefined ? 0xff0000 : color >>> 0;
   this.alpha = alpha == null ? 1 : +alpha;
   this.blurX = blurX == null ? 6 : +blurX;
@@ -200,23 +227,33 @@ export function GlowFilter(color, alpha, blurX, blurY, strength, quality, inner,
   this.inner = !!inner;
   this.knockout = !!knockout;
   this._swoofFilterKind = 'glow';
-}
-GlowFilter.prototype = Object.create(BitmapFilter.prototype);
-GlowFilter.prototype.constructor = GlowFilter;
-GlowFilter.prototype.clone = function () {
-  return new GlowFilter(this.color, this.alpha, this.blurX, this.blurY,
-    this.strength, this.quality, this.inner, this.knockout);
-};
+  }
 
-export var MouseCursor = Object.freeze({ AUTO: 'auto', ARROW: 'arrow', BUTTON: 'button', HAND: 'hand', IBEAM: 'ibeam' });
-export var MultitouchInputMode = Object.freeze({ NONE: 'none', GESTURE: 'gesture', TOUCH_POINT: 'touchPoint' });
+  clone() {
+    return new GlowFilter(this.color, this.alpha, this.blurX, this.blurY,
+      this.strength, this.quality, this.inner, this.knockout);
+  }
+}
+
+export class MouseCursor {
+  static AUTO = 'auto';
+  static ARROW = 'arrow';
+  static BUTTON = 'button';
+  static HAND = 'hand';
+  static IBEAM = 'ibeam';
+}
+export class MultitouchInputMode {
+  static NONE = 'none';
+  static GESTURE = 'gesture';
+  static TOUCH_POINT = 'touchPoint';
+}
 export var touchInputMode = MultitouchInputMode.GESTURE;
 export var cancelActiveTouches = null;
 export function setCancelActiveTouches(fn) { cancelActiveTouches = fn; }
 export var mapTouchToMouse = true;
-export var Multitouch = {
-  get inputMode() { return touchInputMode; },
-  set inputMode(value) {
+export class Multitouch {
+  static get inputMode() { return touchInputMode; }
+  static set inputMode(value) {
     if (value !== MultitouchInputMode.NONE && value !== MultitouchInputMode.GESTURE &&
         value !== MultitouchInputMode.TOUCH_POINT) {
       var error = new Error('Invalid touch input mode');
@@ -226,15 +263,15 @@ export var Multitouch = {
     if (value === touchInputMode) return;
     touchInputMode = value;
     cancelActiveTouches?.();
-  },
-  get mapTouchToMouse() { return mapTouchToMouse; },
-  set mapTouchToMouse(value) { mapTouchToMouse = !!value; },
-  get maxTouchPoints() { return Math.max(0, global.navigator?.maxTouchPoints | 0); },
-  get supportsTouchEvents() {
+  }
+  static get mapTouchToMouse() { return mapTouchToMouse; }
+  static set mapTouchToMouse(value) { mapTouchToMouse = !!value; }
+  static get maxTouchPoints() { return Math.max(0, global.navigator?.maxTouchPoints | 0); }
+  static get supportsTouchEvents() {
     return this.maxTouchPoints > 0 && typeof window !== 'undefined' && typeof window.PointerEvent === 'function';
-  },
-  get supportsGestureEvents() { return this.supportsTouchEvents; },
-  get supportedGestures() {
+  }
+  static get supportsGestureEvents() { return this.supportsTouchEvents; }
+  static get supportedGestures() {
     if (!this.supportsGestureEvents) return null;
     var result = new Vector(0, false);
     result.push(TransformGestureEvent.GESTURE_SWIPE);
@@ -246,15 +283,16 @@ export var Multitouch = {
     result.__swoofVectorTypeName = 'String';
     Object.defineProperty(result, '__swoofVectorElementClass', { value: String });
     return result;
-  },
-};
+  }
+}
 export function mapsPointerToMouse(event) {
   var isTouch = event?.pointerType === 'touch' ||
     event?.pointerType === 'pen' && touchInputMode === MultitouchInputMode.TOUCH_POINT;
   return !isTouch || mapTouchToMouse;
 }
-export function normalizeFlashWheelDelta(event, pageHeight) {
-  if (!Number.isFinite(event.deltaY) || event.deltaY === 0) return 0;
-  var lines = event.deltaMode === 1 ? event.deltaY : event.deltaY * (event.deltaMode === 2 ? pageHeight : 1) / 40;
+export function normalizeFlashWheelDelta(event, pageSpan, axis) {
+  var raw = axis === 'x' ? event.deltaX : event.deltaY;
+  if (!Number.isFinite(raw) || raw === 0) return 0;
+  var lines = event.deltaMode === 1 ? raw : raw * (event.deltaMode === 2 ? pageSpan || 1 : 1) / 40;
   return (lines < 0 ? 1 : -1) * Math.max(1, Math.round(Math.abs(lines)));
 }

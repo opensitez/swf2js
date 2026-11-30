@@ -28,7 +28,8 @@ export function buildPreloadAliases(flags) {
   const aliases = new Map();
   let reg = 1;
   if (flags & DF2.PRELOAD_THIS) aliases.set(reg++, 'this');
-  if (flags & DF2.PRELOAD_ARGUMENTS) aliases.set(reg++, 'Array.prototype.slice.call(arguments)');
+  // Flash arguments keep .callee (mx.utils.Delegate, etc.). A plain slice loses it.
+  if (flags & DF2.PRELOAD_ARGUMENTS) aliases.set(reg++, '_avm1PreloadArguments(arguments, _avm1Function)');
   if (flags & DF2.PRELOAD_SUPER) aliases.set(reg++, '_avm1Super(this, _avm1Function)');
   if (flags & DF2.PRELOAD_ROOT) aliases.set(reg++, 'root');
   if (flags & DF2.PRELOAD_PARENT) aliases.set(reg++, '(this.parent || root)');

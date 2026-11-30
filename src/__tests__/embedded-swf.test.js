@@ -25,7 +25,7 @@ describe('embedded SWF bundle factories', () => {
   });
 
   it.each([false, true])('boots the Age of War 2 preloader through compiled children (omit bytes %s)', async omitEmbeddedSwfBytes => {
-    const fixture = 'Swf/age-of-war-2.swf';
+    const fixture = 'archive/Swf/age-of-war-2.swf';
     const { doc, diagnostics } = await parse(new Uint8Array(readFileSync(fixture)));
     const { tags, symbolTable } = decode(doc, diagnostics);
     const actionScript = transpileActionScript(tags, diagnostics, { sharedAvm2Runtime: true });
@@ -125,7 +125,7 @@ describe('embedded SWF bundle factories', () => {
                 resolve({ loader: loader, result: {
                   events: events,
                   owned: loader.content instanceof MovieClip && loader.content.parent === loader,
-                  reflection: flash.utils.getDefinitionByName('flash.display::Loader') === Loader,
+                  reflection: swoof.utils.getDefinitionByName('flash.display::Loader') === Loader,
                   domainIsolated: !hostDomain.hasDefinition('preloader_fla.MainTimeline') &&
                     info.applicationDomain.getDefinition('preloader_fla.MainTimeline') === loader.content.constructor,
                   metadata: [info.width, info.height, info.frameRate, loader.content.totalFrames],
@@ -134,12 +134,12 @@ describe('embedded SWF bundle factories', () => {
                     return child.bitmapData && child.bitmapData._img === loader.content._swoofTimelineCanvas;
                   }),
                   qualifiedNames: [
-                    flash.utils.getQualifiedClassName(loader.content),
-                    flash.utils.getQualifiedClassName(loader.content.constructor),
-                    flash.utils.getQualifiedClassName(new Loader()),
-                    flash.utils.getQualifiedClassName('preloader'),
-                    flash.utils.getQualifiedClassName(30),
-                    flash.utils.getQualifiedClassName(null),
+                    swoof.utils.getQualifiedClassName(loader.content),
+                    swoof.utils.getQualifiedClassName(loader.content.constructor),
+                    swoof.utils.getQualifiedClassName(new Loader()),
+                    swoof.utils.getQualifiedClassName('preloader'),
+                    swoof.utils.getQualifiedClassName(30),
+                    swoof.utils.getQualifiedClassName(null),
                   ],
                 } });
               });

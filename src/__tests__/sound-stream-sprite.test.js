@@ -35,7 +35,7 @@ describe('nested sprite SoundStream MP3', () => {
 
   it('extracts the delayed MP3 stream from the authored Impossible Quiz SWF', async () => {
     const diagnostics = new DiagnosticsCollector();
-    const { doc } = await parse(readFileSync('Swf/dagobah_The_Impossible_Quiz.swf'), diagnostics);
+    const { doc } = await parse(readFileSync('archive/Swf/dagobah_The_Impossible_Quiz.swf'), diagnostics);
     const relevant = new Set([TAG.SoundStreamHead, TAG.SoundStreamHead2, TAG.SoundStreamBlock, TAG.ShowFrame]);
     const stream = encodeSoundStream(doc.tags.filter(tag => relevant.has(tag.code)).map(tag => decodeTag(tag)));
     expect(stream.ext).toBe('mp3');

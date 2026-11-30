@@ -10,7 +10,7 @@ import * as acorn from 'acorn';
 describe('display-list', () => {
   it('builds frames and characters for age-of-war.swf', async () => {
     const diag = new DiagnosticsCollector();
-    const bytes = new Uint8Array(readFileSync('Swf/age-of-war.swf'));
+    const bytes = new Uint8Array(readFileSync('archive/Swf/age-of-war.swf'));
     const { doc } = await parse(bytes, diag);
     const { tags, symbolTable } = decode(doc, diag);
     const { frames, characters } = buildDisplayList(tags, symbolTable, diag);
@@ -42,12 +42,12 @@ describe('display-list', () => {
   it('decodes static text and EditText flags for Pacman and Learn to Fly', async () => {
     const fixtures = [
       {
-        file: 'flasharchive/Pacman.swf',
+        file: 'archive/flasharchive/Pacman.swf',
         staticText: ['29', 'PLAY GAME'],
         editText: { id: '22', variableName: 'kval', wordWrap: false, multiline: false, html: false, hasText: false },
       },
       {
-        file: 'Swf/learn-to-fly.swf',
+        file: 'archive/Swf/learn-to-fly.swf',
         staticText: ['33', 'LEARN TO FLY'],
         editText: { id: '329', variableName: '_root.casha', wordWrap: true, multiline: true, html: true, hasText: true },
       },

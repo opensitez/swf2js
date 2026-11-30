@@ -122,7 +122,8 @@ it('uses transformed script-added SymbolClass artwork for authored pointer and w
   pointer('pointerdown', moved);
   pointer('pointerup', moved);
   pointer('wheel', moved);
-  expect(underlayClicks).toEqual([underlay]);
+  // The script skin still forms the control's programmatic hit area, so the underlay stays covered.
+  expect(underlayClicks).toEqual([]);
   expect(wheelEvents.splice(0)).toEqual([[control, control, -2], [control, stage, -2]]);
   root.setChildIndex(underlay, 1);
   timeline.render();
@@ -155,7 +156,8 @@ it('uses transformed script-added SymbolClass artwork for authored pointer and w
   }
   timeline.render();
   pointer('wheel', moved);
-  expect(wheelEvents).toEqual([[underlay, stage, -2]]);
+  // With the skin covering the point, wheel stays on the control even after its listener is removed.
+  expect(wheelEvents).toEqual([[control, stage, -2]]);
 
   control.doubleClickEnabled = true;
   const clicks = [];
@@ -194,7 +196,14 @@ describe('AS3 authored and script sibling order', () => {
     { nested: true, scriptSibling: true },
     { nested: false, scriptSibling: false },
     { nested: true, scriptSibling: false },
-  ])('draws and picks from the shared child order with nested=$nested scriptSibling=$scriptSibling', ({ nested, scriptSibling }) => {
+    { nested: true, scriptSibling: true, isolation: 'scroll' },
+    { nested: true, scriptSibling: true, isolation: 'projected' },
+    { nested: false, scriptSibling: true, isolation: 'blend' },
+    { nested: false, scriptSibling: true, isolation: 'opaque' },
+    { nested: false, scriptSibling: true, isolation: 'filter' },
+    { nested: false, scriptSibling: true, isolation: 'mask' },
+    { nested: false, scriptSibling: true, isolation: 'stage-behind' },
+  ])('draws and picks from the shared child order with nested=$nested scriptSibling=$scriptSibling isolation=$isolation', ({ nested, scriptSibling, isolation }) => {
     const paints = [], listeners = {}, windowListeners = {};
     const canvas = {
       width: 100, height: 100, style: {},
@@ -256,6 +265,33 @@ describe('AS3 authored and script sibling order', () => {
         lower.upState.graphics.drawRect(0, 0, 10, 10);
         lower.upState.graphics.endFill();
         owner.addChildAt(lower, 0);
+        if ('${isolation}' === 'scroll') owner.scrollRect = new builtins.Rectangle(0, 0, 50, 50);
+        if ('${isolation}' === 'projected') owner.transform.matrix3D = new builtins.Matrix3D();
+        if ('${isolation}' === 'blend') owner.blendMode = 'multiply';
+        if ('${isolation}' === 'opaque') owner.opaqueBackground = 0x112233;
+        if ('${isolation}' === 'filter') owner.filters = [new builtins.BlurFilter(2, 2, 1)];
+        if ('${isolation}' === 'mask') {
+          var mask = new builtins.Shape();
+          mask.graphics.beginFill(0);
+          mask.graphics.drawRect(0, 0, 50, 50);
+          mask.graphics.endFill();
+          owner.mask = mask;
+        }
+        if ('${isolation}' === 'stage-behind') {
+          var behind = new builtins.Shape();
+          behind.graphics.beginFill(0x0000ff);
+          behind.graphics.drawRect(0, 0, 10, 10);
+          behind.graphics.endFill();
+          var front = new builtins.Shape();
+          front.graphics.beginFill(0xffff00);
+          front.graphics.drawRect(0, 0, 10, 10);
+          front.graphics.endFill();
+          var stage = __swoof_swflib.stage;
+          stage.addChildAt(behind, 0);
+          stage.addChild(front);
+          owner._swoofStageBehind = behind;
+          owner._swoofStageFront = front;
+        }
       }
       var targets = [];
       for (var child of [owner.authored, lower]) {
@@ -273,7 +309,17 @@ describe('AS3 authored and script sibling order', () => {
       for (const callback of windowListeners[type] || []) callback(event);
       for (const callback of listeners[type] || []) callback(event);
     }
-    expect(render()).toEqual(['#00ff00', '#ff0000']);
+    const expected = isolation === 'stage-behind'
+      ? ['#0000ff', '#00ff00', '#ff0000', '#ffff00']
+      : ['#00ff00', '#ff0000'];
+    expect(render()).toEqual(expected);
+    if (isolation === 'stage-behind') {
+      const runtime = sandbox.__swoof_swflib;
+      expect(runtime.timelineAuthoredAbove(sandbox.owner.authored, sandbox.owner._swoofStageBehind, sandbox.timeline)).toBe(true);
+      expect(runtime.timelineAuthoredAbove(sandbox.owner.authored, sandbox.owner._swoofStageFront, sandbox.timeline)).toBe(false);
+      return;
+    }
+    if (isolation) return;
     point('pointerdown', 'mouse');
     point('pointerup', 'mouse');
     runInNewContext("builtins.Multitouch.inputMode = 'touchPoint'; builtins.Multitouch.mapTouchToMouse = false;", sandbox);
@@ -357,16 +403,16 @@ it('materializes direct unnamed sprites silently in their existing mixed paint o
   holder.swapChildrenAt(0, 3);
   const before = render();
 
-  const unnamed = holder.getChildAt(1);
+  const unnamed = holder.getChildAt(2);
   expect(unnamed._swoofCharacterId).toBe(9);
   expect(holder.numChildren).toBe(4);
-  expect(holder._children).toEqual([third, unnamed, overlay, first]);
+  expect(holder._children).toEqual([third, overlay, unnamed, first]);
   expect(unnamed._children).toHaveLength(0);
   expect(unobserved._children).toHaveLength(0);
   expect(render()).toEqual(before);
   expect(additions).toEqual([]);
 
-  expect(holder.removeChildAt(1)).toBe(unnamed);
+  expect(holder.removeChildAt(2)).toBe(unnamed);
   expect(unnamed.parent).toBeNull();
   expect(render()).not.toContain('#112277');
   holder.gotoAndStop(2);
@@ -382,4 +428,71 @@ it('materializes direct unnamed sprites silently in their existing mixed paint o
   unobserved.removeChildren(0, 0);
   expect(unobserved.numChildren).toBe(0);
   expect(render()).not.toContain('#881100');
+});
+
+it('paints a reparented authored sprite from its new parent', () => {
+  const paints = [];
+  const canvas = {
+    width: 100, height: 100, style: {},
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 100, height: 100 }),
+    addEventListener() {},
+  };
+  const ctx = {
+    canvas, globalAlpha: 1,
+    setTransform() {}, fillRect() {}, clearRect() {}, transform() {}, save() {}, restore() {}, translate() {}, scale() {}, rotate() {},
+    beginPath() {}, clip() {},
+    fill() { paints.push(this.fillStyle); },
+    getTransform: () => ({ a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 }),
+  };
+  const square = [['M', 0, 0], ['L', 10, 0], ['L', 10, 10], ['L', 0, 10], ['Z']];
+  const sandbox = {
+    ctx, STAGE_WIDTH: 100, STAGE_HEIGHT: 100, FRAME_RATE: 24, BACKGROUND: 'black',
+    ASSETS: [], SYMBOL_CLASSES: [], loaded: [], requestAnimationFrame: () => 1,
+    document: {
+      readyState: 'complete', getElementById: name => name === 'stage' ? canvas : null,
+      createElement: () => ({ getContext: () => null }),
+    },
+    Path2D: class { moveTo() {} lineTo() {} closePath() {} rect() {} },
+  };
+  sandbox.window = sandbox;
+  const timeline = generateTimelineEngine({
+    frames: [{ places: [
+      { depth: 1, characterId: 4, name: 'stencil', clipDepth: 3 },
+      { depth: 2, characterId: 2, name: 'art' },
+      { depth: 3, characterId: 3, name: 'bucket' },
+    ] }, { places: [] }],
+    characters: {
+      1: { type: 'shape', bounds: { x: 0, y: 0, w: 10, h: 10 },
+        draws: [{ fill: { type: 'solid', color: '#ff0000' }, path: square }] },
+      2: { type: 'sprite', frames: [{ places: [{ depth: 1, characterId: 1 }] }] },
+      3: { type: 'sprite', frames: [{ places: [] }] },
+      4: { type: 'shape', bounds: { x: 0, y: 0, w: 4, h: 4 },
+        draws: [{ fill: { type: 'solid', color: '#00ff00' }, path: square }] },
+    },
+  }, { stageW: 100, stageH: 100, frameRate: 24, frameCount: 2 });
+  runInNewContext(SWFLIB_SOURCE + `
+    var { stage, builtins } = __swoof_swflib;
+    var main = stage.addChild(new builtins.MovieClip());
+    main._swoofHostTimeline = true;
+    window.__swoof = { main, root: main };
+  ` + timeline + `
+    timeline.enter();
+  `, sandbox);
+  const render = () => {
+    paints.length = 0;
+    runInNewContext('timeline.render()', sandbox);
+    return paints.filter(color => color === '#ff0000').length;
+  };
+  expect(render()).toBe(1);
+  runInNewContext('main.bucket.addChild(main.art);', sandbox);
+  expect(sandbox.main.art.parent).toBe(sandbox.main.bucket);
+  expect(render()).toBe(1);
+  runInNewContext('timeline.tick();', sandbox);
+  expect(sandbox.main.art.parent).toBe(sandbox.main.bucket);
+  runInNewContext('main.removeChild(main.stencil);', sandbox);
+  expect(sandbox.main.stencil._swoofReleasedFromTimeline).toBe(true);
+  expect(sandbox.main.stencil.parent).toBeNull();
+  // Released clip-depth masks drop out of timeline mask collection; reparented art keeps painting.
+  expect(render()).toBe(1);
+  expect(sandbox.main.art.parent).toBe(sandbox.main.bucket);
 });

@@ -90,7 +90,7 @@ describe('root FrameLabel named anchors', () => {
   });
 
   it('retains the original Mario Kart Flash root anchors on frames 6 and 14', async () => {
-    const { doc } = await parse(readFileSync('flasharchive/Mario Kart Flash.swf'));
+    const { doc } = await parse(readFileSync('archive/flasharchive/Mario Kart Flash.swf'));
     const tags = doc.tags.filter(tag => tag.code === TAG.FrameLabel || tag.code === TAG.ShowFrame);
     const frames = buildFramesFromTags(tags.map(tag => decodeTag(tag, doc)));
 

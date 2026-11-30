@@ -752,7 +752,7 @@ describe('DefineButton2 hit-state geometry', () => {
   });
 
   it('reads the stop frame of the real Learn to Fly button state sprites', async () => {
-    const { doc } = await parse(readFileSync('Swf/learn-to-fly.swf'));
+    const { doc } = await parse(readFileSync('archive/Swf/learn-to-fly.swf'));
     const { tags, symbolTable } = decode(doc);
     const { characters } = buildDisplayList(tags, symbolTable);
     expect(characters[138].buttonStates.up[0].characterId).toBe(132);
@@ -762,7 +762,7 @@ describe('DefineButton2 hit-state geometry', () => {
 
   it('retains the three authored Duck Life title labels above the button backgrounds', async () => {
     const diagnostics = new DiagnosticsCollector();
-    const bytes = new Uint8Array(readFileSync('flasharchive/Duck Life 1.swf'));
+    const bytes = new Uint8Array(readFileSync('archive/flasharchive/Duck Life 1.swf'));
     const { doc } = await parse(bytes, diagnostics);
     const { tags, symbolTable } = decode(doc, diagnostics);
     const { characters } = buildDisplayList(tags, symbolTable, diagnostics);
@@ -794,7 +794,7 @@ describe('DefineButton2 hit-state geometry', () => {
 
   it('keeps Knightmare Tower named sprite `link_jbIntro` on the canvas click path', async () => {
     const diagnostics = new DiagnosticsCollector();
-    const bytes = new Uint8Array(readFileSync('Swf/knightmare-tower.swf'));
+    const bytes = new Uint8Array(readFileSync('archive/Swf/knightmare-tower.swf'));
     const { doc } = await parse(bytes, diagnostics);
     const { tags, symbolTable } = decode(doc, diagnostics);
     const displayList = buildDisplayList(tags, symbolTable, diagnostics);
@@ -804,7 +804,7 @@ describe('DefineButton2 hit-state geometry', () => {
     expect(displayList.characters[String(placed.characterId)].type).toBe('sprite');
 
     const actionscript = transpileActionScript(tags, diagnostics);
-    expect(actionscript.fullJs).toContain('getlexScoped("flash.events.MouseEvent"');
+    expect(actionscript.fullJs).toContain('swoof.events.MouseEvent');
     const timeline = generateTimelineEngine(displayList, {
       frameRate: doc.header.frameRate, frameCount: doc.header.frameCount,
       stageW: 100, stageH: 100, backgroundColor: '#000000',

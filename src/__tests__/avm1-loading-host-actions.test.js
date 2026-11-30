@@ -146,6 +146,20 @@ describe('AVM1 loading and host actions', () => {
     expect(movie.run()).toEqual(['first', 'second']);
   });
 
+  it('gives AVM1 package lookups the library classes and keeps MovieClip', () => {
+    function Font() {}
+    function MovieClip() {}
+    function BitmapData() {}
+    const movie = compile([
+      ...push('font'), ...read('flash'), ...push('text'), OP.GetMember, ...push('Font'), OP.GetMember, OP.SetVariable,
+      ...push('clip', 'MovieClip'), OP.GetVariable, OP.SetVariable,
+    ], '', { __swoof_swflib: { packages: { text: { Font }, display: { MovieClip, BitmapData } } } });
+    movie.run();
+    expect(movie.root.font).toBe(Font);
+    expect(typeof movie.root.clip).toBe('function');
+    expect(movie.root.clip).not.toBe(MovieClip);
+  });
+
   it('constructs the AVM1 flash.display.BitmapData through the movie package', () => {
     function BitmapData(width, height) { this.width = width; this.height = height; }
     const movie = compile([

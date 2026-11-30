@@ -1,15 +1,26 @@
 import { ContextMenu, openContextMenu } from './context-menu.js';
-import { DisplayObject, authoredMaskSources, detachedAuthoredMaskBases, displayMaskOwners, displayMasks, isStageDescendant, pointPassesScrollRect, pointPassesScrollRects } from './display.js';
+import { DisplayObject, InteractiveObject, authoredMaskSources, detachedAuthoredMaskBases, displayMaskOwners, displayMasks, hitAreaOwners, isStageDescendant, pointPassesScrollRect, pointPassesScrollRects } from './display.js';
 import { GestureEvent, GesturePhase, MouseEvent, PressAndTapGestureEvent, TextEvent, TextFieldType, TouchEvent, TouchEventIntent, TransformGestureEvent } from './events.js';
 import { MultitouchInputMode, cancelActiveTouches, mapsPointerToMouse, normalizeFlashWheelDelta, setCancelActiveTouches, touchInputMode } from './filters.js';
-import { Point, Rectangle } from './geom.js';
-import { Sprite } from './graphics.js';
+import { Point } from './geom.js';
 import { global } from './host.js';
+import { isSprite } from './marks.js';
 import { pointerBridge } from './pointer-bridge.js';
 import { SimpleButton } from './loader.js';
-import { Mouse, cursorFlag, focusCanvasPointerTarget, installStage, mouseCursorTarget, setMouseCursorCanvas, setMouseCursorStageWrap, setMouseCursorTarget, setMovieClipButtonState, stageSingleton, updateMouseCursor } from './stage.js';
+import {
+  activeCanvasTouches, activeMouseDrag, activeTouchDrag, advanceSpriteDrag, advanceTouchDrag,
+  setActiveMouseDrag, setActiveTouchDrag,
+} from './sprite-drag.js';
+import { Mouse, focusCanvasPointerTarget, installStage, mouseCursorTarget, setMouseCursorCanvas, setMouseCursorStageWrap, setMouseCursorTarget, setMovieClipButtonState, stageSingleton, updateMouseCursor } from './stage.js';
 import { URLRequest, navigateToURL } from './system.js';
 import { TextField } from './text-field.js';
+import { scrollCanvasText, scrollCanvasTextHorizontal } from './text-paint.js';
+
+export {
+  activeCanvasTouches, activeMouseDrag, activeTouchDrag,
+  advanceSpriteDrag, advanceTouchDrag,
+  setActiveMouseDrag, setActiveTouchDrag,
+};
 
 export var _buttonCapture = null;
 export var _textLinkCapture = null;
@@ -22,9 +33,6 @@ export var lastPrimaryClick = null;
 export var canvasAuthoredTouchPick = null;
 export var canvasTimelineOrder = null;
 export var cancelLoadedPointerInput = null;
-export var activeCanvasTouches = new Map();
-export var activeTouchDrag = null;
-export var activeMouseDrag = null;
 export function setKeyboardButtonCapture(value) { _keyboardButtonCapture = value; }
 export function setHoveredButton(value) { _hoveredButton = value; }
 export function setCanvasAuthoredTarget(value) { canvasAuthoredTarget = value; }
@@ -39,9 +47,6 @@ export function setCanvasHoveredButton(button, cursorTarget, legacyControl) {
   setHoveredButton(button);
   setMouseCursorTarget(cursorTarget === undefined ? button : cursorTarget, legacyControl);
 }
-export function setActiveTouchDrag(value) { activeTouchDrag = value; }
-export function setActiveMouseDrag(value) { activeMouseDrag = value; }
-
 export function primaryClickType(button, e) {
   var previous = lastPrimaryClick;
   lastPrimaryClick = null;
@@ -57,36 +62,6 @@ export function primaryClickType(button, e) {
   if (inSequence && button.doubleClickEnabled) return MouseEvent.DOUBLE_CLICK;
   if (!inSequence) lastPrimaryClick = { button: button, time: now, x: e.clientX, y: e.clientY };
   return MouseEvent.CLICK;
-}
-export function createSpriteDrag(sprite, x, y, lockCenter, bounds) {
-  var parent = sprite.parent;
-  if (!parent || !isStageDescendant(stageSingleton, sprite)) return null;
-  var point = parent.globalToLocal(new Point(x, y));
-  if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) return null;
-  return {
-    sprite: sprite, parent: parent,
-    offsetX: lockCenter ? 0 : sprite.x - point.x,
-    offsetY: lockCenter ? 0 : sprite.y - point.y,
-    bounds: bounds ? new Rectangle(bounds.x, bounds.y, bounds.width, bounds.height) : null,
-  };
-}
-export function advanceTouchDrag(contact) {
-  var drag = activeTouchDrag;
-  if (drag?.contact === contact && !advanceSpriteDrag(drag, contact.x, contact.y)) activeTouchDrag = null;
-}
-export function advanceSpriteDrag(drag, stageX, stageY) {
-  if (drag.parent !== drag.sprite.parent || !isStageDescendant(stageSingleton, drag.sprite)) return false;
-  var local = drag.parent.globalToLocal(new Point(stageX, stageY));
-  if (!Number.isFinite(local.x) || !Number.isFinite(local.y)) return true;
-  var x = local.x + drag.offsetX, y = local.y + drag.offsetY;
-  var bounds = drag.bounds;
-  if (bounds) {
-    x = Math.max(bounds.x, Math.min(bounds.right, x));
-    y = Math.max(bounds.y, Math.min(bounds.bottom, y));
-  }
-  drag.sprite.x = x;
-  drag.sprite.y = y;
-  return true;
 }
 export function buttonHitTest(button, x, y) {
   if (!button || !button.enabled || button.visible === false) return false;
@@ -159,7 +134,7 @@ export function pointerPassesDisplayMasks(clip, x, y) {
   return true;
 }
 export function pointerHitsLinkedChildArtwork(control, x, y) {
-  if (!(control instanceof Sprite) || control.mouseEnabled === false || control.visible === false) return false;
+  if (!isSprite(control) || control.mouseEnabled === false || control.visible === false) return false;
   for (var parent = control.parent; parent; parent = parent.parent) {
     if (parent.mouseChildren === false || parent.visible === false) return false;
   }
@@ -180,7 +155,13 @@ export function timelineAuthoredAbove(authored, candidate, timeline) {
       return parent._children.indexOf(other) > parent._children.indexOf(branch);
     }
   }
-  return false;
+  var stage = stageSingleton;
+  var authoredBranch = authored, candidateBranch = candidate;
+  while (authoredBranch?.parent && authoredBranch.parent !== stage) authoredBranch = authoredBranch.parent;
+  while (candidateBranch?.parent && candidateBranch.parent !== stage) candidateBranch = candidateBranch.parent;
+  var kids = stage?._children;
+  if (!kids || authoredBranch?.parent !== stage || candidateBranch?.parent !== stage || authoredBranch === candidateBranch) return false;
+  return kids.indexOf(authoredBranch) > kids.indexOf(candidateBranch);
 }
 export function canvasProgrammaticPointerAt(x, y, touch, secondary) {
   var target = topmostPointerTarget(stageSingleton, x, y, false, touch, null, secondary);
@@ -191,8 +172,98 @@ export function canvasWheelTextAt(x, y, authoredTextContains) {
   var target = topmostPointerTarget(stageSingleton, x, y, false, false, wheelHit, 'wheel');
   return target instanceof TextField ? target : null;
 }
+var embeddedAvm1KeyOwner = null;
+/** Pointer capture for Loader-hosted AVM1 so move/up/wheel continue off the child canvas. */
+var embeddedAvm1PointerCapture = null;
+function embeddedAvm1Hit(node, x, y) {
+  if (!node || node.visible === false) return null;
+  var kids = node._children;
+  if (kids && node.mouseChildren !== false) {
+    for (var i = kids.length - 1; i >= 0; i--) {
+      var found = embeddedAvm1Hit(kids[i], x, y);
+      if (found) return found;
+    }
+  }
+  var embed = node._swoofTimelineCanvas && node._swoofTimelineCanvas._swoofAvm1Embed;
+  if (!embed || node.mouseEnabled === false) return null;
+  var local = node.globalToLocal(new Point(x, y));
+  var canvas = node._swoofTimelineCanvas;
+  if (local.x < 0 || local.y < 0 || local.x >= canvas.width || local.y >= canvas.height) return null;
+  return { embed: embed, node: node, x: local.x, y: local.y };
+}
+function collectEmbeddedAvm1Embeds(node, out) {
+  if (!node || node.visible === false) return out;
+  var kids = node._children;
+  if (kids) {
+    for (var i = 0; i < kids.length; i++) collectEmbeddedAvm1Embeds(kids[i], out);
+  }
+  var embed = node._swoofTimelineCanvas && node._swoofTimelineCanvas._swoofAvm1Embed;
+  if (embed && node.mouseEnabled !== false) out.push(embed);
+  return out;
+}
+/** Last clicked embed, else the sole visible AVM1 embed on stage (title Space before click). */
+export function resolveEmbeddedAvm1KeyOwner() {
+  if (embeddedAvm1KeyOwner) return embeddedAvm1KeyOwner;
+  var embeds = collectEmbeddedAvm1Embeds(stageSingleton, []);
+  return embeds.length === 1 ? embeds[0] : null;
+}
+function localPointOnEmbedNode(node, x, y) {
+  var local = node.globalToLocal(new Point(x, y));
+  return { x: local.x, y: local.y };
+}
+function dispatchEmbeddedAvm1(type, x, y, event, extra) {
+  var hit = embeddedAvm1Hit(stageSingleton, x, y);
+  if (type === 'down') {
+    embeddedAvm1KeyOwner = hit ? hit.embed : null;
+    embeddedAvm1PointerCapture = hit ? { embed: hit.embed, node: hit.node } : null;
+  } else if (type === 'move' && hit) {
+    embeddedAvm1KeyOwner = hit.embed;
+  }
+  if (!hit && embeddedAvm1PointerCapture && (type === 'move' || type === 'up')) {
+    var captured = embeddedAvm1PointerCapture;
+    var local = localPointOnEmbedNode(captured.node, x, y);
+    captured.embed[type](local.x, local.y, event, extra);
+    if (type === 'up') embeddedAvm1PointerCapture = null;
+    return { embed: captured.embed, node: captured.node, x: local.x, y: local.y };
+  }
+  if (type === 'up' || (type === 'down' && !hit)) {
+    if (type === 'up') embeddedAvm1PointerCapture = null;
+  }
+  if (!hit) return null;
+  hit.embed[type](hit.x, hit.y, event, extra);
+  return hit;
+}
+export function dispatchEmbeddedAvm1Key(type, event) {
+  var embed = resolveEmbeddedAvm1KeyOwner();
+  if (embed && embed[type]) embed[type](event);
+}
+/**
+ * Flash InteractiveObject.hitArea: geometry hits even when the Sprite is invisible
+ * or off the display list; hitTestPoint alone rejects visible === false.
+ */
+export function pointerHitsAssignedHitArea(area, x, y) {
+  if (!area || !isSprite(area)) return false;
+  var stack = [area], saved = [];
+  while (stack.length) {
+    var node = stack.pop();
+    if (!node) continue;
+    saved.push(node, node.visible);
+    node.visible = true;
+    var kids = node._children;
+    if (kids) for (var i = 0; i < kids.length; i++) stack.push(kids[i]);
+  }
+  try {
+    return !!area.hitTestPoint(x, y, true);
+  } catch (_) {
+    return false;
+  } finally {
+    for (var j = 0; j < saved.length; j += 2) saved[j].visible = saved[j + 1];
+  }
+}
 export function topmostPointerTarget(node, x, y, contextMenu, touch, wheelHit, secondary) {
   if (!node || node.visible === false || !pointerPassesOwnMask(node, x, y)) return null;
+  // Flash: a Sprite used as another object's hitArea does not receive mouse events.
+  if (hitAreaOwners.has(node)) return null;
   if (node._swoofTimelinePaintParent === node.parent && node._swoofTimelinePointerAllowed?.(x, y) === false) return null;
   var kids = node._children;
   var embedded = !contextMenu && node.mouseChildren !== false && node._swoofTimelineCanvas;
@@ -216,17 +287,36 @@ export function topmostPointerTarget(node, x, y, contextMenu, touch, wheelHit, s
   }
   if (found) return found;
   if (!node.mouseEnabled) return null;
+  if (node._hitArea && isSprite(node._hitArea)) {
+    return pointerHitsAssignedHitArea(node._hitArea, x, y) ? node : null;
+  }
   if (!contextMenu && canvasAuthoredTarget?.(node)) return wheelHit?.authoredButton === node ? node : null;
-  if (wheelHit && node instanceof TextField && node.type === TextFieldType.DYNAMIC && node.multiline &&
-      node.selectable !== false && (wheelHit.textContains(node, x, y) ?? node.hitTestPoint(x, y, false))) return node;
+  if (wheelHit && node instanceof TextField && node.type === TextFieldType.DYNAMIC &&
+      node.selectable !== false && (node.multiline || !node.wordWrap) &&
+      ((typeof wheelHit.textContains === 'function' ? wheelHit.textContains(node, x, y) : null)
+        ?? node.hitTestPoint(x, y, false))) return node;
   if (contextMenu) {
     var source = authoredMaskSources.get(node);
     if (source && source.contains(node, x, y)) return node;
     if (node instanceof TextField && node.selectable !== false && node.hitTestPoint(x, y, false)) return node;
   }
   if (node instanceof SimpleButton) return buttonHitTest(node, x, y) ? node : null;
-  if (node instanceof Sprite && !node._swoofHostTimeline && node.graphics && node.graphics._cmds.length &&
-      DisplayObject.prototype.hitTestPoint.call(node, x, y, true)) return node;
+  if (isSprite(node) && !node._swoofHostTimeline) {
+    if (node.graphics && node.graphics._cmds.length &&
+        DisplayObject.prototype.hitTestPoint.call(node, x, y, true)) return node;
+    // Linked SymbolClass skins reuse the authored overlay helper.
+    if (pointerHitsLinkedChildArtwork(node, x, y)) return node;
+    // Shape skins and mouseEnabled=false children never win the InteractiveObject walk,
+    // but their geometry still belongs to this Sprite's hit area.
+    if (kids) {
+      for (var si = kids.length - 1; si >= 0; si--) {
+        var skin = kids[si];
+        if (!skin || skin.visible === false || displayMaskOwners.has(skin)) continue;
+        if (skin instanceof InteractiveObject && skin.mouseEnabled !== false) continue;
+        if (skin.hitTestPoint(x, y, true)) return node;
+      }
+    }
+  }
   return null;
 }
 export function dispatchButtonEvent(button, type, x, y, nativeEvent, relatedObject, delta) {
@@ -236,7 +326,8 @@ export function dispatchButtonEvent(button, type, x, y, nativeEvent, relatedObje
   var bubbles = type !== MouseEvent.ROLL_OVER && type !== MouseEvent.ROLL_OUT;
   var buttonDown = type === MouseEvent.MOUSE_DOWN || type === MouseEvent.MIDDLE_MOUSE_DOWN || type === MouseEvent.RIGHT_MOUSE_DOWN;
   if (type === MouseEvent.MOUSE_MOVE || type === MouseEvent.MOUSE_OVER || type === MouseEvent.MOUSE_OUT ||
-      type === MouseEvent.ROLL_OVER || type === MouseEvent.ROLL_OUT || type === MouseEvent.MOUSE_WHEEL) {
+      type === MouseEvent.ROLL_OVER || type === MouseEvent.ROLL_OUT ||
+      type === MouseEvent.MOUSE_WHEEL || type === MouseEvent.MOUSE_WHEEL_HORIZONTAL) {
     buttonDown = !!(source.buttons & 1);
   }
   var event = new MouseEvent(type, bubbles, false, point.x, point.y, relatedObject,
@@ -279,9 +370,13 @@ export function activateTextLink(hit) {
 export function dispatchButtonRoll(target, type, x, y, nativeEvent, relatedObject) {
   var relatedAncestors = new Set();
   for (var node = relatedObject; node; node = node.parent) relatedAncestors.add(node);
+  var chain = [];
   for (var current = target; current && current !== stageSingleton && !relatedAncestors.has(current); current = current.parent) {
-    dispatchButtonEvent(current, type, x, y, nativeEvent, relatedObject);
+    chain.push(current);
   }
+  // Enter from the outside in. Leave from the target back out.
+  if (type === MouseEvent.ROLL_OVER) chain.reverse();
+  for (var i = 0; i < chain.length; i++) dispatchButtonEvent(chain[i], type, x, y, nativeEvent, relatedObject);
 }
 export function updateButtonHover(next, x, y, nativeEvent, reportMove) {
   if (canvasAuthoredTarget) { _hoveredButton = next; return next; }
@@ -512,15 +607,37 @@ export function bindStagePointer() {
       }
       return new Float32Array(values);
     }
+    function touchBubbles(type) {
+      return type !== TouchEvent.TOUCH_ROLL_OVER && type !== TouchEvent.TOUCH_ROLL_OUT &&
+        type !== TouchEvent.PROXIMITY_OVER && type !== TouchEvent.PROXIMITY_OUT;
+    }
+    var proximities = new Map();
     function emitTouch(type, contact, picked, related, canceled) {
       var e = contact.event;
       var target = picked.target, local = picked.local;
-      var touch = new TouchEvent(type, true, false, e.pointerId, contact.primary,
+      var touch = new TouchEvent(type, touchBubbles(type), false, e.pointerId, contact.primary,
         local.x, local.y, e.width * contact.scaleX, e.height * contact.scaleY, touchPressure(e), related,
         e.ctrlKey || e.metaKey, e.altKey, e.shiftKey, e.metaKey, e.ctrlKey, e.timeStamp, contact.intent, null, canceled);
       touch._stagePoint = new Point(contact.x, contact.y);
-      if (type === TouchEvent.TOUCH_MOVE) touch._touchSamples = collectTouchSamples(contact, touch);
+      if (type === TouchEvent.TOUCH_MOVE || type === TouchEvent.PROXIMITY_MOVE) {
+        touch._touchSamples = collectTouchSamples(contact, touch);
+      }
       try { target.dispatchEvent(touch); } catch (_) {}
+    }
+    function emitTouchRoll(type, contact, start, related, expected) {
+      var blocked = new Set();
+      for (var node = related; node; node = node.parent) blocked.add(node);
+      var chain = [];
+      for (var current = start; current && current !== stageSingleton && !blocked.has(current); current = current.parent) {
+        chain.push(current);
+      }
+      if (type === TouchEvent.TOUCH_ROLL_OVER) chain.reverse();
+      for (var i = 0; i < chain.length; i++) {
+        if (contact.target !== expected) return;
+        var current = chain[i];
+        var local = current.globalToLocal ? current.globalToLocal(new Point(contact.x, contact.y)) : { x: contact.x, y: contact.y };
+        emitTouch(type, contact, { target: current, local: local }, related);
+      }
     }
     function transitionTouch(contact, next) {
       var previous = contact.target;
@@ -531,11 +648,11 @@ export function bindStagePointer() {
         var leaving = pickTouch(contact.x, contact.y, previous);
         emitTouch(TouchEvent.TOUCH_OUT, contact, leaving, target);
         if (contact.target !== target) return;
-        emitTouch(TouchEvent.TOUCH_ROLL_OUT, contact, leaving, target);
+        emitTouchRoll(TouchEvent.TOUCH_ROLL_OUT, contact, previous, target, target);
       }
       if (next && contact.target === target) {
-        emitTouch(TouchEvent.TOUCH_OVER, contact, next, previous);
-        if (contact.target === target) emitTouch(TouchEvent.TOUCH_ROLL_OVER, contact, next, previous);
+        emitTouchRoll(TouchEvent.TOUCH_ROLL_OVER, contact, target, previous, target);
+        if (contact.target === target) emitTouch(TouchEvent.TOUCH_OVER, contact, next, previous);
       }
     }
     function dispatchTouch(type, contact, canceled, cancelTarget) {
@@ -561,6 +678,65 @@ export function bindStagePointer() {
       }
       transitionTouch(contact, null);
     }
+    function transitionProximity(contact, next) {
+      var previous = contact.target;
+      var target = next?.target || null;
+      if (previous === target) return;
+      contact.target = target;
+      if (previous) {
+        var leaving = pickTouch(contact.x, contact.y, previous);
+        emitTouch(TouchEvent.PROXIMITY_OUT, contact, leaving, target);
+      }
+      if (next && contact.target === target) {
+        emitTouch(TouchEvent.PROXIMITY_OVER, contact, next, previous);
+      }
+    }
+    function endProximity(id, canceled) {
+      var contact = proximities.get(id);
+      if (!contact) return;
+      proximities.delete(id);
+      var picked = pickTouch(contact.x, contact.y, canceled ? contact.target : null);
+      if (!canceled) transitionProximity(contact, picked);
+      emitTouch(TouchEvent.PROXIMITY_END, contact, picked, null, canceled);
+      transitionProximity(contact, null);
+    }
+    function routeProximity(e) {
+      if (e.pointerType !== 'pen' || !Number.isInteger(e.pointerId)) return false;
+      if (touchInputMode !== MultitouchInputMode.TOUCH_POINT) return false;
+      // Tip (1) or eraser (32) contact is a real touch point, not hover proximity.
+      if (e.buttons & 33) {
+        endProximity(e.pointerId, false);
+        return false;
+      }
+      if (touches.has(e.pointerId)) return false;
+      var rect = canvas.getBoundingClientRect();
+      var contact = proximities.get(e.pointerId);
+      var began = !contact;
+      if (!contact) {
+        contact = {
+          primary: e.isPrimary !== false, mode: touchInputMode, intent: TouchEventIntent.PEN,
+          event: e, target: null,
+        };
+        proximities.set(e.pointerId, contact);
+      }
+      contact.left = rect.left;
+      contact.top = rect.top;
+      contact.scaleX = canvas.width / Math.max(1, rect.width);
+      contact.scaleY = canvas.height / Math.max(1, rect.height);
+      contact.x = (e.clientX - rect.left) * contact.scaleX;
+      contact.y = (e.clientY - rect.top) * contact.scaleY;
+      contact.event = e;
+      var picked = pickTouch(contact.x, contact.y);
+      if (began) {
+        contact.origin = picked.target;
+        transitionProximity(contact, picked);
+        emitTouch(TouchEvent.PROXIMITY_BEGIN, contact, picked, null);
+      } else {
+        transitionProximity(contact, picked);
+        emitTouch(TouchEvent.PROXIMITY_MOVE, contact, picked, null);
+      }
+      return true;
+    }
     function routeTouch(e, type, canceled) {
       var pen = e.pointerType === 'pen';
       if ((!pen && e.pointerType !== 'touch') || !Number.isInteger(e.pointerId)) return;
@@ -569,6 +745,7 @@ export function bindStagePointer() {
         if (touchInputMode === MultitouchInputMode.NONE || contact) return;
         // The W3C button mask distinguishes pen tip (1), barrel (2), and eraser (32).
         if (pen && (touchInputMode !== MultitouchInputMode.TOUCH_POINT || !(e.buttons & 33))) return;
+        endProximity(e.pointerId, false);
         var intent = pen ? (e.buttons & 32 ? TouchEventIntent.ERASER : TouchEventIntent.PEN) : TouchEventIntent.UNKNOWN;
         contact = { primary: e.isPrimary !== false, mode: touchInputMode, intent: intent };
         touches.set(e.pointerId, contact);
@@ -589,7 +766,7 @@ export function bindStagePointer() {
       }
       if (!canceled && type !== TouchEvent.TOUCH_BEGIN) advanceTouchDrag(contact);
       if (type === TouchEvent.TOUCH_END) {
-        if (activeTouchDrag?.contact === contact) activeTouchDrag = null;
+        if (activeTouchDrag?.contact === contact) setActiveTouchDrag(null);
         touches.delete(e.pointerId);
       }
       if (contact.mode === MultitouchInputMode.GESTURE) routeGesture(type, contact, canceled);
@@ -598,7 +775,8 @@ export function bindStagePointer() {
     setCancelActiveTouches(function () {
       var canceled = Array.from(touches.values());
       touches.clear();
-      activeTouchDrag = null;
+      for (var id of Array.from(proximities.keys())) endProximity(id, true);
+      setActiveTouchDrag(null);
       pendingGestureTap = null;
       endGesture();
       for (var contact of canceled) {
@@ -626,7 +804,7 @@ export function bindStagePointer() {
       for (var [id, contact] of touches) {
         if (!isStageDescendant(root, contact.origin) && !isStageDescendant(root, contact.target)) continue;
         touches.delete(id);
-        if (activeTouchDrag?.contact === contact) activeTouchDrag = null;
+        if (activeTouchDrag?.contact === contact) setActiveTouchDrag(null);
         if (contact.mode === MultitouchInputMode.GESTURE) {
           routeGesture(TouchEvent.TOUCH_END, contact, true);
           continue;
@@ -658,12 +836,15 @@ export function bindStagePointer() {
       return e.isPrimary === false || (_buttonPointerId != null && e.pointerId != null && e.pointerId !== _buttonPointerId);
     };
     var onMove = function (e) {
-      routeTouch(e, TouchEvent.TOUCH_MOVE, false);
+      if (routeProximity(e)) {
+        // Pen hover consumed as proximity; tip/eraser contact still routes below.
+      } else routeTouch(e, TouchEvent.TOUCH_MOVE, false);
       if (!mapsPointerToMouse(e)) return;
       if (unrelatedPointer(e)) return;
       update(e);
       var x = stageSingleton.mouseX, y = stageSingleton.mouseY;
-      if (activeMouseDrag && !advanceSpriteDrag(activeMouseDrag, x, y)) activeMouseDrag = null;
+      dispatchEmbeddedAvm1('move', x, y, e);
+      if (activeMouseDrag && !advanceSpriteDrag(activeMouseDrag, x, y)) setActiveMouseDrag(null);
       var hit = hitButton(x, y);
       updateButtonHover(hit, x, y, e, true);
       if (!hit && stageSingleton.hasEventListener(MouseEvent.MOUSE_MOVE) && isBlankPrimaryPoint(x, y)) {
@@ -675,7 +856,16 @@ export function bindStagePointer() {
       if (!mapsPointerToMouse(e)) return;
       if (unrelatedPointer(e) || e.button !== 0 || _buttonCapture || _textLinkCapture || stagePrimaryPressed) return;
       update(e);
+      // Keyboard Tab/Enter/Space activation needs the stage canvas focused.
+      if (typeof canvas.focus === 'function') {
+        try {
+          if (typeof document === 'undefined' || document.activeElement !== canvas) canvas.focus({ preventScroll: true });
+        } catch (_) {
+          try { canvas.focus(); } catch (_) {}
+        }
+      }
       var x = stageSingleton.mouseX, y = stageSingleton.mouseY;
+      dispatchEmbeddedAvm1('down', x, y, e);
       var textLink = topmostTextLinkAt(stageSingleton, x, y);
       if (textLink) {
         lastPrimaryClick = null;
@@ -708,6 +898,7 @@ export function bindStagePointer() {
     };
     var onUp = function (e, cancelled) {
       routeTouch(e, TouchEvent.TOUCH_END, cancelled);
+      if (!cancelled) routeProximity(e);
       if (!mapsPointerToMouse(e)) {
         if (_buttonPointerId == null || e.pointerId !== _buttonPointerId) return;
         cancelled = true;
@@ -715,6 +906,7 @@ export function bindStagePointer() {
       if (unrelatedPointer(e) || (!cancelled && e.button !== 0)) return;
       if (Number.isFinite(e.clientX) && Number.isFinite(e.clientY)) update(e);
       var x = stageSingleton.mouseX, y = stageSingleton.mouseY;
+      dispatchEmbeddedAvm1('up', x, y, e, cancelled);
       var pressedLink = _textLinkCapture;
       var pressed = _buttonCapture;
       var pressedStage = stagePrimaryPressed;
@@ -753,6 +945,7 @@ export function bindStagePointer() {
       if (e.pointerType === 'touch') updateButtonHover(null, x, y, e);
     };
     var onLeave = function (e) {
+      if (e.pointerType === 'pen' && Number.isInteger(e.pointerId)) endProximity(e.pointerId, false);
       if (!mapsPointerToMouse(e)) return;
       if (unrelatedPointer(e)) return;
       update(e);
@@ -760,6 +953,25 @@ export function bindStagePointer() {
     };
     var pointerEvents = typeof window !== 'undefined' && typeof window.PointerEvent === 'function';
     var releaseTarget = typeof window !== 'undefined' && window.addEventListener ? window : canvas;
+    // Keep Sprite.startDrag / touch-drag / embedded AVM1 drag updates when the
+    // pointer leaves the canvas without Pointer Event capture (or after a scripted startDrag).
+    var embeddedAvm1Dragging = function () {
+      if (embeddedAvm1PointerCapture?.embed?.isDragging?.()) return true;
+      var stack = stageSingleton ? [stageSingleton] : [];
+      while (stack.length) {
+        var node = stack.pop();
+        var embed = node?._swoofTimelineCanvas?._swoofAvm1Embed;
+        if (embed?.isDragging?.()) return true;
+        var kids = node?._children;
+        if (kids) for (var i = 0; i < kids.length; i++) stack.push(kids[i]);
+      }
+      return false;
+    };
+    var onWindowDragMove = function (e) {
+      if (!activeMouseDrag && !activeTouchDrag && !embeddedAvm1PointerCapture && !embeddedAvm1Dragging()) return;
+      if (e.target === canvas) return;
+      onMove(e);
+    };
     if (pointerEvents) {
       if (canvas.style) canvas.style.touchAction = 'none';
       canvas.addEventListener('pointermove', onMove, true);
@@ -769,6 +981,7 @@ export function bindStagePointer() {
         if (_buttonPointerId != null || touches.has(e.pointerId)) onUp(e, true);
       }, true);
       if (typeof window !== 'undefined' && window.addEventListener) {
+        window.addEventListener('pointermove', onWindowDragMove, true);
         window.addEventListener('pointerup', function (e) { onUp(e, false); }, true);
         window.addEventListener('pointercancel', function (e) { onUp(e, true); }, true);
       } else {
@@ -778,6 +991,9 @@ export function bindStagePointer() {
     } else {
       canvas.addEventListener('mousemove', onMove, true);
       canvas.addEventListener('mouseleave', onLeave, true);
+      if (typeof window !== 'undefined' && window.addEventListener) {
+        window.addEventListener('mousemove', onWindowDragMove, true);
+      }
     }
     // Compatibility mouse events report each button during a chord.
     // Pointer Events report pointerdown/up only at the first/last button.
@@ -803,13 +1019,40 @@ export function bindStagePointer() {
           hit.willTrigger(MouseEvent.RIGHT_MOUSE_UP))) e.preventDefault();
     }, true);
     canvas.addEventListener('wheel', function (e) {
-      if (!Number.isFinite(e.deltaY) || e.deltaY === 0) return;
+      var page = e.deltaMode === 2 ? canvas.getBoundingClientRect() : null;
+      var vertical = normalizeFlashWheelDelta(e, page?.height || 0, 'y');
+      var horizontal = normalizeFlashWheelDelta(e, page?.width || 0, 'x');
+      if (!vertical && !horizontal) return;
       update(e);
       var x = stageSingleton.mouseX, y = stageSingleton.mouseY;
-      var delta = normalizeFlashWheelDelta(e, e.deltaMode === 2 ? canvas.getBoundingClientRect().height : 0);
-      dispatchButtonEvent(secondaryPointerTarget(x, y, 'wheel'), MouseEvent.MOUSE_WHEEL, x, y, e, null, delta);
-      canvas._swoofAs3CanvasWheel?.(e, delta, x, y);
-      canvas._swoofAvm1Wheel?.(e, delta);
+      var target = secondaryPointerTarget(x, y, 'wheel');
+      if (vertical) {
+        dispatchButtonEvent(target, MouseEvent.MOUSE_WHEEL, x, y, e, null, vertical);
+        if (canvas._swoofAs3CanvasWheel) canvas._swoofAs3CanvasWheel(e, vertical, x, y);
+        else {
+          var verticalText = canvasWheelTextAt(x, y);
+          if (verticalText && scrollCanvasText(verticalText, vertical)) e.preventDefault?.();
+        }
+        canvas._swoofAvm1Wheel?.(e, vertical);
+        var embeddedWheel = embeddedAvm1Hit(stageSingleton, x, y);
+        if (!embeddedWheel && embeddedAvm1PointerCapture) {
+          var wheelLocal = localPointOnEmbedNode(embeddedAvm1PointerCapture.node, x, y);
+          embeddedWheel = {
+            embed: embeddedAvm1PointerCapture.embed,
+            x: wheelLocal.x,
+            y: wheelLocal.y,
+          };
+        }
+        if (embeddedWheel) embeddedWheel.embed.wheel(embeddedWheel.x, embeddedWheel.y, vertical, e);
+      }
+      if (horizontal) {
+        dispatchButtonEvent(target, MouseEvent.MOUSE_WHEEL_HORIZONTAL, x, y, e, null, horizontal);
+        if (canvas._swoofAs3CanvasWheelHorizontal) canvas._swoofAs3CanvasWheelHorizontal(e, horizontal, x, y);
+        else {
+          var horizontalText = canvasWheelTextAt(x, y);
+          if (horizontalText && scrollCanvasTextHorizontal(horizontalText, horizontal)) e.preventDefault?.();
+        }
+      }
     }, true);
     if (typeof window !== 'undefined' && window.addEventListener) {
       window.addEventListener('blur', function (e) {
@@ -827,37 +1070,16 @@ export function bindStagePointer() {
 pointerBridge.childRemoved = function (child) {
   if (isStageDescendant(child, activeTouchDrag?.sprite)) setActiveTouchDrag(null);
   if (isStageDescendant(child, activeMouseDrag?.sprite)) setActiveMouseDrag(null);
-  if (child._swoofTimelineCanvas) cancelLoadedPointerInput?.(child);
+  if (embeddedAvm1PointerCapture && isStageDescendant(child, embeddedAvm1PointerCapture.node)) {
+    embeddedAvm1PointerCapture = null;
+  }
+  if (child._swoofTimelineCanvas) {
+    if (embeddedAvm1KeyOwner && child._swoofTimelineCanvas._swoofAvm1Embed === embeddedAvm1KeyOwner) {
+      embeddedAvm1KeyOwner = null;
+    }
+    cancelLoadedPointerInput?.(child);
+  }
 };
 pointerBridge.maskContains = function (mask, x, y) {
   return pointerMaskContains(mask, x, y);
 };
-Sprite.prototype.startDrag = function (lockCenter, bounds) {
-  var x = stageSingleton.mouseX, y = stageSingleton.mouseY;
-  var drag = createSpriteDrag(this, x, y, lockCenter, bounds);
-  if (!drag) return;
-  setActiveMouseDrag(drag);
-  if (lockCenter) advanceSpriteDrag(drag, x, y);
-};
-Sprite.prototype.stopDrag = function () {
-  if (activeMouseDrag?.sprite === this) setActiveMouseDrag(null);
-};
-Sprite.prototype.startTouchDrag = function (id, lockCenter, bounds) {
-  var contact = activeCanvasTouches.get(id | 0);
-  if (contact?.mode !== MultitouchInputMode.TOUCH_POINT) return;
-  var drag = createSpriteDrag(this, contact.x, contact.y, lockCenter, bounds);
-  if (!drag) return;
-  drag.contact = contact;
-  setActiveTouchDrag(drag);
-  if (lockCenter) advanceTouchDrag(contact);
-};
-Sprite.prototype.stopTouchDrag = function (id) {
-  if (activeTouchDrag?.sprite === this && activeTouchDrag.contact === activeCanvasTouches.get(id | 0)) {
-    setActiveTouchDrag(null);
-  }
-};
-Object.defineProperties(Sprite.prototype, {
-  buttonMode: cursorFlag('_buttonMode', false),
-  useHandCursor: cursorFlag('_useHandCursor', true),
-});
-

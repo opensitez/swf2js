@@ -25,7 +25,7 @@ function visit(node, ancestors, callback) {
 
 describe('Bubble Tanks 2 AVM1 frame 0', () => {
   it('exits the authored DataObject loop on validation failure and retries bounded successes', async () => {
-    const { doc } = await parse(new Uint8Array(readFileSync('Swf/bubble-tanks-2.swf')));
+    const { doc } = await parse(new Uint8Array(readFileSync('archive/Swf/bubble-tanks-2.swf')));
     const initAction = decode(doc).tags.find(tag => tag.type === 'DoInitAction' && tag.spriteId === 770);
     const init = transpileAvm1(initAction.bytecode, new DiagnosticsCollector());
     const DataObject = runInNewContext(`
@@ -50,7 +50,7 @@ describe('Bubble Tanks 2 AVM1 frame 0', () => {
 
   it('keeps URL/ad initialization after the actual loop exits', async () => {
     const diagnostics = new DiagnosticsCollector();
-    const bytes = new Uint8Array(readFileSync('Swf/bubble-tanks-2.swf'));
+    const bytes = new Uint8Array(readFileSync('archive/Swf/bubble-tanks-2.swf'));
     const { doc } = await parse(bytes, diagnostics);
     const { tags } = decode(doc, diagnostics);
     let frameIndex = 0;
@@ -78,7 +78,7 @@ describe('Bubble Tanks 2 AVM1 frame 0', () => {
 
   it('routes the authored playButton_mc release to ClickPlay on the canvas path', async () => {
     const diagnostics = new DiagnosticsCollector();
-    const bytes = new Uint8Array(readFileSync('Swf/bubble-tanks-2.swf'));
+    const bytes = new Uint8Array(readFileSync('archive/Swf/bubble-tanks-2.swf'));
     const { doc } = await parse(bytes, diagnostics);
     const { tags, symbolTable } = decode(doc, diagnostics);
     const displayList = buildDisplayList(tags, symbolTable, diagnostics);

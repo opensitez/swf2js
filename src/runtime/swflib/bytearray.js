@@ -6,12 +6,12 @@ import { XML, XMLDocument } from './xml.js';
 
 // Base type identity for AVM2 type checks. The browser's Proxy is a
 // separate host primitive used by ByteArray and other runtime objects.
-export function FlashProxy() {}
+export class FlashProxy {}
 
-export var Endian = {
-  BIG_ENDIAN: 'bigEndian',
-  LITTLE_ENDIAN: 'littleEndian',
-};
+export class Endian {
+  static BIG_ENDIAN = 'bigEndian';
+  static LITTLE_ENDIAN = 'littleEndian';
+}
 
 export var linkedBinaryData = new Map();
 export function replaceLinkedBinaryData(entries) { linkedBinaryData = new Map(entries); }

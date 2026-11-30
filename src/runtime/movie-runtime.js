@@ -186,7 +186,8 @@ export function installMovieRuntime(runtime, global) {
 
     let host, lookupClass, constructingDocumentClass;
     function bindConstructingDocument(instance) {
-      if (!constructingDocumentClass || !instance || instance.constructor !== constructingDocumentClass) return false;
+      // Use instanceof so Proxy-wrapped constructors (MovieClip cast export) still match.
+      if (!constructingDocumentClass || !instance || !(instance instanceof constructingDocumentClass)) return false;
       instance.root = instance;
       instance.stage = stage;
       instance.loaderInfo = stage.loaderInfo;

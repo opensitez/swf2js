@@ -17,7 +17,7 @@ function collectSwfs(dir) {
   return files.sort();
 }
 
-const swfFiles = collectSwfs('Swf');
+const swfFiles = collectSwfs('archive/Swf');
 
 describe('SWF corpus parse, decode, and ActionScript transpilation', () => {
   it.each(swfFiles)('parses, decodes, and emits valid ES2020 ActionScript for %s', async (filePath) => {

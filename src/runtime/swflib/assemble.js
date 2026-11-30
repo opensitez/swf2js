@@ -1,5 +1,5 @@
 /**
- * Bundle the player modules into the classic script emitted as swflib.js.
+ * Bundle the player modules into the classic script emitted as swoof.js.
  * The browser file has no import statements.
  */
 import esbuild from 'esbuild';
@@ -25,7 +25,7 @@ export function assembleSwflibSource() {
  * swoof swflib — shared SWF player.
  * Built from the ES modules in src/runtime/swflib.
  * Loaded before bundle.js:
- *   <script src="swflib.js"></script>
+ *   <script src="swoof.js"></script>
  *   <script src="bundle.js"></script>
  */`,
     },

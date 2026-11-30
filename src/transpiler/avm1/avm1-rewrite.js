@@ -17,6 +17,10 @@ export function rewriteAvm1Js(js, opts = {}) {
   // Collapse dead temps
   out = out.replace(/var (_t\d+) = ([^;]+);\n(\s*)\1;/g, '$3$2;');
 
+  // The package objects exist before the script runs. A fixed name is a property.
+  out = out.replace(/_pkg\("flash"\)/g, 'globals.swoof');
+  out = out.replace(/_pkg\("mx"\)/g, 'globals.mx');
+
   // Pass 1 already resolves scope aliases. A generated binding such as
   // `_this` may be a local, and quoted AVM1 names need their original spelling.
   out = out.replace(/\barguments\.([a-zA-Z_$][\w$]*)/g, 'root.$1');
@@ -36,6 +40,7 @@ export function rewriteAvm1Js(js, opts = {}) {
 
   // _setMember(base, "prop", val) → base.prop = val
   out = rewriteSetMembers(out);
+  out = rewritePackageMembers(out);
 
   // Number(x) around literals
   out = out.replace(/(?<![\w$.])Number\((-?\d+(?:\.\d+)?)\)/g, '$1');
@@ -154,7 +159,8 @@ function rewriteCallMethods(src) {
       'getDepth', 'getBytesLoaded', 'getBytesTotal', 'attachMovie',
       'createEmptyMovieClip',
     ]);
-    const knownRecv =
+    const packageRecv = /^globals\.(?:swoof|mx)(?:\.[A-Za-z_$][\w$]*)*$/.test(recv);
+    const knownRecv = packageRecv ||
       recv === 'Math' ||
       /^(?:this|root|_r\d+|Mouse|Key|Stage|globals)(?:\.[a-zA-Z_$][\w$]*)*$/.test(recv);
 
@@ -162,6 +168,8 @@ function rewriteCallMethods(src) {
       out += `_callMethod(${recv}, null, [${args}])`;
     } else if (recv === 'Math' && /^[a-zA-Z_$][\w$]*$/.test(method)) {
       out += `Math.${method}(${args})`;
+    } else if (packageRecv && /^[a-zA-Z_$][\w$]*$/.test(method)) {
+      out += `${recv}.${method}?.(${args})`;
     } else if (knownRecv && SAFE_CLIP_METHODS.has(method)) {
       // Optional chain: nested receivers like root.s_se / this.p1 are often
       // missing until their PlaceObject frame — bare `.gotoAndPlay` throws.
@@ -235,12 +243,25 @@ function rewriteSetMembers(src) {
     let afterCall = close + 1;
     if (src[afterCall] === ';') afterCall++;
 
-    if ((base === 'this' || base === 'root') && !isAvm1DisplayMemberName(prop) && /^[a-zA-Z_$][\w$]*$/.test(prop)) {
+    const packageBase = /^globals\.(?:swoof|mx)(?:\.[A-Za-z_$][\w$]*)*$/.test(base);
+    if ((packageBase || base === 'this' || base === 'root') && !isAvm1DisplayMemberName(prop) && /^[a-zA-Z_$][\w$]*$/.test(prop)) {
       out += `${base}.${prop} = ${val};`;
     } else {
       out += `_setMember(${base}, ${JSON.stringify(prop)}, ${val}, this);`;
     }
     i = afterCall;
+  }
+  return out;
+}
+
+/** `_member(globals.swoof, "display")` → `globals.swoof.display`. Clip fields stay lookups. */
+function rewritePackageMembers(src) {
+  const member = /_member\((globals\.(?:swoof|mx)(?:\.[A-Za-z_$][\w$]*)*), "([A-Za-z_$][\w$]*)"\)/g;
+  let out = src;
+  for (let i = 0; i < 8; i++) {
+    const next = out.replace(member, '$1.$2');
+    if (next === out) return out;
+    out = next;
   }
   return out;
 }

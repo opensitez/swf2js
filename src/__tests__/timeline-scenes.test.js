@@ -107,7 +107,7 @@ describe('root timeline scenes', () => {
   });
 
   it('steps an imported Age of War 2 unit with its own symbol data under the host clock', async () => {
-    const { doc } = await parse(readFileSync('Swf/age-of-war-2.swf'));
+    const { doc } = await parse(readFileSync('archive/Swf/age-of-war-2.swf'));
     const payload = doc.tags.find(tag => tag.code === TAG.DefineBinaryData && (tag.data[0] | (tag.data[1] << 8)) === 80);
     const { doc: units, diagnostics } = await parse(payload.data.subarray(6));
     const unit = units.tags.find(tag => tag.code === TAG.DefineSprite && (tag.data[0] | (tag.data[1] << 8)) === 133);
@@ -226,7 +226,7 @@ describe('root timeline scenes', () => {
   });
 
   it('resolves the original Knightmare Tower scene by its UTF-8 name', async () => {
-    const { doc } = await parse(readFileSync('Swf/knightmare-tower.swf'));
+    const { doc } = await parse(readFileSync('archive/Swf/knightmare-tower.swf'));
     const tags = doc.tags.filter(raw => raw.code === TAG.DefineSceneAndFrameLabelData || raw.code === TAG.ShowFrame)
       .map(raw => decodeTag(raw, doc));
     const { frames, scenes } = buildDisplayList(tags, new SymbolTable());
@@ -235,7 +235,7 @@ describe('root timeline scenes', () => {
   });
 
   it('exposes typed root and nested frame labels before authored scripts read them', async () => {
-    const { doc, diagnostics } = await parse(readFileSync('Swf/knightmare-tower.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/Swf/knightmare-tower.swf'));
     const raw = doc.tags.find(raw => raw.code === TAG.DefineSprite && (raw.data[0] | (raw.data[1] << 8)) === 46);
     const symbols = new SymbolTable();
     symbols.set(46, decodeTag(raw, doc, diagnostics));
@@ -252,6 +252,7 @@ describe('root timeline scenes', () => {
       CreditsFixture.__swoofQualifiedName = 'CreditsFixture';
       main.credits = new CreditsFixture();
       main.frameLabelType = __swoof_swflib.packages.display.FrameLabel;
+      main.sceneType = __swoof_swflib.packages.display.Scene;
     `);
     const pairs = labels => Array.from(labels, label => [label.name, label.frame]);
     const typed = labels => labels.every(label => label instanceof main.frameLabelType);
@@ -264,10 +265,82 @@ describe('root timeline scenes', () => {
     timeline.enter();
     expect(pairs(main.currentLabels)).toEqual([['intro', 1], ['opening', 1]]);
     expect(typed(main.currentLabels)).toBe(true);
+    expect(main.currentScene).toBeInstanceOf(main.sceneType);
+    expect(main.currentScene.labels).toBe(main.currentLabels);
+    expect(main.currentScene.numFrames).toBe(main.totalFrames);
+    expect(() => { main.currentLabels = []; }).toThrow(/#1074/);
+    expect(() => { main.scenes = []; }).toThrow(/#1074/);
+    expect(() => { main.currentScene = null; }).toThrow(/#1074/);
+  });
+
+  it('publishes scene state to a document subclass through the MovieClip getters', () => {
+    const { timeline, main } = makeTimeline(frames, {}, `
+      class MainTimeline extends MovieClip {}
+      var documentMain = new MainTimeline();
+      documentMain._swoofHostTimeline = true;
+      documentMain.root = documentMain;
+      main = documentMain;
+      window.__swoof.main = documentMain;
+      __swoof_swflib.stage.addChild(documentMain);
+    `);
+    expect(() => timeline.enter()).not.toThrow();
+    expect(main.scenes.map(scene => scene.name)).toEqual(['Intro', 'Game']);
+    expect(main.currentScene.name).toBe('Intro');
+    expect(main.currentLabels).toBe(main.currentScene.labels);
+    expect(Object.prototype.hasOwnProperty.call(main, 'scenes')).toBe(false);
+  });
+
+  it('plays linked sprite StartSound cues on an explicit offstage seek', () => {
+    const characters = {
+      7: {
+        type: 'sprite',
+        frames: [
+          { places: [] },
+          { places: [], sounds: [{ soundId: 11, soundInfo: { loopCount: 1 } }] },
+        ],
+      },
+    };
+    const engine = generateTimelineEngine({ frames: [{ places: [] }], characters }, {
+      frameRate: 24, frameCount: 1, stageW: 320, stageH: 240, backgroundColor: '#000',
+    });
+    const sandbox = {
+      console: { warn() {} },
+      requestAnimationFrame: () => 1,
+      loaded: {},
+      FRAME_RATE: 24,
+    };
+    sandbox.window = sandbox;
+    const { clip, cues } = runInNewContext(`
+      ${SWFLIB_SOURCE}
+      var cues = [];
+      __swoof_swflib.playSound = function (id, loops, info) {
+        cues.push([id, loops, info && info.loopCount]);
+        return {};
+      };
+      ${engine}
+      var SYMBOL_CLASSES = [{ id: 7, name: 'SoundFixture' }];
+      class SoundFixture extends MovieClip {
+        constructor() {
+          super();
+          bindAs3SymbolInstance(this);
+        }
+      }
+      SoundFixture.__swoofQualifiedName = 'SoundFixture';
+      var holder = new Sprite();
+      var clip = holder.addChild(new SoundFixture());
+      timeline.render = function () {};
+      timeline.enter();
+      ({ clip, cues });
+    `, sandbox);
+    expect(clip.stage).toBeNull();
+    expect(cues).toEqual([]);
+    clip.gotoAndStop(2);
+    expect(clip.currentFrame).toBe(2);
+    expect(cues).toEqual([[11, 1, 1]]);
   });
 
   it('constructs original Strike Force Heroes settings controls before an offstage frame script', async () => {
-    const { doc, diagnostics } = await parse(readFileSync('Swf/strike-force-heroes-1.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/Swf/strike-force-heroes-1.swf'));
     const raw = doc.tags.find(tag => tag.code === TAG.DefineSprite && (tag.data[0] | (tag.data[1] << 8)) === 1132);
     const symbols = new SymbolTable();
     symbols.set(1132, decodeTag(raw, doc, diagnostics));
@@ -289,6 +362,7 @@ describe('root timeline scenes', () => {
         main.visits.push(['frameConstructed', this.currentFrame, event.target === this]);
         if (this.rd_qualH) this.rd_qualH.groupName = 'qualGroup';
       });
+      main.settings.addEventListener(Event.EXIT_FRAME, () => main.visits.push(['exitFrame']));
       main.settings.addFrameScript(39, function () {
         main.visits.push(['script', this.currentFrame, this.rd_qualH.groupName]);
       });
@@ -298,16 +372,24 @@ describe('root timeline scenes', () => {
     main.settings.gotoAndStop(40);
     expect(main.settings.rd_qualH.parent).toBe(main.settings);
     expect(main.visits).toEqual([['frameConstructed', 40, true], ['script', 40, 'qualGroup']]);
-    main.settings.gotoAndStop(40);
-    timeline.tick(true);
     expect(main.visits).toHaveLength(2);
+    timeline.tick(true);
+    expect(main.settings.stage).toBeNull();
+    expect(main.visits.filter(visit => visit[0] === 'frameConstructed')).toEqual([
+      ['frameConstructed', 40, true], ['frameConstructed', 40, true],
+    ]);
+    expect(main.visits.filter(visit => visit[0] === 'exitFrame')).toEqual([['exitFrame']]);
+    expect(main.visits.some(visit => visit[0] === 'capture')).toBe(false);
     main.addChild(main.menu);
     timeline.tick(true);
-    expect(main.visits.filter(visit => visit[0] === 'frameConstructed')).toHaveLength(2);
+    expect(main.settings.stage).toBe(main.stage);
+    expect(main.visits.filter(visit => visit[0] === 'frameConstructed')).toHaveLength(3);
+    expect(main.visits.filter(visit => visit[0] === 'exitFrame')).toHaveLength(2);
+    expect(main.visits.filter(visit => visit[0] === 'script')).toHaveLength(1);
   });
 
   it('seeks to the original UTF-8 frame label in Grow Tower sprite 1382', async () => {
-    const { doc, diagnostics } = await parse(readFileSync('Swf/grow-tower.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/Swf/grow-tower.swf'));
     const raw = doc.tags.find(raw => raw.code === TAG.DefineSprite && (raw.data[0] | (raw.data[1] << 8)) === 1382);
     const symbols = new SymbolTable();
     symbols.set(1382, decodeTag(raw, doc, diagnostics));
@@ -337,7 +419,7 @@ describe('root timeline scenes', () => {
   });
 
   it('honors both authored labels when the Rubiks Cube controller positions its pieces', async () => {
-    const { doc, diagnostics } = await parse(readFileSync('flasharchive/Rubiks Cube.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/flasharchive/Rubiks Cube.swf'));
     const symbols = new SymbolTable();
     for (const raw of doc.tags) {
       const id = raw.data[0] | (raw.data[1] << 8);
@@ -368,7 +450,7 @@ describe('root timeline scenes', () => {
   });
 
   it('keeps repeated anonymous Blocks placements and their named children independent', async () => {
-    const { doc, diagnostics } = await parse(readFileSync('Swf/blocks.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/Swf/blocks.swf'));
     const symbols = new SymbolTable();
     for (const raw of doc.tags) {
       const id = raw.data[0] | (raw.data[1] << 8);
@@ -414,7 +496,7 @@ describe('root timeline scenes', () => {
   });
 
   it('paints new visual-only Raze 3 sprite placements from their own first frame', async () => {
-    const { doc, diagnostics } = await parse(readFileSync('Swf/raze-3.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/Swf/raze-3.swf'));
     const symbols = new SymbolTable();
     for (const raw of doc.tags) {
       const id = raw.data[0] | (raw.data[1] << 8);
@@ -577,6 +659,186 @@ describe('root timeline scenes', () => {
     expect(added).toEqual([[inserted, 2]]);
   });
 
+  it('indexes unnamed sprites nested inside an unnamed sprite', () => {
+    const { timeline, main } = makeTimeline(
+      [{ places: [{ depth: 1, characterId: 7, name: 'holder' }] }],
+      {
+        7: { type: 'sprite', frames: [{ places: [{ depth: 1, characterId: 8 }] }] },
+        8: { type: 'sprite', frames: [{ places: [{ depth: 1, characterId: 9 }] }] },
+        9: { type: 'sprite', frames: [{}] },
+      },
+    );
+    timeline.enter();
+    const added = [];
+    const holder = main.holder;
+    holder.addEventListener('added', event => added.push(event.target));
+    expect(holder.numChildren).toBe(1);
+    const wrapper = holder.getChildAt(0);
+    expect(wrapper._swoofCharacterId).toBe(8);
+    wrapper.addEventListener('added', event => added.push(event.target));
+    expect(wrapper.numChildren).toBe(1);
+    expect(wrapper.getChildAt(0)._swoofCharacterId).toBe(9);
+    expect(added).toEqual([]);
+  });
+
+  it('indexes unnamed shape and bitmap leaves between authored sprites', () => {
+    const shape = { type: 'shape', bounds: { x: 0, y: 0, w: 10, h: 10 }, draws: [{
+      fill: { type: 'solid', color: 0xff0000 },
+      path: [['M', 0, 0], ['L', 10, 0], ['L', 10, 10], ['Z']],
+    }] };
+    const bitmap = { type: 'bitmap', width: 2, height: 2 };
+    const sprite = { type: 'sprite', frames: [{}] };
+    const { timeline, main } = makeTimeline(
+      [{ places: [
+        { depth: 1, characterId: 8, name: 'before' },
+        { depth: 2, characterId: 9 },
+        { depth: 3, characterId: 10 },
+        { depth: 4, characterId: 8, name: 'after' },
+      ] }],
+      { 8: sprite, 9: shape, 10: bitmap },
+    );
+    timeline.enter();
+    const added = [];
+    main.addEventListener('added', event => added.push(event.target));
+    expect(main.numChildren).toBe(4);
+    const graphic = main.getChildAt(1);
+    const image = main.getChildAt(2);
+    expect(graphic.constructor.name).toBe('Shape');
+    expect(graphic.graphics._cmds.map(command => command.op)).toEqual(['fill', 'M', 'L', 'L', 'Z', 'endFill']);
+    expect(image.constructor.name).toBe('Bitmap');
+    expect(image.bitmapData.width).toBe(2);
+    expect(image.bitmapData.height).toBe(2);
+    expect([main.getChildAt(0), main.getChildAt(3)]).toEqual([main.before, main.after]);
+    expect(added).toEqual([]);
+    expect(main.removeChildAt(1)).toBe(graphic);
+    expect(graphic.parent).toBeNull();
+    expect(main.getChildAt(1)).toBe(image);
+  });
+
+  it('copies gradient, bitmap, and morph fills onto indexed shape wrappers', () => {
+    const path = [['M', 0, 0], ['L', 10, 0], ['L', 10, 10], ['Z']];
+    const endPath = [['M', 0, 0], ['L', 20, 0], ['L', 20, 10], ['Z']];
+    const matrix = { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
+    const { timeline, main } = makeTimeline(
+      [{ places: [{ depth: 1, characterId: 8, name: 'holder' }] }],
+      {
+        8: { type: 'sprite', frames: [
+          { places: [
+            { depth: 1, characterId: 9 },
+            { depth: 2, characterId: 11 },
+            { depth: 3, characterId: 12, ratio: 0 },
+          ] },
+          { places: [{ depth: 3, move: true, ratio: 65535 }] },
+        ] },
+        9: { type: 'shape', draws: [{ path, fill: {
+          type: 'linear', spreadMode: 2, interpolationMode: 1, matrix,
+          stops: [{ ratio: 0, color: '#ff0000' }, { ratio: 255, color: '#0000ff' }],
+        } }] },
+        10: { type: 'bitmap', width: 4, height: 4 },
+        11: { type: 'shape', draws: [{ path, fill: {
+          type: 'bitmap', bitmapId: 10, repeat: false, smoothed: true, matrix,
+        } }] },
+        12: { type: 'shape', morph: {
+          startDraws: [{ path, fill: { type: 'solid', color: 0xff0000 } }],
+          endDraws: [{ path: endPath, fill: { type: 'solid', color: 0x0000ff } }],
+        } },
+      },
+    );
+    timeline.enter();
+    const holder = main.holder;
+    expect(holder.numChildren).toBe(3);
+    const gradient = holder.getChildAt(0).graphics._cmds[0].fill;
+    const bitmap = holder.getChildAt(1).graphics._cmds[0].fill;
+    const morph = holder.getChildAt(2);
+    expect(gradient.gradientType).toBe('linear');
+    expect(gradient.colors).toEqual([0xff0000, 0x0000ff]);
+    expect(gradient.spreadMethod).toBe('repeat');
+    expect(gradient.interpolationMethod).toBe('linearRGB');
+    expect(bitmap.bitmap.width).toBe(4);
+    expect(bitmap.repeat).toBe(false);
+    expect(bitmap.smooth).toBe(true);
+    expect(morph.graphics._cmds.find(command => command.op === 'L').x).toBe(10);
+    holder.gotoAndStop(2);
+    expect(holder.getChildAt(2)).toBe(morph);
+    expect(morph.graphics._cmds.find(command => command.op === 'L').x).toBe(20);
+  });
+
+  it('keeps a gradient stroke and an unsized bitmap fill on indexed shape wrappers', () => {
+    const path = [['M', 0, 0], ['L', 8, 0], ['L', 8, 8], ['Z']];
+    const { timeline, main } = makeTimeline(
+      [{ places: [{ depth: 1, characterId: 8, name: 'holder' }] }],
+      {
+        8: { type: 'sprite', frames: [{ places: [
+          { depth: 1, characterId: 9 },
+          { depth: 2, characterId: 11 },
+        ] }] },
+        9: { type: 'shape', draws: [{ path, stroke: { width: 2, fill: {
+          type: 'linear',
+          stops: [{ ratio: 0, color: '#00ff00' }, { ratio: 255, color: '#000000' }],
+        } } }] },
+        10: { type: 'bitmap' },
+        11: { type: 'shape', draws: [{ path, fill: {
+          type: 'bitmap', bitmapId: 10, repeat: true, smoothed: false,
+        } }] },
+      },
+    );
+    timeline.enter();
+    const holder = main.holder;
+    const stroke = holder.getChildAt(0).graphics._cmds.find(command => command.op === 'lineStyle').line.fill;
+    const bitmap = holder.getChildAt(1).graphics._cmds[0].fill;
+    expect(stroke.gradientType).toBe('linear');
+    expect(stroke.colors).toEqual([0x00ff00, 0x000000]);
+    expect(bitmap.bitmapId).toBe(10);
+    expect(bitmap.bitmap).toBeNull();
+    expect(bitmap.repeat).toBe(true);
+    expect(holder.getChildAt(1).graphics._cmds.map(command => command.op)).toContain('M');
+  });
+
+  it('includes an unnamed shape in point queries and target bounds before an index read', () => {
+    const path = [['M', 0, 0], ['L', 10, 0], ['L', 10, 10], ['Z']];
+    const characters = { 9: { type: 'shape', bounds: { x: 0, y: 0, w: 10, h: 10 }, draws: [{
+      path, fill: { type: 'solid', color: 0xff0000 },
+    }] } };
+    const places = [{ places: [{ depth: 1, characterId: 9 }] }];
+    const queried = makeTimeline(places, characters);
+    queried.timeline.enter();
+    const added = [];
+    queried.main.addEventListener('added', event => added.push(event.target));
+    expect(queried.main.hitTestPoint(5, 5, true)).toBe(true);
+    const found = queried.main.getObjectsUnderPoint({ x: 5, y: 5 });
+    expect(found.map(child => child.constructor.name)).toEqual(['Shape']);
+    expect(queried.main.getObjectsUnderPoint({ x: 40, y: 40 })).toEqual([]);
+    const measured = makeTimeline(places, characters);
+    measured.timeline.enter();
+    const bounds = measured.main.getBounds(measured.main.stage);
+    expect(bounds.width).toBe(10);
+    expect(bounds.height).toBe(10);
+    expect(added).toEqual([]);
+  });
+
+  it('inserts an explicit index between unnamed shape leaves', () => {
+    const path = [['M', 0, 0], ['L', 4, 0], ['L', 4, 4], ['Z']];
+    const shape = color => ({ type: 'shape', bounds: { x: 0, y: 0, w: 4, h: 4 }, draws: [{
+      path, fill: { type: 'solid', color },
+    }] });
+    const { timeline, main } = makeTimeline(
+      [{ places: [
+        { depth: 1, characterId: 9 },
+        { depth: 2, characterId: 10 },
+      ] }],
+      { 9: shape(0xff0000), 10: shape(0x00ff00) },
+    );
+    timeline.enter();
+    const inserted = new main.constructor();
+    const added = [];
+    main.addEventListener('added', event => added.push([event.target, main.getChildIndex(event.target)]));
+    expect(main.addChildAt(inserted, 1)).toBe(inserted);
+    expect(main.getChildAt(0)._swoofCharacterId).toBe(9);
+    expect(main.getChildAt(1)).toBe(inserted);
+    expect(main.getChildAt(2)._swoofCharacterId).toBe(10);
+    expect(added).toEqual([[inserted, 1]]);
+  });
+
   it('keeps repeated root placements separate and rebinds their alias on removal', () => {
     const { timeline, main } = makeTimeline([
       { places: [
@@ -611,7 +873,7 @@ describe('root timeline scenes', () => {
   });
 
   it('rebinds retained gun-menu children after the original higher copies are removed', async () => {
-    const { doc, diagnostics } = await parse(readFileSync('Swf/strike-force-heroes-2.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/Swf/strike-force-heroes-2.swf'));
     const symbols = new SymbolTable();
     for (const raw of doc.tags) {
       const id = raw.data[0] | (raw.data[1] << 8);
@@ -687,6 +949,249 @@ describe('root timeline scenes', () => {
     expect(timeline.frame).toBe(3);
     expect(timeline.playing).toBe(false);
     expect(visits).toEqual([true, false]);
+  });
+
+  it('stops a sprite on its first frame when that sprite changes scene', () => {
+    const characters = { 7: { type: 'sprite', frames: [{}, { label: 'later' }, {}] } };
+    const { main, timeline } = makeTimeline(
+      [{ places: [{ depth: 1, characterId: 7, name: 'unit' }] }],
+      characters,
+      `
+      var SYMBOL_CLASSES = [{ id: 7, name: 'UnitFixture' }];
+      class UnitFixture extends MovieClip {
+        constructor() { super(); bindAs3SymbolInstance(this); }
+      }
+      UnitFixture.__swoofQualifiedName = 'UnitFixture';
+      `,
+    );
+    timeline.enter();
+    const unit = main.unit;
+    unit.gotoAndPlay(3);
+    expect(unit.currentFrame).toBe(3);
+    expect(unit._playing).toBe(true);
+    unit.nextScene();
+    expect(unit.currentFrame).toBe(1);
+    expect(unit._playing).toBe(false);
+    unit.gotoAndPlay(2);
+    unit.prevScene();
+    expect(unit.currentFrame).toBe(1);
+    expect(unit._playing).toBe(false);
+  });
+
+  it('constructs an on-stage sprite frame before its script without repeating that event in the same pulse', () => {
+    const characters = { 7: { type: 'sprite', frames: [{}, {}, {}] } };
+    const { main, timeline } = makeTimeline(
+      [{ places: [{ depth: 1, characterId: 7, name: 'unit' }] }],
+      characters,
+      `
+      var SYMBOL_CLASSES = [{ id: 7, name: 'UnitFixture' }];
+      class UnitFixture extends MovieClip {
+        constructor() { super(); bindAs3SymbolInstance(this); }
+      }
+      UnitFixture.__swoofQualifiedName = 'UnitFixture';
+      `,
+    );
+    timeline.enter();
+    const unit = main.unit;
+    const visits = [];
+    unit.addEventListener('frameConstructed', () => visits.push('constructed'));
+    unit.addEventListener('exitFrame', () => visits.push('exit'));
+    unit.addFrameScript(1, () => visits.push(['script', unit.currentFrame]));
+    unit.addFrameScript(2, () => visits.push(['script', unit.currentFrame]));
+    unit.gotoAndStop(2);
+    expect(visits).toEqual(['constructed', ['script', 2]]);
+    visits.length = 0;
+    unit.play();
+    timeline.tick(true);
+    expect(visits).toEqual(['constructed', ['script', 3], 'exit']);
+  });
+
+  it('replaces sprite children one depth at a time before the frame script', () => {
+    const characters = {
+      7: { type: 'sprite', frames: [
+        { places: [
+          { depth: 1, characterId: 8, name: 'low' },
+          { depth: 3, characterId: 8, name: 'high' },
+        ] },
+        { removes: [3], places: [
+          { depth: 1, characterId: 9, name: 'next' },
+          { depth: 4, characterId: 9, name: 'later' },
+        ] },
+      ] },
+      8: { type: 'sprite', frames: [{}] },
+      9: { type: 'sprite', frames: [{}] },
+    };
+    const { main, timeline } = makeTimeline(
+      [{ places: [{ depth: 1, characterId: 7, name: 'unit' }] }],
+      characters,
+      `
+      var SYMBOL_CLASSES = [
+        { id: 7, name: 'UnitFixture' },
+        { id: 8, name: 'OldPiece' },
+        { id: 9, name: 'NewPiece' },
+      ];
+      main.order = [];
+      class OldPiece extends MovieClip {
+        constructor() {
+          super();
+          bindAs3SymbolInstance(this);
+          this.addEventListener('removedFromStage', () => main.order.push(['removedFromStage', this.name]));
+        }
+      }
+      class NewPiece extends MovieClip {
+        constructor() {
+          super();
+          bindAs3SymbolInstance(this);
+          this.addEventListener('addedToStage', () => main.order.push(['addedToStage', this.name]));
+          this.addFrameScript(0, () => main.order.push(['child', this.name]));
+        }
+      }
+      class UnitFixture extends MovieClip {
+        constructor() { super(); bindAs3SymbolInstance(this); }
+      }
+      OldPiece.__swoofQualifiedName = 'OldPiece';
+      NewPiece.__swoofQualifiedName = 'NewPiece';
+      UnitFixture.__swoofQualifiedName = 'UnitFixture';
+      function resolveLinkedClass(name) {
+        if (name === 'OldPiece') return OldPiece;
+        if (name === 'NewPiece') return NewPiece;
+        if (name === 'UnitFixture') return UnitFixture;
+      }
+      `,
+    );
+    timeline.enter();
+    const unit = main.unit;
+    main.order.length = 0;
+    unit.addEventListener('removed', event => {
+      if (event.target !== unit) main.order.push(['removed', event.target.name]);
+    });
+    unit.addEventListener('added', event => {
+      if (event.target !== unit) main.order.push(['added', event.target.name]);
+    });
+    unit.addFrameScript(1, function () {
+      main.order.push(['script', this.getChildByName('low'), this.getChildByName('next').name, this.getChildByName('later').name]);
+    });
+    unit.gotoAndStop(2);
+    expect(main.order).toEqual([
+      ['removed', 'low'], ['removedFromStage', 'low'],
+      ['added', 'next'], ['addedToStage', 'next'],
+      ['removed', 'high'], ['removedFromStage', 'high'],
+      ['added', 'later'], ['addedToStage', 'later'],
+      ['script', null, 'next', 'later'],
+      ['child', 'next'], ['child', 'later'],
+    ]);
+  });
+
+  it('runs a root frame script before the scripts of sprites placed on that frame', () => {
+    const characters = { 7: { type: 'sprite', frames: [{}] } };
+    const { main, timeline } = makeTimeline(
+      [{ places: [{ depth: 1, characterId: 7, name: 'unit' }] }],
+      characters,
+      `
+      var SYMBOL_CLASSES = [{ id: 7, name: 'UnitFixture' }];
+      main.order = [];
+      class UnitFixture extends MovieClip {
+        constructor() {
+          super();
+          bindAs3SymbolInstance(this);
+          this.ready = false;
+          this.addFrameScript(0, function () {
+            this.ready = true;
+            main.order.push('child');
+          });
+        }
+      }
+      UnitFixture.__swoofQualifiedName = 'UnitFixture';
+      function resolveLinkedClass(name) {
+        if (name === 'UnitFixture') return UnitFixture;
+      }
+      main.addFrameScript(0, function () {
+        main.order.push(['root', this.unit.ready]);
+      });
+      `,
+    );
+    timeline.enter();
+    expect(main.order).toEqual([['root', false], 'child']);
+    expect(main.unit.ready).toBe(true);
+  });
+
+  it('broadcasts frameConstructed through a sprite and its children before either frame script', () => {
+    const characters = {
+      7: { type: 'sprite', frames: [{}, { places: [{ depth: 1, characterId: 8, name: 'nested' }] }] },
+      8: { type: 'sprite', frames: [{}] },
+    };
+    const { main, timeline } = makeTimeline(
+      [{ places: [{ depth: 1, characterId: 7, name: 'unit' }] }],
+      characters,
+      `
+      var SYMBOL_CLASSES = [{ id: 7, name: 'UnitFixture' }, { id: 8, name: 'NestedFixture' }];
+      main.order = [];
+      class NestedFixture extends MovieClip {
+        constructor() {
+          super();
+          bindAs3SymbolInstance(this);
+          this.addEventListener('frameConstructed', () => main.order.push('child-constructed'));
+          this.addFrameScript(0, () => main.order.push('child-script'));
+        }
+      }
+      class UnitFixture extends MovieClip {
+        constructor() { super(); bindAs3SymbolInstance(this); }
+      }
+      NestedFixture.__swoofQualifiedName = 'NestedFixture';
+      UnitFixture.__swoofQualifiedName = 'UnitFixture';
+      function resolveLinkedClass(name) {
+        if (name === 'NestedFixture') return NestedFixture;
+        if (name === 'UnitFixture') return UnitFixture;
+      }
+      `,
+    );
+    timeline.enter();
+    const unit = main.unit;
+    unit.addEventListener('frameConstructed', () => main.order.push('parent-constructed'));
+    unit.addFrameScript(1, () => main.order.push('parent-script'));
+    unit.gotoAndStop(2);
+    expect(main.order).toEqual(['parent-constructed', 'child-constructed', 'parent-script', 'child-script']);
+  });
+
+  it('lands a sprite seek on the destination frame without running the frames it skips', () => {
+    const characters = { 7: { type: 'sprite', frames: [{}, {}, {}, {}] } };
+    const { main, timeline } = makeTimeline(
+      [{ places: [{ depth: 1, characterId: 7, name: 'unit' }] }],
+      characters,
+      `
+      var SYMBOL_CLASSES = [{ id: 7, name: 'UnitFixture' }];
+      class UnitFixture extends MovieClip {
+        constructor() {
+          super();
+          bindAs3SymbolInstance(this);
+          this.visits = [];
+          this.addFrameScript(
+            0, () => this.visits.push(1),
+            1, () => this.visits.push(2),
+            2, () => this.visits.push(3),
+            3, () => this.visits.push(4),
+          );
+        }
+      }
+      UnitFixture.__swoofQualifiedName = 'UnitFixture';
+      function resolveLinkedClass(name) {
+        if (name === 'UnitFixture') return UnitFixture;
+      }
+      `,
+    );
+    timeline.enter();
+    const unit = main.unit;
+    expect(unit.visits).toEqual([1]);
+    unit.gotoAndStop(4);
+    expect(unit.visits).toEqual([1, 4]);
+    expect(unit.currentFrame).toBe(4);
+    unit.gotoAndStop(4);
+    expect(unit.visits).toEqual([1, 4]);
+    unit.gotoAndStop(2);
+    expect(unit.visits).toEqual([1, 4, 2]);
+    unit.gotoAndStop('missing');
+    expect(unit.currentFrame).toBe(2);
+    expect(unit.visits).toEqual([1, 4, 2]);
   });
 
   it('routes AS3 frame stepping and same-frame stops through the root playhead', () => {
@@ -877,7 +1382,7 @@ describe('root timeline scenes', () => {
   });
 
   it('reports the transformed dimensions of the Strike Force Heroes 3 arena box', async () => {
-    const { doc, diagnostics } = await parse(readFileSync('Swf/strike-force-heroes-3.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/Swf/strike-force-heroes-3.swf'));
     const { symbolTable } = decode(doc, diagnostics);
     const boxPlace = symbolTable.get(3128).tags
       .map(tag => decodeTag(tag, diagnostics))
@@ -1162,7 +1667,7 @@ describe('root timeline scenes', () => {
   });
 
   it('handles real root timelines without an explicit scene table as one scene', async () => {
-    const bytes = new Uint8Array(readFileSync('Swf/bubble-tanks-2.swf'));
+    const bytes = new Uint8Array(readFileSync('archive/Swf/bubble-tanks-2.swf'));
     const { doc } = await parse(bytes);
     const { tags, symbolTable } = decode(doc);
     const displayList = buildDisplayList(tags, symbolTable);

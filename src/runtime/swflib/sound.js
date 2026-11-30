@@ -4,14 +4,16 @@ import { global } from './host.js';
 import { Security } from './system.js';
 
 // ---- media / filters / ui / system ----
-export function SoundTransform(vol, pan) {
-  this._volume = vol == null ? 1 : +vol;
-  this._pan = pan == null ? 0 : +pan;
-  this._leftToLeft = 1;
-  this._leftToRight = 0;
-  this._rightToLeft = 0;
-  this._rightToRight = 1;
-  this._channels = [];
+export class SoundTransform {
+  constructor(vol, pan) {
+    this._volume = vol == null ? 1 : +vol;
+    this._pan = pan == null ? 0 : +pan;
+    this._leftToLeft = 1;
+    this._leftToRight = 0;
+    this._rightToLeft = 0;
+    this._rightToRight = 1;
+    this._channels = [];
+  }
 }
 export function soundTransformProperty(name) {
   return {
@@ -231,24 +233,24 @@ SoundMixer.computeSpectrum = function (output, fft, stretchFactor) {
   output.position = 0;
 };
 
-export function SoundChannel() {
-  EventDispatcher.call(this);
-  this._position = 0;
-  this._soundTransform = null;
-  this._audio = null;
-  this._audioContext = null;
-  this._panner = null;
-  this._sourceNode = null;
-  this._splitter = null;
-  this._merger = null;
-  this._routeGains = null;
-  this._leftAnalyser = null;
-  this._rightAnalyser = null;
-  this.soundTransform = new SoundTransform();
-}
-SoundChannel.prototype = Object.create(EventDispatcher.prototype);
-SoundChannel.prototype.constructor = SoundChannel;
-SoundChannel.prototype.stop = function () {
+export class SoundChannel extends EventDispatcher {
+  constructor() {
+    super();
+    this._position = 0;
+    this._soundTransform = null;
+    this._audio = null;
+    this._audioContext = null;
+    this._panner = null;
+    this._sourceNode = null;
+    this._splitter = null;
+    this._merger = null;
+    this._routeGains = null;
+    this._leftAnalyser = null;
+    this._rightAnalyser = null;
+    this.soundTransform = new SoundTransform();
+  }
+
+  stop() {
   this._stopped = true;
   if (this._releaseStreamEvents) this._releaseStreamEvents();
   if (this._mixerRouted) { mixerInputCount--; this._mixerRouted = false; }
@@ -285,8 +287,8 @@ SoundChannel.prototype.stop = function () {
     var index = transform._channels.indexOf(this);
     if (index >= 0) transform._channels.splice(index, 1);
   }
-};
-SoundChannel.prototype._applyTransform = function () {
+  }
+  _applyTransform() {
   var audio = this._audio, transform = this.soundTransform;
   if (!audio || !transform) return;
   applyMixerVolume(audio, transform.volume);
@@ -330,7 +332,9 @@ SoundChannel.prototype._applyTransform = function () {
     }
     if (this._panner) this._panner.pan.value = Math.max(-1, Math.min(1, +transform.pan || 0));
   } catch (_) {}
-};
+  }
+}
+
 Object.defineProperty(SoundChannel.prototype, 'soundTransform', {
   get: function () { return this._soundTransform || (this._soundTransform = new SoundTransform()); },
   set: function (value) {
@@ -362,12 +366,15 @@ Object.defineProperty(SoundChannel.prototype, 'rightPeak', { get: function () { 
 
 export function createMovieSoundScope(getHost) {
   var scope = { channels: new Set(), loads: new Set(), stopped: false };
-  function MovieSound(request, context) {
-    this._swoofSoundScope = scope;
-    this._swoofSoundHost = getHost;
-    Sound.call(this, request, context);
+  class MovieSound extends Sound {
+    constructor(request, context) {
+      // Defer load until scope/host are set (Sound.constructor loads when request != null).
+      super(undefined, undefined);
+      this._swoofSoundScope = scope;
+      this._swoofSoundHost = getHost;
+      if (request != null) this.load(request, context);
+    }
   }
-  MovieSound.prototype = Object.create(Sound.prototype, { constructor: { value: MovieSound } });
   Object.defineProperty(MovieSound, Symbol.hasInstance, { value: function (value) {
     return Function.prototype[Symbol.hasInstance].call(this === MovieSound ? Sound : this, value);
   } });
@@ -384,9 +391,11 @@ export function soundHost(sound) {
   return typeof host === 'function' ? host() : host || global.__swoof;
 }
 
-export function ID3Info() {
-  this.album = this.artist = this.comment = this.genre =
-    this.songName = this.track = this.year = null;
+export class ID3Info {
+  constructor() {
+    this.album = this.artist = this.comment = this.genre =
+      this.songName = this.track = this.year = null;
+  }
 }
 
 export function id3Latin1(bytes) {
@@ -596,46 +605,45 @@ export function decodeSoundForExtraction(bytes) {
   }
 }
 
-export function SoundLoaderContext(bufferTime, checkPolicyFile) {
-  this.bufferTime = bufferTime === undefined ? 1000 : Number(bufferTime);
-  this.checkPolicyFile = !!checkPolicyFile;
+export class SoundLoaderContext {
+  constructor(bufferTime, checkPolicyFile) {
+    this.bufferTime = bufferTime === undefined ? 1000 : Number(bufferTime);
+    this.checkPolicyFile = !!checkPolicyFile;
+  }
 }
 
-export function Sound(request, context) {
-  EventDispatcher.call(this);
-  this.length = 0;
-  this.url = null;
-  this.bytesLoaded = 0;
-  this.bytesTotal = 0;
-  this.isStreaming = false;
-  this._id = null;
-  this._channel = null;
-  this._channels = new Set();
-  this._audio = null;
-  this._id3 = null;
-  this._extractionPcm = null;
-  this._extractionPosition = 0;
-  if (request != null) this.load(request, context);
+/** Seed Sound fields onto an existing object (AS2 subclass super() cannot call ES class ctors). */
+export function installSoundInstance(sound) {
+  if (!sound || typeof sound !== 'object') return sound;
+  if (!sound._listeners) sound._listeners = Object.create(null);
+  sound.length = sound.length || 0;
+  if (sound.url === undefined) sound.url = null;
+  sound.bytesLoaded = sound.bytesLoaded || 0;
+  sound.bytesTotal = sound.bytesTotal || 0;
+  if (sound.isStreaming == null) sound.isStreaming = false;
+  if (sound._id === undefined) sound._id = null;
+  if (sound._channel === undefined) sound._channel = null;
+  if (!(sound._channels instanceof Set)) sound._channels = new Set();
+  if (sound._audio === undefined) sound._audio = null;
+  if (sound._id3 === undefined) sound._id3 = null;
+  if (sound._extractionPcm === undefined) sound._extractionPcm = null;
+  sound._extractionPosition = sound._extractionPosition || 0;
+  return sound;
 }
-Sound.prototype = Object.create(EventDispatcher.prototype);
-Sound.prototype.constructor = Sound;
-Object.defineProperties(Sound.prototype, {
-  duration: { get: function () { return this.length; } },
-  position: { get: function () { return this._channel ? this._channel.position : 0; } },
-  id3: { get: function () { return this._id3; } },
-  isBuffering: { get: function () {
-    for (var channel of this._channels) {
-      if (channel._streamBuffering) return true;
-    }
-    return false;
-  } },
-});
-Sound.prototype.setVolume = function (value) {
+
+export class Sound extends EventDispatcher {
+  constructor(request, context) {
+    super();
+    installSoundInstance(this);
+    if (request != null) this.load(request, context);
+  }
+
+  setVolume(value) {
   this._volume = Math.max(0, Math.min(100, +value || 0));
   if (this._channel) this._channel.soundTransform.volume = this._volume / 100;
-};
-Sound.prototype.getVolume = function () { return this._volume == null ? 100 : this._volume; };
-Sound.prototype.load = function (req, context) {
+  }
+  getVolume() { return this._volume == null ? 100 : this._volume; }
+  load(req, context) {
   var self = this;
   var scope = this._swoofSoundScope;
   if (scope && scope.stopped) return;
@@ -664,8 +672,8 @@ Sound.prototype.load = function (req, context) {
       self._loadAudio(url, generation);
     });
   } else this._loadAudio(url, generation);
-};
-Sound.prototype.loadCompressedDataFromByteArray = function (bytes, bytesLength) {
+  }
+  loadCompressedDataFromByteArray(bytes, bytesLength) {
   var scope = this._swoofSoundScope;
   if (scope && scope.stopped) return;
   if (!(bytes instanceof ByteArray)) throw new TypeError('Expected a ByteArray');
@@ -689,8 +697,8 @@ Sound.prototype.loadCompressedDataFromByteArray = function (bytes, bytesLength) 
   if (info && this._loadGeneration === generation) {
     this.dispatchEvent(new Event(Event.ID3));
   }
-};
-Sound.prototype.extract = function (target, length, startPosition) {
+  }
+  extract(target, length, startPosition) {
   if (!(target instanceof ByteArray)) throw new TypeError('Expected a ByteArray target');
   var pcm = this._extractionPcm;
   if (!pcm || !Number.isFinite(+length) || length <= 0) return 0;
@@ -709,8 +717,8 @@ Sound.prototype.extract = function (target, length, startPosition) {
   }
   this._extractionPosition = end;
   return count;
-};
-Sound.prototype._probeSoundBytes = function (url, generation) {
+  }
+  _probeSoundBytes(url, generation) {
   if (typeof global.fetch !== 'function' || typeof global.AbortController !== 'function') return;
   try {
     var resolved = new URL(url, global.location?.href);
@@ -743,8 +751,8 @@ Sound.prototype._probeSoundBytes = function (url, generation) {
     self._soundByteProbe = null;
     if (!self._loadingSound) self._swoofSoundScope?.loads.delete(self);
   });
-};
-Sound.prototype._finishSoundLoad = function (generation) {
+  }
+  _finishSoundLoad(generation) {
   if (this._loadGeneration !== generation || !this._loadingSound) return false;
   this._loadingSound = false;
   if (!this._soundByteProbe) this._swoofSoundScope?.loads.delete(this);
@@ -753,8 +761,8 @@ Sound.prototype._finishSoundLoad = function (generation) {
       this._audio.onloadedmetadata = this._audio.onprogress = this._audio.onsuspend = null;
   }
   return true;
-};
-Sound.prototype._cancelSoundLoad = function () {
+  }
+  _cancelSoundLoad() {
   this._loadGeneration = (this._loadGeneration || 0) + 1;
   this._loadPolicy = null;
   this._soundByteProbe?.abort();
@@ -771,14 +779,8 @@ Sound.prototype._cancelSoundLoad = function () {
     this._audio.load?.();
   } catch (_) {}
   this._audio = null;
-};
-export function soundMediaFullyBuffered(audio) {
-  var duration = audio?.duration, buffered = audio?.buffered;
-  return Number.isFinite(duration) && duration > 0 && buffered?.length === 1 &&
-    buffered.start(0) <= 0.001 && buffered.end(0) >= duration - 0.001;
-}
-
-Sound.prototype._loadAudio = function (url, generation, extractionDecode) {
+  }
+  _loadAudio(url, generation, extractionDecode) {
   var self = this;
   try {
     var audio = new Audio();
@@ -838,7 +840,7 @@ Sound.prototype._loadAudio = function (url, generation, extractionDecode) {
       self._soundByteProbe?.abort();
       var message = audio.error?.message || 'Could not load audio: ' + url;
       try { self.dispatchEvent(new IOErrorEvent(IOErrorEvent.IO_ERROR, false, false, message)); } catch (_) {}
-    };
+  }
     if (extractionDecode) {
       function settleExtraction(pcm) {
         if (!active()) return;
@@ -856,21 +858,22 @@ Sound.prototype._loadAudio = function (url, generation, extractionDecode) {
       try { self.dispatchEvent(new IOErrorEvent(IOErrorEvent.IO_ERROR, false, false, error.message)); } catch (_) {}
     }, 0);
   }
-};
+  }
 /** AS2: attachSound(id) then start(). id is library linkage / character id. */
-Sound.prototype.attachSound = function (id) {
+  attachSound(id) {
   var host = soundHost(this);
   var symbol = host?.exportAssets?.find(function (symbol) { return symbol.name === id; });
   this._id = symbol ? symbol.id : id;
   var asset = host?.assets?.find(function (asset) { return asset.id === this._id; }, this);
   if (asset?.sampleRate) this.length = asset.sampleCount / asset.sampleRate * 1000;
   else this.length = 0;
-};
-Sound.prototype.start = function (secondsOffset, loops) {
+  }
+  start(secondsOffset, loops) {
   return this.play((Number(secondsOffset) || 0) * 1000, loops);
-};
-Sound.prototype.play = function (startTime, loops, sndTransform) {
+  }
+  play(startTime, loops, sndTransform) {
   var self = this, ch = new SoundChannel();
+  installSoundInstance(this);
   var scope = this._swoofSoundScope;
   if (scope && scope.stopped) { ch.stop(); return ch; }
   if (scope) { scope.channels.add(ch); ch._swoofSoundScope = scope; }
@@ -890,8 +893,8 @@ Sound.prototype.play = function (startTime, loops, sndTransform) {
     });
   } else this._playAudio(ch, startTime, loops);
   return ch;
-};
-Sound.prototype._playAudio = function (ch, startTime, loops) {
+  }
+  _playAudio(ch, startTime, loops) {
   var id = this._id;
   var loaded = soundHost(this)?.loaded;
   var src = this._audio;
@@ -927,14 +930,52 @@ Sound.prototype._playAudio = function (ch, startTime, loops) {
       ch.stop();
       try { ch.dispatchEvent(new Event(Event.SOUND_COMPLETE)); } catch (_) {}
       if (self._channel === ch && typeof self.onSoundComplete === 'function') self.onSoundComplete();
-    };
+  }
     a.addEventListener('ended', ch._ended);
     ch._mediaError = function () { if (ch._audio === a) ch.stop(); };
     a.addEventListener('error', ch._mediaError);
     if (this._streamBufferTime == null || typeof a.readyState !== 'number') startPlayback();
     else startBufferedSound(ch, a, this._streamBufferTime, startPlayback);
   } catch (_) { ch.stop(); }
-};
+  }
+
+  stop() {
+    if (this._channel) this._channel.stop();
+    this._channel = null;
+  }
+
+  close() {
+    this._closedSound = true;
+    this._cancelSoundLoad();
+    for (var channel of this._channels) {
+      var audio = channel._audio;
+      if (channel._urlSoundPlayback && audio && !audio.paused && !audio.seeking &&
+          !channel._streamBuffering && soundMediaFullyBuffered(audio)) continue;
+      channel.stop();
+      try { audio?.removeAttribute?.('src'); audio?.load?.(); } catch (_) {}
+    }
+    if (this._channel?._stopped) this._channel = null;
+  }
+}
+
+Object.defineProperties(Sound.prototype, {
+  duration: { get: function () { return this.length; } },
+  position: { get: function () { return this._channel ? this._channel.position : 0; } },
+  id3: { get: function () { return this._id3; } },
+  isBuffering: { get: function () {
+    for (var channel of this._channels) {
+      if (channel._streamBuffering) return true;
+    }
+    return false;
+  } },
+});
+
+export function soundMediaFullyBuffered(audio) {
+  var duration = audio?.duration, buffered = audio?.buffered;
+  return Number.isFinite(duration) && duration > 0 && buffered?.length === 1 &&
+    buffered.start(0) <= 0.001 && buffered.end(0) >= duration - 0.001;
+}
+
 export function startBufferedSound(channel, audio, seconds, play) {
   var readinessEvents = ['loadeddata', 'canplay', 'canplaythrough', 'progress', 'seeked'];
   function clearReadiness() {
@@ -968,23 +1009,6 @@ export function startBufferedSound(channel, audio, seconds, play) {
   waiting();
   check();
 }
-Sound.prototype.stop = function () {
-  if (this._channel) this._channel.stop();
-  this._channel = null;
-};
-Sound.prototype.close = function () {
-  this._closedSound = true;
-  this._cancelSoundLoad();
-  for (var channel of this._channels) {
-    var audio = channel._audio;
-    if (channel._urlSoundPlayback && audio && !audio.paused && !audio.seeking &&
-        !channel._streamBuffering && soundMediaFullyBuffered(audio)) continue;
-    channel.stop();
-    try { audio?.removeAttribute?.('src'); audio?.load?.(); } catch (_) {}
-  }
-  if (this._channel?._stopped) this._channel = null;
-};
-
 
 export function createTimelineAudio(getMovie) {
   var activeTimelineSounds = Object.create(null);

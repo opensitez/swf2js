@@ -55,8 +55,8 @@ function renderedLinearGradientStops(characterId, characters, endpoints = []) {
 
 describe('shape-decoder', () => {
   it.each([
-    { filename: 'flasharchive/Tron.swf', characterId: 122, expected: [0, 179.5, 360, 179.5] },
-    { filename: 'Swf/strike-force-heroes-2.swf', characterId: 1887, expected: [1568.75, -192.2, 1568.75, -216.5] },
+    { filename: 'archive/flasharchive/Tron.swf', characterId: 122, expected: [0, 179.5, 360, 179.5] },
+    { filename: 'archive/Swf/strike-force-heroes-2.swf', characterId: 1887, expected: [1568.75, -192.2, 1568.75, -216.5] },
   ])('paints the authored linear gradient span in $filename shape $characterId', async ({ filename, characterId, expected }) => {
     const characters = await originalShapeCharacters(filename, [characterId]);
     const engine = generateTimelineEngine({
@@ -79,7 +79,7 @@ describe('shape-decoder', () => {
   });
 
   it('paints the original Plazma Burst 2 repeat gradients over their full authored extents', async () => {
-    const characters = await originalShapeCharacters('Swf/plazma-burst-2.swf', [5, 1154]);
+    const characters = await originalShapeCharacters('archive/Swf/plazma-burst-2.swf', [5, 1154]);
     const engine = generateTimelineEngine({
       frames: [{ places: [{ depth: 1, characterId: 5 }, { depth: 2, characterId: 1154 }] }],
       characters,
@@ -140,7 +140,7 @@ describe('shape-decoder', () => {
   });
 
   it('renders the original Avalanche 69 linear-RGB ramp within one channel level', async () => {
-    const characters = await originalShapeCharacters('flasharchive/Avalanche.swf', [69]);
+    const characters = await originalShapeCharacters('archive/flasharchive/Avalanche.swf', [69]);
     const stops = renderedLinearGradientStops(69, characters).map(({ ratio, color }) => {
       const [red, , , alpha] = color[0] === '#'
         ? [parseInt(color.slice(1, 3), 16), 0, 0, 1]
@@ -182,7 +182,7 @@ describe('shape-decoder', () => {
 
   it('applies the radial gradient matrix independently from Plazma Burst 2 shape 304 geometry', async () => {
     const characterId = 304;
-    const characters = await originalShapeCharacters('Swf/plazma-burst-2.swf', [characterId]);
+    const characters = await originalShapeCharacters('archive/Swf/plazma-burst-2.swf', [characterId]);
     const shape = characters[characterId];
     const gradient = shape.draws[0].fill.matrix;
     const engine = generateTimelineEngine({
@@ -233,7 +233,7 @@ describe('shape-decoder', () => {
 
   it('reflects the original Super Mario 63 focal gradient from its authored first circle', async () => {
     const characterId = 5228;
-    const characters = await originalShapeCharacters('flasharchive/Super Mario 63.swf', [characterId]);
+    const characters = await originalShapeCharacters('archive/flasharchive/Super Mario 63.swf', [characterId]);
     const shape = characters[characterId];
     const draw = shape.draws.find(draw => draw.fill?.type === 'radial' && draw.fill.spreadMode === 1);
     const { matrix, focal, stops: authoredStops } = draw.fill;
@@ -309,7 +309,7 @@ describe('shape-decoder', () => {
 
   it('decodes all age-of-war DefineShape tags into path draws', async () => {
     const diag = new DiagnosticsCollector();
-    const bytes = new Uint8Array(readFileSync('Swf/age-of-war.swf'));
+    const bytes = new Uint8Array(readFileSync('archive/Swf/age-of-war.swf'));
     const { doc } = await parse(bytes, diag);
     const { symbolTable } = decode(doc, diag);
 
@@ -334,7 +334,7 @@ describe('shape-decoder', () => {
 
   it('embeds draws on display-list shape characters', async () => {
     const diag = new DiagnosticsCollector();
-    const bytes = new Uint8Array(readFileSync('Swf/age-of-war.swf'));
+    const bytes = new Uint8Array(readFileSync('archive/Swf/age-of-war.swf'));
     const { doc } = await parse(bytes, diag);
     const { tags, symbolTable } = decode(doc, diag);
     const { characters } = buildDisplayList(tags, symbolTable, diag);
@@ -345,7 +345,7 @@ describe('shape-decoder', () => {
 
   it('decodes drawable start and end states for Plazma Burst morphs', async () => {
     const diag = new DiagnosticsCollector();
-    const bytes = new Uint8Array(readFileSync('Swf/plazma-burst-2.swf'));
+    const bytes = new Uint8Array(readFileSync('archive/Swf/plazma-burst-2.swf'));
     const { doc } = await parse(bytes, diag);
     const { tags, symbolTable } = decode(doc, diag);
     const { characters } = buildDisplayList(tags, symbolTable, diag);

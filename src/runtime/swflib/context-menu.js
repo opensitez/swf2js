@@ -4,46 +4,51 @@ import { Transform } from './transform.js';
 import { global } from './host.js';
 import { stageSingleton } from './stage.js';
 
-export function ContextMenuBuiltInItems() {
-  this.forwardAndBack = this.loop = this.play = this.print = this.quality = this.rewind = this.save = this.zoom = true;
-}
-
-export function ContextMenu() {
-  EventDispatcher.call(this);
-  this.customItems = [];
-  this.builtInItems = new ContextMenuBuiltInItems();
-}
-ContextMenu.prototype = Object.create(EventDispatcher.prototype);
-ContextMenu.prototype.constructor = ContextMenu;
-ContextMenu.isSupported = typeof document !== 'undefined';
-ContextMenu.prototype.hideBuiltInItems = function () {
-  for (var name in this.builtInItems) this.builtInItems[name] = false;
-};
-ContextMenu.prototype.clone = function () {
-  var menu = new ContextMenu();
-  Object.assign(menu.builtInItems, this.builtInItems);
-  menu.customItems = this.customItems.map(function (item) { return item && typeof item.clone === 'function' ? item.clone() : item; });
-  return menu;
-};
-
-export function ContextMenuItem(caption, separatorBefore, enabled, visible) {
-  EventDispatcher.call(this);
-  if (typeof caption === 'function' || (caption == null && typeof separatorBefore === 'string')) {
-    this.onSelect = caption;
-    this.caption = separatorBefore || '';
-    this.separatorBefore = false;
-  } else {
-    this.caption = caption == null ? '' : String(caption);
-    this.separatorBefore = !!separatorBefore;
+export class ContextMenuBuiltInItems {
+  constructor() {
+    this.forwardAndBack = this.loop = this.play = this.print = this.quality = this.rewind = this.save = this.zoom = true;
   }
-  this.enabled = enabled !== false;
-  this.visible = visible !== false;
 }
-ContextMenuItem.prototype = Object.create(EventDispatcher.prototype);
-ContextMenuItem.prototype.constructor = ContextMenuItem;
-ContextMenuItem.prototype.clone = function () {
-  return new ContextMenuItem(this.caption, this.separatorBefore, this.enabled, this.visible);
-};
+
+export class ContextMenu extends EventDispatcher {
+  constructor() {
+    super();
+    this.customItems = [];
+    this.builtInItems = new ContextMenuBuiltInItems();
+  }
+
+  hideBuiltInItems() {
+    for (var name in this.builtInItems) this.builtInItems[name] = false;
+  }
+
+  clone() {
+    var menu = new ContextMenu();
+    Object.assign(menu.builtInItems, this.builtInItems);
+    menu.customItems = this.customItems.map(function (item) { return item && typeof item.clone === 'function' ? item.clone() : item; });
+    return menu;
+  }
+}
+ContextMenu.isSupported = typeof document !== 'undefined';
+
+export class ContextMenuItem extends EventDispatcher {
+  constructor(caption, separatorBefore, enabled, visible) {
+    super();
+    if (typeof caption === 'function' || (caption == null && typeof separatorBefore === 'string')) {
+      this.onSelect = caption;
+      this.caption = separatorBefore || '';
+      this.separatorBefore = false;
+    } else {
+      this.caption = caption == null ? '' : String(caption);
+      this.separatorBefore = !!separatorBefore;
+    }
+    this.enabled = enabled !== false;
+    this.visible = visible !== false;
+  }
+
+  clone() {
+    return new ContextMenuItem(this.caption, this.separatorBefore, this.enabled, this.visible);
+  }
+}
 
 export var activeContextMenu = null;
 export function closeContextMenu(restoreFocus) {
@@ -175,58 +180,66 @@ export function openContextMenu(canvas, event, menu, owner, mouseTarget, avm1) {
 
 // AS2 Color (timeline tint) — not installed on globalThis; AVM2 games often
 // define their own `class Color extends ColorTransform`.
-export function As2Color(target) {
-  this._target = target && typeof target === 'object' ? target : null;
+export class As2Color {
+  constructor(target) {
+    this._target = target && typeof target === 'object' ? target : null;
+  }
+
+  setRGB(rgb) {
+    if (!this._target) return;
+    var transform = this._currentTransform();
+    transform.color = rgb;
+    this._applyTransform(transform);
+  }
+
+  getRGB() {
+    if (this._target) return this._currentTransform().color;
+  }
+
+  _currentTransform() {
+    var target = this._target;
+    var color = target._swoofAvm1ColorTransform || target.transform?._colorTransform || target.colorTransform;
+    return color ? copyColorTransform(color) : new ColorTransform();
+  }
+
+  _applyTransform(transform) {
+    var target = this._target;
+    target._swoofAvm1ColorTransform = transform;
+    if (!target.transform) target.transform = new Transform();
+    if (target.transform._owner !== target) target.transform.colorTransform = transform;
+    target.colorTransform = transform;
+  }
+
+  setTransform(value) {
+    if (!this._target || !value) return;
+    if (value instanceof ColorTransform) {
+      this._applyTransform(copyColorTransform(value));
+      return;
+    }
+    var transform = this._currentTransform();
+    var channels = ['red', 'green', 'blue', 'alpha'];
+    var components = ['r', 'g', 'b', 'a'];
+    for (var i = 0; i < channels.length; i++) {
+      var mult = components[i] + 'a', offset = components[i] + 'b';
+      if (Object.prototype.hasOwnProperty.call(value, mult)) {
+        transform[channels[i] + 'Multiplier'] = (+value[mult] * 256 / 100 << 16 >> 16) / 256;
+      }
+      if (Object.prototype.hasOwnProperty.call(value, offset)) {
+        transform[channels[i] + 'Offset'] = +value[offset] << 16 >> 16;
+      }
+    }
+    this._applyTransform(transform);
+  }
+
+  getTransform() {
+    if (!this._target) return undefined;
+    var color = this._currentTransform();
+    return {
+      ra: color.redMultiplier * 100, rb: color.redOffset,
+      ga: color.greenMultiplier * 100, gb: color.greenOffset,
+      ba: color.blueMultiplier * 100, bb: color.blueOffset,
+      aa: color.alphaMultiplier * 100, ab: color.alphaOffset,
+    };
+  }
 }
-As2Color.prototype.setRGB = function (rgb) {
-  if (!this._target) return;
-  var transform = this._currentTransform();
-  transform.color = rgb;
-  this._applyTransform(transform);
-};
-As2Color.prototype.getRGB = function () {
-  if (this._target) return this._currentTransform().color;
-};
-As2Color.prototype._currentTransform = function () {
-  var target = this._target;
-  var color = target._swoofAvm1ColorTransform || target.transform?._colorTransform || target.colorTransform;
-  return color ? copyColorTransform(color) : new ColorTransform();
-};
-As2Color.prototype._applyTransform = function (transform) {
-  var target = this._target;
-  target._swoofAvm1ColorTransform = transform;
-  if (!target.transform) target.transform = new Transform();
-  if (target.transform._owner !== target) target.transform.colorTransform = transform;
-  target.colorTransform = transform;
-};
-As2Color.prototype.setTransform = function (value) {
-  if (!this._target || !value) return;
-  if (value instanceof ColorTransform) {
-    this._applyTransform(copyColorTransform(value));
-    return;
-  }
-  var transform = this._currentTransform();
-  var channels = ['red', 'green', 'blue', 'alpha'];
-  var components = ['r', 'g', 'b', 'a'];
-  for (var i = 0; i < channels.length; i++) {
-    var mult = components[i] + 'a', offset = components[i] + 'b';
-    if (Object.prototype.hasOwnProperty.call(value, mult)) {
-      transform[channels[i] + 'Multiplier'] = (+value[mult] * 256 / 100 << 16 >> 16) / 256;
-    }
-    if (Object.prototype.hasOwnProperty.call(value, offset)) {
-      transform[channels[i] + 'Offset'] = +value[offset] << 16 >> 16;
-    }
-  }
-  this._applyTransform(transform);
-};
-As2Color.prototype.getTransform = function () {
-  if (!this._target) return undefined;
-  var color = this._currentTransform();
-  return {
-    ra: color.redMultiplier * 100, rb: color.redOffset,
-    ga: color.greenMultiplier * 100, gb: color.greenOffset,
-    ba: color.blueMultiplier * 100, bb: color.blueOffset,
-    aa: color.alphaMultiplier * 100, ab: color.alphaOffset,
-  };
-};
 

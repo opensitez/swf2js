@@ -3,15 +3,16 @@
  * for a transpiled SWF.
  */
 
-import { mkdirSync, writeFileSync, rmSync } from 'fs';
-import { basename, join } from 'path';
+import { cpSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'fs';
+import { basename, dirname, join } from 'path';
+import { fileURLToPath } from 'url';
 import { createHash } from 'node:crypto';
 import { encodeBitmap, encodeSound, encodeSoundStreamSegments } from './asset-encoder.js';
 import { encodeBrowserFont } from './font-encoder.js';
 import { encodeTimelineDataScript, openPackedTimeline } from './timeline-data-codec.js';
 import { companionSwfKey, embeddedSwfFactorySource } from './embedded-swf.js';
 import { AVM1_RUNTIME_BOOTSTRAP, AVM1_RUNTIME_FACTORY_SOURCE, AVM1_RUNTIME_STUB, SWFLIB_SOURCE } from '../runtime/index.js';
-import { AVM2_RUNTIME_BOOTSTRAP, AVM2_RUNTIME_STUB } from '../runtime/avm2-runtime.js';
+import { AVM2_RUNTIME_BOOTSTRAP, AVM2_RUNTIME_STUB, createAvm2Runtime } from '../runtime/avm2-runtime.js';
 import { createEmbeddedMovieRuntime } from '../runtime/embedded-movie-runtime.js';
 import { installMovieRuntime } from '../runtime/movie-runtime.js';
 import { decodeTag } from '../decoder/tag-decoder.js';
@@ -124,8 +125,9 @@ export function emit(input, swfPath, outputDir, diagnostics, opts = {}) {
   const externalBinaryData = externalTimelineData && binaryPayloads.length > 0;
 
   const title = basename(swfPath).replace(/\.swf$/i, '');
+  const swoof = opts.swoof === 'split' ? 'split' : 'file';
   const html = buildHtml({ title, stageW, stageH, backgroundColor, externalTimelineData, externalBinaryData,
-    packedTimelineData: !!timelineDataScript?.packed });
+    packedTimelineData: !!timelineDataScript?.packed, swoof });
   const bundleJs = buildBundleJs({
     stageW,
     stageH,
@@ -148,12 +150,14 @@ export function emit(input, swfPath, outputDir, diagnostics, opts = {}) {
 
   const htmlPath = join(bundleDir, 'index.html');
   const jsPath = join(bundleDir, 'bundle.js');
-  const swflibPath = join(bundleDir, 'swflib.js');
   const timelineDataPath = externalTimelineData ? join(bundleDir, 'timeline-data.js') : null;
   const binaryDataPath = externalBinaryData ? join(bundleDir, 'binary-data.js') : null;
   writeFileSync(htmlPath, html, 'utf8');
   writeFileSync(jsPath, bundleJs, 'utf8');
-  writeFileSync(swflibPath, sharedPlayerSource(), 'utf8');
+  rmSync(join(bundleDir, 'swflib.js'), { force: true });
+  const swflibPath = swoof === 'split'
+    ? writeSplitPlayer(bundleDir, { externalTimelineData, externalBinaryData, packedTimelineData: !!timelineDataScript?.packed })
+    : writeBundledPlayer(bundleDir);
   if (timelineDataPath) writeFileSync(timelineDataPath, timelineDataScript.source, 'utf8');
 
   if (binaryDataPath) {
@@ -174,15 +178,49 @@ export function emit(input, swfPath, outputDir, diagnostics, opts = {}) {
   };
 }
 
-function sharedPlayerSource() {
-  return `${SWFLIB_SOURCE}
-globalThis.__swoof_swflib.createAvm1Runtime = ${AVM1_RUNTIME_FACTORY_SOURCE};
+const playerModuleDir = join(dirname(fileURLToPath(import.meta.url)), '../runtime/swflib');
+
+function playerBindings(includeAvm2) {
+  const avm2 = includeAvm2
+    ? `globalThis.__swoof_swflib.createAvm2Runtime = ${createAvm2Runtime.toString()};\n`
+    : '';
+  return `${avm2}globalThis.__swoof_swflib.createAvm1Runtime = ${AVM1_RUNTIME_FACTORY_SOURCE};
 globalThis.__swoof_swflib.timelineHelpers = ${timelineHelpersSource()};
 globalThis.__swoof_swflib.createTimelineEngine = ${timelineEngineFactorySource()};
 globalThis.__swoof_swflib.createEmbeddedMovieRuntime = ${createEmbeddedMovieRuntime.toString()};
 globalThis.__swoof_swflib.openPackedTimeline = ${openPackedTimeline.toString()};
 (${installMovieRuntime.toString()})(globalThis.__swoof_swflib, globalThis);
 `;
+}
+
+function sharedPlayerSource() {
+  return `${SWFLIB_SOURCE}\n${playerBindings(false)}`;
+}
+
+function writeBundledPlayer(bundleDir) {
+  rmSync(join(bundleDir, 'swoof'), { recursive: true, force: true });
+  const path = join(bundleDir, 'swoof.js');
+  writeFileSync(path, sharedPlayerSource(), 'utf8');
+  return path;
+}
+
+function writeSplitPlayer(bundleDir, movie) {
+  rmSync(join(bundleDir, 'swoof.js'), { force: true });
+  const outDir = join(bundleDir, 'swoof');
+  rmSync(outDir, { recursive: true, force: true });
+  mkdirSync(outDir, { recursive: true });
+  for (const name of readdirSync(playerModuleDir)) {
+    if (!name.endsWith('.js') || name === 'assemble.js') continue;
+    cpSync(join(playerModuleDir, name), join(outDir, name));
+  }
+  const loads = [];
+  if (movie.externalBinaryData) loads.push('../binary-data.js');
+  if (movie.externalTimelineData) loads.push('../timeline-data.js');
+  if (!movie.packedTimelineData) loads.push('../bundle.js');
+  const boot = `import './builtins.js';\n${playerBindings(true)}${loads.map(path => `await import(${JSON.stringify(path)});`).join('\n')}\n`;
+  const path = join(outDir, 'boot.js');
+  writeFileSync(path, boot, 'utf8');
+  return path;
 }
 
 function bundledActionScript(actionScript) {
@@ -446,17 +484,19 @@ function writeMovieAssets(tags, symbolTable, displayList, assetsDir, assetPrefix
 }
 
 /**
- * @param {{ title: string, stageW: number, stageH: number, backgroundColor: string, includeSwflib?: boolean, externalTimelineData?: boolean, externalBinaryData?: boolean, packedTimelineData?: boolean }} opts
+ * @param {{ title: string, stageW: number, stageH: number, backgroundColor: string, swoof?: 'file'|'split', externalTimelineData?: boolean, externalBinaryData?: boolean, packedTimelineData?: boolean }} opts
  * @returns {string}
  */
 function buildHtml(opts) {
   const { title, stageW, stageH, backgroundColor,
-    externalTimelineData, externalBinaryData, packedTimelineData } = opts;
-  const scriptFiles = ['swflib.js',
-    ...(externalBinaryData ? ['binary-data.js'] : []),
-    ...(externalTimelineData ? ['timeline-data.js'] : []),
-    ...(packedTimelineData ? [] : ['bundle.js'])];
-  const scripts = scriptFiles.map(file => `  <script src="${file}"></script>`).join('\n');
+    externalTimelineData, externalBinaryData, packedTimelineData, swoof } = opts;
+  const scriptFiles = swoof === 'split'
+    ? [{ src: 'swoof/boot.js', module: true }]
+    : ['swoof.js',
+      ...(externalBinaryData ? ['binary-data.js'] : []),
+      ...(externalTimelineData ? ['timeline-data.js'] : []),
+      ...(packedTimelineData ? [] : ['bundle.js'])].map(src => ({ src, module: false }));
+  const scripts = scriptFiles.map(file => `  <script${file.module ? ' type="module"' : ''} src="${file.src}"></script>`).join('\n');
   return `<!DOCTYPE html>
 <html lang="en">
 <head>

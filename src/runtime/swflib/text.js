@@ -2,122 +2,169 @@ import { DisplayObject, DisplayObjectContainer, displayBoundsInTarget, isStageDe
 import { EventDispatcher } from './events.js';
 import { Point, Rectangle, Vector } from './geom.js';
 import { global } from './host.js';
+import { applySuper } from './inherit.js';
 import { textLineMark } from './marks.js';
 import { asUint } from './system.js';
 
-export function TextFormat(font, size, color, bold, italic, underline, url, target, align, leftMargin, rightMargin, indent, leading) {
-  this.font = font || null;
-  this.size = size == null ? null : size;
-  this.color = color == null ? null : color;
-  this.bold = bold == null ? null : !!bold;
-  this.italic = italic == null ? null : !!italic;
-  this.underline = underline == null ? null : !!underline;
-  this.url = url || null;
-  this.target = target || null;
-  this.align = align || null;
-  this.leftMargin = leftMargin == null ? null : leftMargin;
-  this.rightMargin = rightMargin == null ? null : rightMargin;
-  this.indent = indent == null ? null : indent;
-  this.leading = leading == null ? null : leading;
-  this.letterSpacing = null;
-  this.kerning = null;
-  this.tabStops = null;
-  this.bullet = null;
+/** flash.text.TextFormatAlign. Values are the strings TextFormat.align stores. */
+export class TextFormatAlign {
+  static LEFT = 'left';
+  static CENTER = 'center';
+  static RIGHT = 'right';
+  static JUSTIFY = 'justify';
+  static START = 'start';
+  static END = 'end';
 }
-TextFormat.prototype.clone = function () {
-  var t = new TextFormat(this.font, this.size, this.color, this.bold, this.italic, this.underline,
-    this.url, this.target, this.align, this.leftMargin, this.rightMargin, this.indent, this.leading);
-  t.letterSpacing = this.letterSpacing;
-  t.kerning = this.kerning;
-  return t;
-};
 
-export function StyleSheet() {
-  EventDispatcher.call(this);
-  this._styles = new Map();
-  this._revision = 0;
+const registeredFonts = [];
+
+/**
+ * flash.text.Font. Embedded font classes, such as QWOP's GS1, extend this.
+ * Glyph outlines and DefineFont4 faces stay in the movie font lookup; this is
+ * the ActionScript class those subclasses and Font.registerFont use.
+ */
+export class Font {
+  static registerFont(fontClass) {
+    if (typeof fontClass === 'function' && !registeredFonts.includes(fontClass)) registeredFonts.push(fontClass);
+  }
+
+  static enumerateFonts() {
+    return registeredFonts.map(fontClass => new fontClass());
+  }
+
+  get fontName() { return this._swoofFontName || ''; }
+  get fontStyle() { return this._swoofFontStyle || 'regular'; }
+  get fontType() { return this._swoofFontType || 'embedded'; }
+
+  hasGlyphs(text) {
+    text = String(text ?? '');
+    const glyphs = this._swoofGlyphs;
+    if (!glyphs) return true;
+    for (let i = 0; i < text.length; i++) {
+      const code = text.codePointAt(i);
+      if (!glyphs.has(code)) return false;
+      if (code > 0xffff) i++;
+    }
+    return true;
+  }
 }
-StyleSheet.prototype = Object.create(EventDispatcher.prototype);
-StyleSheet.prototype.constructor = StyleSheet;
+
+export class TextFormat {
+  constructor(font, size, color, bold, italic, underline, url, target, align, leftMargin, rightMargin, indent, leading) {
+    this.font = font || null;
+    this.size = size == null ? null : size;
+    this.color = color == null ? null : color;
+    this.bold = bold == null ? null : !!bold;
+    this.italic = italic == null ? null : !!italic;
+    this.underline = underline == null ? null : !!underline;
+    this.url = url || null;
+    this.target = target || null;
+    this.align = align || null;
+    this.leftMargin = leftMargin == null ? null : leftMargin;
+    this.rightMargin = rightMargin == null ? null : rightMargin;
+    this.indent = indent == null ? null : indent;
+    this.leading = leading == null ? null : leading;
+    this.letterSpacing = null;
+    this.kerning = null;
+    this.tabStops = null;
+    this.bullet = null;
+  }
+
+  clone() {
+    var t = new TextFormat(this.font, this.size, this.color, this.bold, this.italic, this.underline,
+      this.url, this.target, this.align, this.leftMargin, this.rightMargin, this.indent, this.leading);
+    t.letterSpacing = this.letterSpacing;
+    t.kerning = this.kerning;
+    return t;
+  }
+}
+
+export class StyleSheet extends EventDispatcher {
+  constructor() {
+    super();
+    this._styles = new Map();
+    this._revision = 0;
+  }
+
+  get styleNames() { return Array.from(this._styles.keys()); }
+
+  clear() {
+    this._styles.clear();
+    this._revision++;
+  }
+
+  getStyle(name) {
+    var style = this._styles.get(String(name));
+    return style ? { ...style } : null;
+  }
+
+  setStyle(name, style) {
+    name = String(name);
+    if (style == null) this._styles.delete(name);
+    else this._styles.set(name, { ...style });
+    this._revision++;
+  }
+
+  parseCSS(source) {
+    var css = String(source ?? '').replace(/\/\*[\s\S]*?\*\//g, '');
+    var rule = /([^{}]+)\{([^{}]*)\}/g, match;
+    while ((match = rule.exec(css))) {
+      var declarations = Object.create(null);
+      for (var part of match[2].split(';')) {
+        var property = /^\s*([a-z-]+)\s*:\s*(.*?)\s*$/i.exec(part);
+        if (property && property[2]) {
+          var name = property[1].toLowerCase().replace(/-([a-z])/g, function (_, c) { return c.toUpperCase(); });
+          declarations[name] = property[2];
+        }
+      }
+      for (var selector of match[1].split(',')) {
+        selector = selector.trim();
+        if (/^\.?[a-z_][\w-]*$/i.test(selector)) {
+          this._styles.set(selector, { ...this._styles.get(selector), ...declarations });
+        }
+      }
+    }
+    this._revision++;
+  }
+
+  transform(style) {
+    var format = new TextFormat();
+    if (!style) return format;
+    if (typeof style.fontFamily === 'string') {
+      var font = style.fontFamily.split(',')[0].trim().replace(/^(['"])(.*)\1$/, '$2');
+      var deviceFonts = { mono: '_typewriter', 'sans-serif': '_sans', serif: '_serif' };
+      format.font = Object.hasOwn(deviceFonts, font) ? deviceFonts[font] : (font || null);
+    }
+    if (typeof style.color === 'string' && /^#[0-9a-f]{6}$/i.test(style.color)) {
+      format.color = parseInt(style.color.slice(1), 16);
+    }
+    var size = parseFloat(style.fontSize);
+    if (Number.isFinite(size) && size > 0) format.size = size;
+    if (style.fontWeight === 'bold' || style.fontWeight === 'normal') format.bold = style.fontWeight === 'bold';
+    if (style.fontStyle === 'italic' || style.fontStyle === 'normal') format.italic = style.fontStyle === 'italic';
+    if (style.textDecoration === 'underline' || style.textDecoration === 'none') format.underline = style.textDecoration === 'underline';
+    if (style.kerning === 'true' || style.kerning === 'false') format.kerning = style.kerning === 'true';
+    if (['left', 'center', 'right', 'justify'].includes(style.textAlign)) format.align = style.textAlign;
+    for (var [property, key] of [['leftMargin', 'marginLeft'], ['rightMargin', 'marginRight'],
+      ['indent', 'textIndent'], ['leading', 'leading'], ['letterSpacing', 'letterSpacing']]) {
+      var value = parseFloat(style[key]);
+      if (Number.isFinite(value)) format[property] = value;
+    }
+    return format;
+  }
+}
 Object.defineProperty(StyleSheet, '__swoofQualifiedName', { value: 'flash.text.StyleSheet' });
-Object.defineProperty(StyleSheet.prototype, 'styleNames', {
-  get: function () { return Array.from(this._styles.keys()); },
-});
-StyleSheet.prototype.clear = function () {
-  this._styles.clear();
-  this._revision++;
-};
-StyleSheet.prototype.getStyle = function (name) {
-  var style = this._styles.get(String(name));
-  return style ? { ...style } : null;
-};
-StyleSheet.prototype.setStyle = function (name, style) {
-  name = String(name);
-  if (style == null) this._styles.delete(name);
-  else this._styles.set(name, { ...style });
-  this._revision++;
-};
-StyleSheet.prototype.parseCSS = function (source) {
-  var css = String(source ?? '').replace(/\/\*[\s\S]*?\*\//g, '');
-  var rule = /([^{}]+)\{([^{}]*)\}/g, match;
-  while ((match = rule.exec(css))) {
-    var declarations = Object.create(null);
-    for (var part of match[2].split(';')) {
-      var property = /^\s*([a-z-]+)\s*:\s*(.*?)\s*$/i.exec(part);
-      if (property && property[2]) {
-        var name = property[1].toLowerCase().replace(/-([a-z])/g, function (_, c) { return c.toUpperCase(); });
-        declarations[name] = property[2];
-      }
-    }
-    for (var selector of match[1].split(',')) {
-      selector = selector.trim();
-      if (/^\.?[a-z_][\w-]*$/i.test(selector)) {
-        this._styles.set(selector, { ...this._styles.get(selector), ...declarations });
-      }
-    }
-  }
-  this._revision++;
-};
-StyleSheet.prototype.transform = function (style) {
-  var format = new TextFormat();
-  if (!style) return format;
-  if (typeof style.fontFamily === 'string') {
-    var font = style.fontFamily.split(',')[0].trim().replace(/^(['"])(.*)\1$/, '$2');
-    var deviceFonts = { mono: '_typewriter', 'sans-serif': '_sans', serif: '_serif' };
-    format.font = Object.hasOwn(deviceFonts, font) ? deviceFonts[font] : (font || null);
-  }
-  if (typeof style.color === 'string' && /^#[0-9a-f]{6}$/i.test(style.color)) {
-    format.color = parseInt(style.color.slice(1), 16);
-  }
-  var size = parseFloat(style.fontSize);
-  if (Number.isFinite(size) && size > 0) format.size = size;
-  if (style.fontWeight === 'bold' || style.fontWeight === 'normal') format.bold = style.fontWeight === 'bold';
-  if (style.fontStyle === 'italic' || style.fontStyle === 'normal') format.italic = style.fontStyle === 'italic';
-  if (style.textDecoration === 'underline' || style.textDecoration === 'none') format.underline = style.textDecoration === 'underline';
-  if (style.kerning === 'true' || style.kerning === 'false') format.kerning = style.kerning === 'true';
-  if (['left', 'center', 'right', 'justify'].includes(style.textAlign)) format.align = style.textAlign;
-  for (var [property, key] of [['leftMargin', 'marginLeft'], ['rightMargin', 'marginRight'],
-    ['indent', 'textIndent'], ['leading', 'leading'], ['letterSpacing', 'letterSpacing']]) {
-    var value = parseFloat(style[key]);
-    if (Number.isFinite(value)) format[property] = value;
-  }
-  return format;
-};
 
 export function textEngineEnum(name, constants) {
-  function Enum() {}
+  class Enum {}
   Object.defineProperty(Enum, 'name', { value: name, configurable: true });
-  for (var [key, value] of Object.entries(constants)) {
-    Object.defineProperty(Enum, key, { value: value, enumerable: true });
+  for (const [key, value] of Object.entries(constants)) {
+    Object.defineProperty(Enum, key, { value, enumerable: true, writable: false, configurable: false });
   }
   return Enum;
 }
 
 export var textEngine = {
-  FontDescription: FontDescription, ElementFormat: ElementFormat,
-  ContentElement: ContentElement, TextElement: TextElement, GroupElement: GroupElement, GraphicElement: GraphicElement,
-  TextBlock: TextBlock, TextLine: TextLine, TabStop: TabStop,
-  TextJustifier: TextJustifier, SpaceJustifier: SpaceJustifier, EastAsianJustifier: EastAsianJustifier,
   LineJustification: textEngineEnum('LineJustification', { UNJUSTIFIED: 'unjustified', ALL_BUT_LAST: 'allButLast',
     ALL_BUT_MANDATORY_BREAK: 'allButMandatoryBreak', ALL_INCLUDING_LAST: 'allIncludingLast' }),
   JustificationStyle: textEngineEnum('JustificationStyle', { PUSH_IN_KINSOKU: 'pushInKinsoku',
@@ -229,18 +276,31 @@ export function defineTextEngineValue(Type, state, fields) {
       },
     });
   }
-  Type.prototype.clone = function () {
-    var values = state.get(this);
-    return new Type(...fields.map(function ([name]) { return values[name]; }));
-  };
 }
 
-export function FontDescription() { initializeTextEngineValue(this, fontDescriptionState, fontDescriptionFields, arguments); }
-export function ElementFormat() {
-  var values = initializeTextEngineValue(this, elementFormatState, elementFormatFields, arguments);
-  fontDescriptionState.get(values.fontDescription).locked = true;
+export class FontDescription {
+  constructor(...args) {
+    initializeTextEngineValue(this, fontDescriptionState, fontDescriptionFields, args);
+  }
+
+  clone() {
+    var values = fontDescriptionState.get(this);
+    return new FontDescription(...fontDescriptionFields.map(function ([name]) { return values[name]; }));
+  }
 }
 defineTextEngineValue(FontDescription, fontDescriptionState, fontDescriptionFields);
+
+export class ElementFormat {
+  constructor(...args) {
+    var values = initializeTextEngineValue(this, elementFormatState, elementFormatFields, args);
+    fontDescriptionState.get(values.fontDescription).locked = true;
+  }
+
+  clone() {
+    var values = elementFormatState.get(this);
+    return new ElementFormat(...elementFormatFields.map(function ([name]) { return values[name]; }));
+  }
+}
 defineTextEngineValue(ElementFormat, elementFormatState, elementFormatFields);
 
 export function createMovieFontLookup(assets, loaded) {
@@ -276,25 +336,76 @@ export function createMovieFontLookup(assets, loaded) {
 }
 
 export var noMovieFonts = createMovieFontLookup([]);
-Object.defineProperty(FontDescription, 'isFontCompatible', { value: function (name, weight, posture) {
-  var lookup = global.__swoof?.fontLookup || noMovieFonts;
-  return lookup.isFontCompatible(name, weight, posture);
-} });
 
 export var contentElementState = new WeakMap();
 export var normalizeContentRotation = enumValue(textEngine.TextRotation);
 
-export function ContentElement(elementFormat, eventMirror, textRotation = 'rotate0') {
-  if (new.target === ContentElement) throw textEngineError('ArgumentError', 'ContentElement is abstract');
-  contentElementState.set(this, {
-    group: null, textBlock: null, format: null, mirror: null, rotation: 'rotate0', text: null, children: null,
-  });
-  this.userData = null;
-  this.textRotation = textRotation;
-  this.eventMirror = eventMirror;
-  this.elementFormat = elementFormat;
+export class ContentElement {
+  constructor(elementFormat, eventMirror, textRotation = 'rotate0') {
+    if (new.target === ContentElement) throw textEngineError('ArgumentError', 'ContentElement is abstract');
+    contentElementState.set(this, {
+      group: null, textBlock: null, format: null, mirror: null, rotation: 'rotate0', text: null, children: null,
+    });
+    this.userData = null;
+    this.textRotation = textRotation;
+    this.eventMirror = eventMirror;
+    this.elementFormat = elementFormat;
+  }
+
+  get elementFormat() { return contentElementState.get(this).format; }
+  set elementFormat(format) {
+    validateContentFormat(format);
+    if (format != null) elementFormatState.get(format).locked = true;
+    contentElementState.get(this).format = format ?? null;
+    invalidateContentLines(this);
+  }
+
+  get eventMirror() { return contentElementState.get(this).mirror; }
+  set eventMirror(mirror) {
+    if (mirror != null && !(mirror instanceof EventDispatcher)) throw new TypeError('ContentElement.eventMirror must be an EventDispatcher');
+    contentElementState.get(this).mirror = mirror ?? null;
+    invalidateContentLines(this);
+  }
+
+  get groupElement() { return contentElementState.get(this).group; }
+  get rawText() { return contentText(this, true); }
+  get text() { return contentText(this, false); }
+
+  get textBlock() {
+    var state = contentElementState.get(this);
+    while (state.group) state = contentElementState.get(state.group);
+    return state.textBlock;
+  }
+
+  get textBlockBeginIndex() {
+    if (!this.textBlock) return -1;
+    var offset = 0;
+    for (var child = this, group = child.groupElement; group; child = group, group = group.groupElement) {
+      for (var sibling of contentElementState.get(group).children) {
+        if (sibling === child) break;
+        offset += contentLength(sibling);
+      }
+    }
+    return offset;
+  }
+
+  get textRotation() { return contentElementState.get(this).rotation; }
+  set textRotation(value) {
+    var rotation = normalizeContentRotation(value);
+    if (rotation === 'auto') throw textEngineError('ArgumentError', 'ContentElement does not support automatic rotation');
+    var state = contentElementState.get(this);
+    if (rotation !== 'rotate0' && (rotatedContentAncestor(state.group) || state.children?.some(rotatedContent))) {
+      throw textEngineError('ArgumentError', 'ContentElement rotations cannot be nested');
+    }
+    state.rotation = rotation;
+    invalidateContentLines(this);
+  }
 }
 Object.defineProperty(ContentElement, 'GRAPHIC_ELEMENT', { value: 0xfdef });
+Object.defineProperty(FontDescription, 'isFontCompatible', { value: function (name, weight, posture) {
+  var lookup = global.__swoof?.fontLookup || noMovieFonts;
+  return lookup.isFontCompatible(name, weight, posture);
+}, configurable: true, writable: true });
 
 export function contentText(element, includeGraphics) {
   var state = contentElementState.get(element);
@@ -326,120 +437,159 @@ export function validateContentFormat(format) {
   }
 }
 
-Object.defineProperties(ContentElement.prototype, {
-  elementFormat: {
-    get: function () { return contentElementState.get(this).format; },
-    set: function (format) {
-      validateContentFormat(format);
-      if (format != null) elementFormatState.get(format).locked = true;
-      contentElementState.get(this).format = format ?? null;
-      invalidateContentLines(this);
-    },
-  },
-  eventMirror: {
-    get: function () { return contentElementState.get(this).mirror; },
-    set: function (mirror) {
-      if (mirror != null && !(mirror instanceof EventDispatcher)) throw new TypeError('ContentElement.eventMirror must be an EventDispatcher');
-      contentElementState.get(this).mirror = mirror ?? null;
-      invalidateContentLines(this);
-    },
-  },
-  groupElement: { get: function () { return contentElementState.get(this).group; } },
-  rawText: { get: function () { return contentText(this, true); } },
-  text: { get: function () { return contentText(this, false); } },
-  textBlock: { get: function () {
-    var state = contentElementState.get(this);
-    while (state.group) state = contentElementState.get(state.group);
-    return state.textBlock;
-  } },
-  textBlockBeginIndex: { get: function () {
-    if (!this.textBlock) return -1;
-    var offset = 0;
-    for (var child = this, group = child.groupElement; group; child = group, group = group.groupElement) {
-      for (var sibling of contentElementState.get(group).children) {
-        if (sibling === child) break;
-        offset += contentLength(sibling);
-      }
-    }
-    return offset;
-  } },
-  textRotation: {
-    get: function () { return contentElementState.get(this).rotation; },
-    set: function (value) {
-      var rotation = normalizeContentRotation(value);
-      if (rotation === 'auto') throw textEngineError('ArgumentError', 'ContentElement does not support automatic rotation');
-      var state = contentElementState.get(this);
-      if (rotation !== 'rotate0' && (rotatedContentAncestor(state.group) || state.children?.some(rotatedContent))) {
-        throw textEngineError('ArgumentError', 'ContentElement rotations cannot be nested');
-      }
-      state.rotation = rotation;
-      invalidateContentLines(this);
-    },
-  },
-});
-
 export function contentRange(begin, end, length) {
   if (begin < 0 || end < begin || end > length) throw new RangeError('ContentElement range is out of bounds');
 }
 
-export function TextElement(text, elementFormat, eventMirror, textRotation) {
-  ContentElement.call(this, elementFormat, eventMirror, textRotation);
-  this.text = text;
-}
-TextElement.prototype = Object.create(ContentElement.prototype, { constructor: { value: TextElement } });
-Object.defineProperty(TextElement.prototype, 'text', {
-  get: function () { return contentElementState.get(this).text; },
-  set: function (value) {
+export class TextElement extends ContentElement {
+  constructor(text, elementFormat, eventMirror, textRotation) {
+    super(elementFormat, eventMirror, textRotation);
+    this.text = text;
+  }
+
+  get text() { return contentElementState.get(this).text; }
+  set text(value) {
     contentElementState.get(this).text = textEngineString(value);
     invalidateContentLines(this);
-  },
-});
-TextElement.prototype.replaceText = function (beginIndex, endIndex, text) {
-  var begin = beginIndex | 0, end = endIndex | 0, original = this.text ?? '';
-  contentRange(begin, end, original.length);
-  this.text = original.slice(0, begin) + (text == null ? '' : String(text)) + original.slice(end);
-};
+  }
 
-export function GraphicElement(graphic, elementWidth = 15, elementHeight = 15, elementFormat, eventMirror, textRotation) {
-  ContentElement.call(this, elementFormat, eventMirror, textRotation);
-  var state = contentElementState.get(this);
-  state.graphicElement = true;
-  state.text = String.fromCharCode(ContentElement.GRAPHIC_ELEMENT);
-  this.elementWidth = elementWidth;
-  this.elementHeight = elementHeight;
-  this.graphic = graphic;
+  replaceText(beginIndex, endIndex, text) {
+    var begin = beginIndex | 0, end = endIndex | 0, original = this.text ?? '';
+    contentRange(begin, end, original.length);
+    this.text = original.slice(0, begin) + (text == null ? '' : String(text)) + original.slice(end);
+  }
 }
-GraphicElement.prototype = Object.create(ContentElement.prototype, { constructor: { value: GraphicElement } });
-for (const dimension of ['elementWidth', 'elementHeight']) {
-  Object.defineProperty(GraphicElement.prototype, dimension, {
-    get: function () { return contentElementState.get(this)[dimension]; },
-    set: function (value) {
-      value = Number(value);
-      if (!Number.isFinite(value) || value < 0) throw new RangeError('GraphicElement dimensions must be finite and non-negative');
-      contentElementState.get(this)[dimension] = value;
-      invalidateContentLines(this);
-    },
-  });
-}
-Object.defineProperty(GraphicElement.prototype, 'graphic', {
-  get: function () { return contentElementState.get(this).graphic; },
-  set: function (value) {
+
+export class GraphicElement extends ContentElement {
+  constructor(graphic, elementWidth = 15, elementHeight = 15, elementFormat, eventMirror, textRotation) {
+    super(elementFormat, eventMirror, textRotation);
+    var state = contentElementState.get(this);
+    state.graphicElement = true;
+    state.text = String.fromCharCode(ContentElement.GRAPHIC_ELEMENT);
+    this.elementWidth = elementWidth;
+    this.elementHeight = elementHeight;
+    this.graphic = graphic;
+  }
+
+  get elementWidth() { return contentElementState.get(this).elementWidth; }
+  set elementWidth(value) {
+    value = Number(value);
+    if (!Number.isFinite(value) || value < 0) throw new RangeError('GraphicElement dimensions must be finite and non-negative');
+    contentElementState.get(this).elementWidth = value;
+    invalidateContentLines(this);
+  }
+
+  get elementHeight() { return contentElementState.get(this).elementHeight; }
+  set elementHeight(value) {
+    value = Number(value);
+    if (!Number.isFinite(value) || value < 0) throw new RangeError('GraphicElement dimensions must be finite and non-negative');
+    contentElementState.get(this).elementHeight = value;
+    invalidateContentLines(this);
+  }
+
+  get graphic() { return contentElementState.get(this).graphic; }
+  set graphic(value) {
     if (value != null && !(value instanceof DisplayObject)) throw new TypeError('GraphicElement.graphic must be a DisplayObject');
     var state = contentElementState.get(this), placement = state.placement;
     if (placement && (value ?? null) !== state.graphic) placeFteGraphic(placement.line, placement.atom, value ?? null);
     state.graphic = value ?? null;
-  },
-});
-
-export function GroupElement(elements, elementFormat, eventMirror, textRotation) {
-  ContentElement.call(this, null, eventMirror, textRotation);
-  validateContentFormat(elementFormat);
-  contentElementState.get(this).children = [];
-  this.setElements(elements);
-  this.elementFormat = elementFormat;
+  }
 }
-GroupElement.prototype = Object.create(ContentElement.prototype, { constructor: { value: GroupElement } });
-Object.defineProperty(GroupElement.prototype, 'elementCount', { get: function () { return contentElementState.get(this).children.length; } });
+
+export class GroupElement extends ContentElement {
+  constructor(elements, elementFormat, eventMirror, textRotation) {
+    super(null, eventMirror, textRotation);
+    validateContentFormat(elementFormat);
+    contentElementState.get(this).children = [];
+    this.setElements(elements);
+    this.elementFormat = elementFormat;
+  }
+
+  get elementCount() { return contentElementState.get(this).children.length; }
+
+  getElementAt(index) {
+    index |= 0;
+    var children = contentElementState.get(this).children;
+    contentRange(index, index + 1, children.length);
+    return children[index];
+  }
+
+  getElementIndex(element) { return contentElementState.get(this).children.indexOf(element); }
+
+  getElementAtCharIndex(charIndex) {
+    var remaining = charIndex | 0;
+    if (remaining >= 0) {
+      for (var child of contentElementState.get(this).children) {
+        var length = contentLength(child);
+        if (remaining < length) return child;
+        remaining -= length;
+      }
+    }
+    throw new RangeError('GroupElement character index is out of bounds');
+  }
+
+  setElements(elements) {
+    replaceGroupChildren(this, 0, this.elementCount, validateGroupChildren(this, elements));
+  }
+
+  replaceElements(beginIndex, endIndex, elements) {
+    var begin = beginIndex | 0, end = endIndex | 0;
+    contentRange(begin, end, this.elementCount);
+    var removed = replaceGroupChildren(this, begin, end, validateGroupChildren(this, elements));
+    var result = new Vector(removed.length, false);
+    for (var i = 0; i < removed.length; i++) result[i] = removed[i];
+    Object.defineProperties(result, {
+      __swoofVectorType: { value: 'Object' },
+      __swoofVectorTypeName: { value: ContentElement.__swoofQualifiedName },
+      __swoofVectorElementClass: { value: ContentElement },
+    });
+    return result;
+  }
+
+  groupElements(beginIndex, endIndex) {
+    var begin = beginIndex | 0, end = endIndex | 0;
+    contentRange(begin, end, this.elementCount);
+    var group = new GroupElement();
+    var grouped = replaceGroupChildren(this, begin, end, [group]);
+    replaceGroupChildren(group, 0, 0, grouped);
+    return group;
+  }
+
+  ungroupElements(groupIndex) {
+    groupIndex |= 0;
+    var group = this.getElementAt(groupIndex);
+    if (!(group instanceof GroupElement)) throw textEngineError('ArgumentError', 'Expected a GroupElement');
+    var elements = replaceGroupChildren(group, 0, group.elementCount, []);
+    replaceGroupChildren(this, groupIndex, groupIndex + 1, elements);
+  }
+
+  splitTextElement(elementIndex, splitIndex) {
+    var index = elementIndex | 0, split = splitIndex | 0;
+    var element = this.getElementAt(index);
+    if (!(element instanceof TextElement)) throw textEngineError('ArgumentError', 'Expected a TextElement');
+    var text = element.text ?? '';
+    contentRange(split, split, text.length);
+    var latter = new TextElement(text.slice(split), element.elementFormat, element.eventMirror, element.textRotation);
+    element.text = text.slice(0, split);
+    replaceGroupChildren(this, index + 1, index + 1, [latter]);
+    return latter;
+  }
+
+  mergeTextElements(beginIndex, endIndex) {
+    var begin = beginIndex | 0, end = endIndex | 0;
+    contentRange(begin, end, this.elementCount);
+    if (begin === end) throw new RangeError('No TextElements to merge');
+    var elements = contentElementState.get(this).children.slice(begin, end);
+    if (elements.some(function (element) { return !(element instanceof TextElement); })) {
+      throw textEngineError('ArgumentError', 'The range must contain only TextElements');
+    }
+    if (elements.length > 1) {
+      elements[0].text = elements.map(function (element) { return element.text; }).join('');
+      replaceGroupChildren(this, begin + 1, end, []);
+    }
+    return elements[0];
+  }
+}
 
 export function validateGroupChildren(group, elements) {
   if (elements == null) return [];
@@ -471,81 +621,6 @@ export function replaceGroupChildren(group, begin, end, children) {
   return removed;
 }
 
-GroupElement.prototype.getElementAt = function (index) {
-  index |= 0;
-  var children = contentElementState.get(this).children;
-  contentRange(index, index + 1, children.length);
-  return children[index];
-};
-GroupElement.prototype.getElementIndex = function (element) { return contentElementState.get(this).children.indexOf(element); };
-GroupElement.prototype.getElementAtCharIndex = function (charIndex) {
-  var remaining = charIndex | 0;
-  if (remaining >= 0) {
-    for (var child of contentElementState.get(this).children) {
-      var length = contentLength(child);
-      if (remaining < length) return child;
-      remaining -= length;
-    }
-  }
-  throw new RangeError('GroupElement character index is out of bounds');
-};
-GroupElement.prototype.setElements = function (elements) {
-  replaceGroupChildren(this, 0, this.elementCount, validateGroupChildren(this, elements));
-};
-GroupElement.prototype.replaceElements = function (beginIndex, endIndex, elements) {
-  var begin = beginIndex | 0, end = endIndex | 0;
-  contentRange(begin, end, this.elementCount);
-  var removed = replaceGroupChildren(this, begin, end, validateGroupChildren(this, elements));
-  var result = new Vector(removed.length, false);
-  for (var i = 0; i < removed.length; i++) result[i] = removed[i];
-  Object.defineProperties(result, {
-    __swoofVectorType: { value: 'Object' },
-    __swoofVectorTypeName: { value: ContentElement.__swoofQualifiedName },
-    __swoofVectorElementClass: { value: ContentElement },
-  });
-  return result;
-};
-GroupElement.prototype.groupElements = function (beginIndex, endIndex) {
-  var begin = beginIndex | 0, end = endIndex | 0;
-  contentRange(begin, end, this.elementCount);
-  var group = new GroupElement();
-  var grouped = replaceGroupChildren(this, begin, end, [group]);
-  replaceGroupChildren(group, 0, 0, grouped);
-  return group;
-};
-GroupElement.prototype.ungroupElements = function (groupIndex) {
-  groupIndex |= 0;
-  var group = this.getElementAt(groupIndex);
-  if (!(group instanceof GroupElement)) throw textEngineError('ArgumentError', 'Expected a GroupElement');
-  var elements = replaceGroupChildren(group, 0, group.elementCount, []);
-  replaceGroupChildren(this, groupIndex, groupIndex + 1, elements);
-};
-GroupElement.prototype.splitTextElement = function (elementIndex, splitIndex) {
-  var index = elementIndex | 0, split = splitIndex | 0;
-  var element = this.getElementAt(index);
-  if (!(element instanceof TextElement)) throw textEngineError('ArgumentError', 'Expected a TextElement');
-  var text = element.text ?? '';
-  contentRange(split, split, text.length);
-  var latter = new TextElement(text.slice(split), element.elementFormat, element.eventMirror, element.textRotation);
-  element.text = text.slice(0, split);
-  replaceGroupChildren(this, index + 1, index + 1, [latter]);
-  return latter;
-};
-GroupElement.prototype.mergeTextElements = function (beginIndex, endIndex) {
-  var begin = beginIndex | 0, end = endIndex | 0;
-  contentRange(begin, end, this.elementCount);
-  if (begin === end) throw new RangeError('No TextElements to merge');
-  var elements = contentElementState.get(this).children.slice(begin, end);
-  if (elements.some(function (element) { return !(element instanceof TextElement); })) {
-    throw textEngineError('ArgumentError', 'The range must contain only TextElements');
-  }
-  if (elements.length > 1) {
-    elements[0].text = elements.map(function (element) { return element.text; }).join('');
-    replaceGroupChildren(this, begin + 1, end, []);
-  }
-  return elements[0];
-};
-
 export var textBlockState = new WeakMap();
 export var textLineState = new WeakMap();
 export var tabStopState = new WeakMap();
@@ -563,102 +638,110 @@ export function justifierLocale(value) {
   return locale;
 }
 
-export function TextJustifier(locale, lineJustification) {
-  if (new.target === TextJustifier) throw textEngineError('ArgumentError', 'TextJustifier is abstract');
-  textJustifierState.set(this, { locale: justifierLocale(locale), lineJustification: normalizeLineJustification(lineJustification) });
-}
-Object.defineProperties(TextJustifier.prototype, {
-  locale: { get: function () { return textJustifierState.get(this).locale; } },
-  lineJustification: {
-    get: function () { return textJustifierState.get(this).lineJustification; },
-    set: function (value) { textJustifierState.get(this).lineJustification = normalizeLineJustification(value); },
-  },
-});
-TextJustifier.getJustifierForLocale = function (value) {
-  var locale = justifierLocale(value);
-  return /^(ja|ko|zh)(?:$|[-_])/i.test(locale) ? new EastAsianJustifier(locale) : new SpaceJustifier(locale);
-};
+export class TextJustifier {
+  constructor(locale, lineJustification) {
+    if (new.target === TextJustifier) throw textEngineError('ArgumentError', 'TextJustifier is abstract');
+    textJustifierState.set(this, { locale: justifierLocale(locale), lineJustification: normalizeLineJustification(lineJustification) });
+  }
 
-export function SpaceJustifier(locale = 'en', lineJustification = 'unjustified', letterSpacing = false) {
-  TextJustifier.call(this, locale, lineJustification);
-  Object.assign(textJustifierState.get(this), { letterSpacing: Boolean(letterSpacing),
-    minimumSpacing: 0.5, optimumSpacing: 1, maximumSpacing: 1.5 });
-}
-SpaceJustifier.prototype = Object.create(TextJustifier.prototype, { constructor: { value: SpaceJustifier } });
-Object.setPrototypeOf(SpaceJustifier, TextJustifier);
-Object.defineProperty(SpaceJustifier.prototype, 'letterSpacing', {
-  get: function () { return textJustifierState.get(this).letterSpacing; },
-  set: function (value) { textJustifierState.get(this).letterSpacing = Boolean(value); },
-});
-for (const [spacing, lower, upper] of [
-  ['minimumSpacing', null, 'optimumSpacing'], ['optimumSpacing', 'minimumSpacing', 'maximumSpacing'],
-  ['maximumSpacing', 'optimumSpacing', null],
-]) {
-  Object.defineProperty(SpaceJustifier.prototype, spacing, {
-    get: function () { return textJustifierState.get(this)[spacing]; },
-    set: function (value) {
-      var state = textJustifierState.get(this);
-      value = Number(value);
-      if (!Number.isFinite(value) || value < (state[lower] ?? 0) || value > (state[upper] ?? Infinity)) {
-        throw textEngineError('ArgumentError', 'Invalid SpaceJustifier ' + spacing);
-      }
-      state[spacing] = value;
-    },
-  });
-}
-SpaceJustifier.prototype.clone = function () {
-  var copy = new SpaceJustifier(this.locale, this.lineJustification, this.letterSpacing);
-  Object.assign(textJustifierState.get(copy), textJustifierState.get(this));
-  return copy;
-};
+  get locale() { return textJustifierState.get(this).locale; }
+  get lineJustification() { return textJustifierState.get(this).lineJustification; }
+  set lineJustification(value) { textJustifierState.get(this).lineJustification = normalizeLineJustification(value); }
 
-export function EastAsianJustifier(locale = 'ja', lineJustification = 'allButLast', justificationStyle = 'pushInKinsoku') {
-  TextJustifier.call(this, locale, lineJustification);
-  this.justificationStyle = justificationStyle;
-  this.composeTrailingIdeographicSpaces = false;
+  static getJustifierForLocale(value) {
+    var locale = justifierLocale(value);
+    return /^(ja|ko|zh)(?:$|[-_])/i.test(locale) ? new EastAsianJustifier(locale) : new SpaceJustifier(locale);
+  }
 }
-EastAsianJustifier.prototype = Object.create(TextJustifier.prototype, { constructor: { value: EastAsianJustifier } });
-Object.setPrototypeOf(EastAsianJustifier, TextJustifier);
-Object.defineProperties(EastAsianJustifier.prototype, {
-  justificationStyle: {
-    get: function () { return textJustifierState.get(this).justificationStyle; },
-    set: function (value) { textJustifierState.get(this).justificationStyle = normalizeJustificationStyle(value); },
-  },
-  composeTrailingIdeographicSpaces: {
-    get: function () { return textJustifierState.get(this).composeTrailingIdeographicSpaces; },
-    set: function (value) { textJustifierState.get(this).composeTrailingIdeographicSpaces = Boolean(value); },
-  },
-});
-EastAsianJustifier.prototype.clone = function () {
-  var copy = new EastAsianJustifier(this.locale, this.lineJustification, this.justificationStyle);
-  copy.composeTrailingIdeographicSpaces = this.composeTrailingIdeographicSpaces;
-  return copy;
-};
 
-export function TabStop(alignment = 'start', position = 0, decimalAlignmentToken = '') {
-  tabStopState.set(this, {});
-  this.alignment = alignment;
-  this.position = position;
-  this.decimalAlignmentToken = decimalAlignmentToken;
+export class SpaceJustifier extends TextJustifier {
+  constructor(locale = 'en', lineJustification = 'unjustified', letterSpacing = false) {
+    super(locale, lineJustification);
+    Object.assign(textJustifierState.get(this), { letterSpacing: Boolean(letterSpacing),
+      minimumSpacing: 0.5, optimumSpacing: 1, maximumSpacing: 1.5 });
+  }
+
+  get letterSpacing() { return textJustifierState.get(this).letterSpacing; }
+  set letterSpacing(value) { textJustifierState.get(this).letterSpacing = Boolean(value); }
+
+  get minimumSpacing() { return textJustifierState.get(this).minimumSpacing; }
+  set minimumSpacing(value) {
+    var state = textJustifierState.get(this);
+    value = Number(value);
+    if (!Number.isFinite(value) || value < 0 || value > state.optimumSpacing) {
+      throw textEngineError('ArgumentError', 'Invalid SpaceJustifier minimumSpacing');
+    }
+    state.minimumSpacing = value;
+  }
+
+  get optimumSpacing() { return textJustifierState.get(this).optimumSpacing; }
+  set optimumSpacing(value) {
+    var state = textJustifierState.get(this);
+    value = Number(value);
+    if (!Number.isFinite(value) || value < state.minimumSpacing || value > state.maximumSpacing) {
+      throw textEngineError('ArgumentError', 'Invalid SpaceJustifier optimumSpacing');
+    }
+    state.optimumSpacing = value;
+  }
+
+  get maximumSpacing() { return textJustifierState.get(this).maximumSpacing; }
+  set maximumSpacing(value) {
+    var state = textJustifierState.get(this);
+    value = Number(value);
+    if (!Number.isFinite(value) || value < state.optimumSpacing || value > Infinity) {
+      throw textEngineError('ArgumentError', 'Invalid SpaceJustifier maximumSpacing');
+    }
+    state.maximumSpacing = value;
+  }
+
+  clone() {
+    var copy = new SpaceJustifier(this.locale, this.lineJustification, this.letterSpacing);
+    Object.assign(textJustifierState.get(copy), textJustifierState.get(this));
+    return copy;
+  }
 }
-Object.defineProperties(TabStop.prototype, {
-  alignment: {
-    get: function () { return tabStopState.get(this).alignment; },
-    set: function (value) { tabStopState.get(this).alignment = normalizeTabAlignment(value); },
-  },
-  position: {
-    get: function () { return tabStopState.get(this).position; },
-    set: function (value) {
-      value = Number(value);
-      if (!Number.isFinite(value) || value < 0) throw textEngineError('ArgumentError', 'TabStop position must be finite and non-negative');
-      tabStopState.get(this).position = value;
-    },
-  },
-  decimalAlignmentToken: {
-    get: function () { return tabStopState.get(this).decimalAlignmentToken; },
-    set: function (value) { tabStopState.get(this).decimalAlignmentToken = textEngineString(value); },
-  },
-});
+
+export class EastAsianJustifier extends TextJustifier {
+  constructor(locale = 'ja', lineJustification = 'allButLast', justificationStyle = 'pushInKinsoku') {
+    super(locale, lineJustification);
+    this.justificationStyle = justificationStyle;
+    this.composeTrailingIdeographicSpaces = false;
+  }
+
+  get justificationStyle() { return textJustifierState.get(this).justificationStyle; }
+  set justificationStyle(value) { textJustifierState.get(this).justificationStyle = normalizeJustificationStyle(value); }
+
+  get composeTrailingIdeographicSpaces() { return textJustifierState.get(this).composeTrailingIdeographicSpaces; }
+  set composeTrailingIdeographicSpaces(value) { textJustifierState.get(this).composeTrailingIdeographicSpaces = Boolean(value); }
+
+  clone() {
+    var copy = new EastAsianJustifier(this.locale, this.lineJustification, this.justificationStyle);
+    copy.composeTrailingIdeographicSpaces = this.composeTrailingIdeographicSpaces;
+    return copy;
+  }
+}
+
+export class TabStop {
+  constructor(alignment = 'start', position = 0, decimalAlignmentToken = '') {
+    tabStopState.set(this, {});
+    this.alignment = alignment;
+    this.position = position;
+    this.decimalAlignmentToken = decimalAlignmentToken;
+  }
+
+  get alignment() { return tabStopState.get(this).alignment; }
+  set alignment(value) { tabStopState.get(this).alignment = normalizeTabAlignment(value); }
+
+  get position() { return tabStopState.get(this).position; }
+  set position(value) {
+    value = Number(value);
+    if (!Number.isFinite(value) || value < 0) throw textEngineError('ArgumentError', 'TabStop position must be finite and non-negative');
+    tabStopState.get(this).position = value;
+  }
+
+  get decimalAlignmentToken() { return tabStopState.get(this).decimalAlignmentToken; }
+  set decimalAlignmentToken(value) { tabStopState.get(this).decimalAlignmentToken = textEngineString(value); }
+}
 
 export function copyTabStops(stops) {
   if (stops == null) return null;
@@ -691,113 +774,195 @@ export function invalidateTextLines(lines, start) {
   for (var i = start; i < lines.length; i++) textLineState.get(lines[i]).validity = 'invalid';
 }
 
-export function TextBlock(content, tabStops, textJustifier, lineRotation = 'rotate0', baselineZero = 'roman', bidiLevel = 0,
-                   applyNonLinearFontScaling = true, baselineFontDescription = null, baselineFontSize = 12) {
-  textBlockState.set(this, { content: null, lines: [], atoms: null, result: null, fontLookup: global.__swoof?.fontLookup });
-  this.tabStops = tabStops ?? null;
-  this.textJustifier = textJustifier ?? new SpaceJustifier();
-  this.lineRotation = normalizeContentRotation(lineRotation);
-  this.baselineZero = baselineZero;
-  this.bidiLevel = bidiLevel;
-  this.applyNonLinearFontScaling = Boolean(applyNonLinearFontScaling);
-  this.baselineFontDescription = baselineFontDescription;
-  this.baselineFontSize = Number(baselineFontSize);
-  this.userData = null;
-  this.content = content;
-}
-export function createMovieTextBlock(fontLookup) {
-  function MovieTextBlock(...args) {
-    var block = Reflect.construct(TextBlock, args, new.target || MovieTextBlock);
-    textBlockState.get(block).fontLookup = fontLookup;
-    return block;
+export class TextBlock {
+  constructor(content, tabStops, textJustifier, lineRotation = 'rotate0', baselineZero = 'roman', bidiLevel = 0,
+    applyNonLinearFontScaling = true, baselineFontDescription = null, baselineFontSize = 12) {
+    textBlockState.set(this, { content: null, lines: [], atoms: null, result: null, fontLookup: global.__swoof?.fontLookup });
+    this.tabStops = tabStops ?? null;
+    this.textJustifier = textJustifier ?? new SpaceJustifier();
+    this.lineRotation = normalizeContentRotation(lineRotation);
+    this.baselineZero = baselineZero;
+    this.bidiLevel = bidiLevel;
+    this.applyNonLinearFontScaling = Boolean(applyNonLinearFontScaling);
+    this.baselineFontDescription = baselineFontDescription;
+    this.baselineFontSize = Number(baselineFontSize);
+    this.userData = null;
+    this.content = content;
   }
-  MovieTextBlock.prototype = Object.create(TextBlock.prototype, { constructor: { value: MovieTextBlock } });
+
+  get bidiLevel() { return textBlockState.get(this).bidiLevel; }
+  set bidiLevel(value) {
+    value |= 0;
+    if (value < 0) throw textEngineError('ArgumentError', 'TextBlock bidiLevel must be non-negative');
+    var state = textBlockState.get(this);
+    if (state.bidiLevel === value) return;
+    state.bidiLevel = value;
+    state.atoms = null;
+    invalidateTextLines(state.lines, 0);
+  }
+
+  get content() { return textBlockState.get(this).content; }
+  set content(content) {
+    var state = textBlockState.get(this), previous = state.content;
+    if ((content ?? null) === previous) return;
+    if (content != null) {
+      var element = contentElementState.get(content);
+      if (!element || element.group || element.textBlock) throw textEngineError('ArgumentError', 'TextBlock requires unowned content');
+    }
+    if (previous) contentElementState.get(previous).textBlock = null;
+    if (content != null) contentElementState.get(content).textBlock = this;
+    state.content = content ?? null;
+    state.atoms = null;
+    invalidateTextLines(state.lines, 0);
+  }
+
+  get tabStops() { return copyTabStops(textBlockState.get(this).tabStops); }
+  set tabStops(stops) {
+    var state = textBlockState.get(this);
+    state.tabStops = copyTabStops(stops);
+    invalidateTextLines(state.lines, 0);
+  }
+
+  get textJustifier() { return textBlockState.get(this).textJustifier.clone(); }
+  set textJustifier(value) {
+    if (!(value instanceof SpaceJustifier || value instanceof EastAsianJustifier) || !textJustifierState.has(value)) {
+      throw textEngineError('ArgumentError', 'Expected a supported TextJustifier');
+    }
+    var state = textBlockState.get(this);
+    state.textJustifier = value.clone();
+    invalidateTextLines(state.lines, 0);
+  }
+
+  get firstLine() { return textBlockState.get(this).lines[0] ?? null; }
+  get lastLine() { return textBlockState.get(this).lines.at(-1) ?? null; }
+  get firstInvalidLine() {
+    return textBlockState.get(this).lines.find(function (line) { return line.validity !== 'valid'; }) ?? null;
+  }
+  get textLineCreationResult() { return textBlockState.get(this).result; }
+
+  createTextLine(previousLine = null, width = TextLine.MAX_LINE_WIDTH, lineOffset = 0, fitSomething = false) {
+    return composeTextLine(this, null, previousLine, width, lineOffset, fitSomething);
+  }
+
+  recreateTextLine(line, previousLine = null, width = TextLine.MAX_LINE_WIDTH, lineOffset = 0, fitSomething = false) {
+    if (!textLineState.has(line) || line.validity === 'static') throw textEngineError('ArgumentError', 'Expected a reusable TextLine');
+    return composeTextLine(this, line, previousLine, width, lineOffset, fitSomething);
+  }
+
+  releaseLines(first, last) {
+    var lines = textBlockState.get(this).lines;
+    var start = lines.indexOf(first), end = lines.indexOf(last);
+    if (start < 0 || end < start) throw textEngineError('ArgumentError', 'Expected an owned TextLine range');
+    detachTextLines(this, start, end - start + 1);
+  }
+
+  releaseLineCreationData() { textBlockState.get(this).atoms = null; }
+
+  getTextLineAtCharIndex(index) {
+    index |= 0;
+    var state = textBlockState.get(this);
+    contentRange(index, index + 1, state.content ? contentLength(state.content) : 0);
+    return state.lines.find(function (line) {
+      return index >= line.textBlockBeginIndex && index < line.textBlockBeginIndex + line.rawTextLength;
+    }) ?? null;
+  }
+}
+
+export function createMovieTextBlock(fontLookup) {
+  class MovieTextBlock extends TextBlock {
+    constructor(...args) {
+      super(...args);
+      textBlockState.get(this).fontLookup = fontLookup;
+    }
+  }
   Object.defineProperty(MovieTextBlock, Symbol.hasInstance, { value: function (value) {
     return Function.prototype[Symbol.hasInstance].call(this === MovieTextBlock ? TextBlock : this, value);
   } });
   MovieTextBlock.__swoofQualifiedName = TextBlock.__swoofQualifiedName;
   return MovieTextBlock;
 }
-Object.defineProperties(TextBlock.prototype, {
-  bidiLevel: {
-    get: function () { return textBlockState.get(this).bidiLevel; },
-    set: function (value) {
-      value |= 0;
-      if (value < 0) throw textEngineError('ArgumentError', 'TextBlock bidiLevel must be non-negative');
-      var state = textBlockState.get(this);
-      if (state.bidiLevel === value) return;
-      state.bidiLevel = value;
-      state.atoms = null;
-      invalidateTextLines(state.lines, 0);
-    },
-  },
-  content: {
-    get: function () { return textBlockState.get(this).content; },
-    set: function (content) {
-      var state = textBlockState.get(this), previous = state.content;
-      if ((content ?? null) === previous) return;
-      if (content != null) {
-        var element = contentElementState.get(content);
-        if (!element || element.group || element.textBlock) throw textEngineError('ArgumentError', 'TextBlock requires unowned content');
-      }
-      if (previous) contentElementState.get(previous).textBlock = null;
-      if (content != null) contentElementState.get(content).textBlock = this;
-      state.content = content ?? null;
-      state.atoms = null;
-      invalidateTextLines(state.lines, 0);
-    },
-  },
-  tabStops: {
-    get: function () { return copyTabStops(textBlockState.get(this).tabStops); },
-    set: function (stops) {
-      var state = textBlockState.get(this);
-      state.tabStops = copyTabStops(stops);
-      invalidateTextLines(state.lines, 0);
-    },
-  },
-  textJustifier: {
-    get: function () { return textBlockState.get(this).textJustifier.clone(); },
-    set: function (value) {
-      if (!(value instanceof SpaceJustifier || value instanceof EastAsianJustifier) || !textJustifierState.has(value)) {
-        throw textEngineError('ArgumentError', 'Expected a supported TextJustifier');
-      }
-      var state = textBlockState.get(this);
-      state.textJustifier = value.clone();
-      invalidateTextLines(state.lines, 0);
-    },
-  },
-  firstLine: { get: function () { return textBlockState.get(this).lines[0] ?? null; } },
-  lastLine: { get: function () { return textBlockState.get(this).lines.at(-1) ?? null; } },
-  firstInvalidLine: { get: function () {
-    return textBlockState.get(this).lines.find(function (line) { return line.validity !== 'valid'; }) ?? null;
-  } },
-  textLineCreationResult: { get: function () { return textBlockState.get(this).result; } },
-});
 
-export function TextLine() { throw textEngineError('ArgumentError', 'TextLine must be created by TextBlock'); }
-TextLine.prototype = Object.create(DisplayObjectContainer.prototype, { constructor: { value: TextLine } });
-TextLine.prototype[textLineMark] = true;
-Object.defineProperty(TextLine, 'MAX_LINE_WIDTH', { value: 1000000 });
-for (const key of ['textBlock', 'previousLine', 'nextLine', 'textBlockBeginIndex', 'rawTextLength', 'textWidth', 'textHeight',
-  'ascent', 'descent', 'specifiedWidth', 'hasGraphicElement', 'hasTabs', 'unjustifiedTextWidth', 'totalAscent', 'totalDescent', 'totalHeight']) {
-  Object.defineProperty(TextLine.prototype, key, { get: function () { return textLineState.get(this)[key]; } });
-}
-Object.defineProperty(TextLine.prototype, 'atomCount', { get: function () {
-  var state = textLineState.get(this);
-  if (state.validity === 'static') throw new Error('TextLine is static');
-  return state.atomCount;
-} });
-Object.defineProperty(TextLine.prototype, 'validity', {
-  get: function () { return textLineState.get(this).validity; },
-  set: function (value) {
+export class TextLine extends DisplayObjectContainer {
+  constructor() { throw textEngineError('ArgumentError', 'TextLine must be created by TextBlock'); }
+
+  get textBlock() { return textLineState.get(this).textBlock; }
+  get previousLine() { return textLineState.get(this).previousLine; }
+  get nextLine() { return textLineState.get(this).nextLine; }
+  get textBlockBeginIndex() { return textLineState.get(this).textBlockBeginIndex; }
+  get rawTextLength() { return textLineState.get(this).rawTextLength; }
+  get textWidth() { return textLineState.get(this).textWidth; }
+  get textHeight() { return textLineState.get(this).textHeight; }
+  get ascent() { return textLineState.get(this).ascent; }
+  get descent() { return textLineState.get(this).descent; }
+  get specifiedWidth() { return textLineState.get(this).specifiedWidth; }
+  get hasGraphicElement() { return textLineState.get(this).hasGraphicElement; }
+  get hasTabs() { return textLineState.get(this).hasTabs; }
+  get unjustifiedTextWidth() { return textLineState.get(this).unjustifiedTextWidth; }
+  get totalAscent() { return textLineState.get(this).totalAscent; }
+  get totalDescent() { return textLineState.get(this).totalDescent; }
+  get totalHeight() { return textLineState.get(this).totalHeight; }
+
+  get atomCount() {
+    var state = textLineState.get(this);
+    if (state.validity === 'static') throw new Error('TextLine is static');
+    return state.atomCount;
+  }
+
+  get validity() { return textLineState.get(this).validity; }
+  set validity(value) {
     value = textEngineString(value);
     if (value === 'possiblyInvalid') throw textEngineError('ArgumentError', 'Cannot set possiblyInvalid');
     var state = textLineState.get(this);
     if (state.validity === 'static') throw textEngineError('ArgumentError', 'TextLine is static');
     if (value === 'static' && state.textBlock) state.textBlock.releaseLines(this, this);
     state.validity = value;
-  },
-});
+  }
+
+  getAtomBounds(index) { return fteAtomBounds(fteAtom(this, index)); }
+  getAtomCenter(index) {
+    var atom = fteAtom(this, index);
+    return atom.x + atom.width / 2;
+  }
+  getAtomTextBlockBeginIndex(index) { return fteAtom(this, index).begin; }
+  getAtomTextBlockEndIndex(index) { return fteAtom(this, index).end; }
+  getAtomBidiLevel(index) { return fteAtom(this, index).level; }
+  getAtomGraphic(index) {
+    var graphic = fteAtom(this, index).graphic;
+    return graphic?.parent === this ? graphic : null;
+  }
+  getAtomIndexAtCharIndex(index) {
+    index |= 0;
+    var state = textLineState.get(this);
+    if (state.validity === 'static') throw new Error('TextLine is static');
+    return state.atoms.findIndex(function (atom) { return index >= atom.begin && index < atom.end; });
+  }
+  getAtomIndexAtPoint(stageX, stageY) {
+    var state = textLineState.get(this);
+    if (state.validity === 'static') throw new Error('TextLine is static');
+    var point = this.globalToLocal(new Point(stageX, stageY));
+    return state.atoms.findIndex(function (atom) {
+      return point.x >= atom.x && point.x < atom.x + atom.width && fteAtomBounds(atom).containsPoint(point);
+    });
+  }
+  getBounds(target) {
+    if (this._scrollRect) return displayBoundsInTarget(this, target, true);
+    return new Rectangle(target === this ? 0 : this.x, (target === this ? 0 : this.y) - this.ascent, this.width, this.height);
+  }
+}
+TextLine.prototype[textLineMark] = true;
+Object.defineProperty(TextLine, 'MAX_LINE_WIDTH', { value: 1000000 });
+
+var textEngineTypes = {
+  FontDescription: FontDescription, ElementFormat: ElementFormat,
+  ContentElement: ContentElement, TextElement: TextElement, GroupElement: GroupElement, GraphicElement: GraphicElement,
+  TextBlock: TextBlock, TextLine: TextLine, TabStop: TabStop,
+  TextJustifier: TextJustifier, SpaceJustifier: SpaceJustifier, EastAsianJustifier: EastAsianJustifier,
+};
+for (var [engineName, engineType] of Object.entries(textEngineTypes)) {
+  textEngine[engineName] = engineType;
+  Object.defineProperty(engineType, '__swoofQualifiedName', { value: 'flash.text.engine.' + engineName });
+}
+
 export function fteAtom(line, index) {
   index |= 0;
   var state = textLineState.get(line);
@@ -809,36 +974,6 @@ export function fteAtomBounds(atom) {
   if (atom.graphicTop != null) return new Rectangle(atom.x, atom.graphicTop, atom.width, atom.graphicHeight);
   return new Rectangle(atom.x, -atom.ascent, atom.width, atom.ascent + atom.descent);
 }
-TextLine.prototype.getAtomBounds = function (index) { return fteAtomBounds(fteAtom(this, index)); };
-TextLine.prototype.getAtomCenter = function (index) {
-  var atom = fteAtom(this, index);
-  return atom.x + atom.width / 2;
-};
-TextLine.prototype.getAtomTextBlockBeginIndex = function (index) { return fteAtom(this, index).begin; };
-TextLine.prototype.getAtomTextBlockEndIndex = function (index) { return fteAtom(this, index).end; };
-TextLine.prototype.getAtomBidiLevel = function (index) { return fteAtom(this, index).level; };
-TextLine.prototype.getAtomGraphic = function (index) {
-  var graphic = fteAtom(this, index).graphic;
-  return graphic?.parent === this ? graphic : null;
-};
-TextLine.prototype.getAtomIndexAtCharIndex = function (index) {
-  index |= 0;
-  var state = textLineState.get(this);
-  if (state.validity === 'static') throw new Error('TextLine is static');
-  return state.atoms.findIndex(function (atom) { return index >= atom.begin && index < atom.end; });
-};
-TextLine.prototype.getAtomIndexAtPoint = function (stageX, stageY) {
-  var state = textLineState.get(this);
-  if (state.validity === 'static') throw new Error('TextLine is static');
-  var point = this.globalToLocal(new Point(stageX, stageY));
-  return state.atoms.findIndex(function (atom) {
-    return point.x >= atom.x && point.x < atom.x + atom.width && fteAtomBounds(atom).containsPoint(point);
-  });
-};
-TextLine.prototype.getBounds = function (target) {
-  if (this._scrollRect) return displayBoundsInTarget(this, target, true);
-  return new Rectangle(target === this ? 0 : this.x, (target === this ? 0 : this.y) - this.ascent, this.width, this.height);
-};
 
 export function flashDeviceFontAlias(name) {
   if (name === '_serif') return 'serif';
@@ -1212,7 +1347,7 @@ export function composeTextLine(block, recycled, previous, width, lineOffset, fi
   var line = recycled || Object.create(TextLine.prototype);
   var parent = line.parent ?? null;
   if (recycled) while (line.numChildren) line.removeChildAt(line.numChildren - 1);
-  DisplayObjectContainer.call(line);
+  applySuper(DisplayObjectContainer, line);
   line.parent = parent;
   line.userData = null;
   line.width = layout.textWidth;
@@ -1228,29 +1363,6 @@ export function composeTextLine(block, recycled, previous, width, lineOffset, fi
   }
   return line;
 }
-
-TextBlock.prototype.createTextLine = function (previousLine = null, width = TextLine.MAX_LINE_WIDTH, lineOffset = 0, fitSomething = false) {
-  return composeTextLine(this, null, previousLine, width, lineOffset, fitSomething);
-};
-TextBlock.prototype.recreateTextLine = function (line, previousLine = null, width = TextLine.MAX_LINE_WIDTH, lineOffset = 0, fitSomething = false) {
-  if (!textLineState.has(line) || line.validity === 'static') throw textEngineError('ArgumentError', 'Expected a reusable TextLine');
-  return composeTextLine(this, line, previousLine, width, lineOffset, fitSomething);
-};
-TextBlock.prototype.releaseLines = function (first, last) {
-  var lines = textBlockState.get(this).lines;
-  var start = lines.indexOf(first), end = lines.indexOf(last);
-  if (start < 0 || end < start) throw textEngineError('ArgumentError', 'Expected an owned TextLine range');
-  detachTextLines(this, start, end - start + 1);
-};
-TextBlock.prototype.releaseLineCreationData = function () { textBlockState.get(this).atoms = null; };
-TextBlock.prototype.getTextLineAtCharIndex = function (index) {
-  index |= 0;
-  var state = textBlockState.get(this);
-  contentRange(index, index + 1, state.content ? contentLength(state.content) : 0);
-  return state.lines.find(function (line) {
-    return index >= line.textBlockBeginIndex && index < line.textBlockBeginIndex + line.rawTextLength;
-  }) ?? null;
-};
 
 export function paintFteLine(ctx, line) {
   var alpha = ctx.globalAlpha;

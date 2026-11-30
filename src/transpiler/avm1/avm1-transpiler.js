@@ -1514,7 +1514,10 @@ class Avm1Context {
     const inner = name
       ? `function ${safeName}(${params.join(', ')}) {\n  var _constantPool = _capturedConstantPool.slice();\n${head}${indent(body)}\n}`
       : `function (${params.join(', ')}) {\n  var _constantPool = _capturedConstantPool.slice();\n${head}${indent(body)}\n}`;
-    const fnExpr = this._captureFunction(inner, bodyCtx._needsTargetBase, flags & DF2.PRELOAD_SUPER);
+    // PRELOAD_ARGUMENTS needs the function identity so .callee can point at it
+    // (strict JS forbids arguments.callee; Flash Delegate relies on the property).
+    const fnExpr = this._captureFunction(inner, bodyCtx._needsTargetBase,
+      flags & (DF2.PRELOAD_SUPER | DF2.PRELOAD_ARGUMENTS));
 
     if (name) {
       this.lines.push(`var ${safeName} = ${fnExpr};`);

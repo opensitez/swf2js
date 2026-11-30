@@ -30,7 +30,7 @@ function createCanvas(fills) {
 }
 
 it('paints and steers the original Snake using visible clones with numeric targets', async () => {
-  const fixture = 'flasharchive/Snake.swf';
+  const fixture = 'archive/flasharchive/Snake.swf';
   const { doc, diagnostics } = await parse(new Uint8Array(readFileSync(fixture)));
   const { tags, symbolTable } = decode(doc, diagnostics);
   const actionScript = transpileActionScript(tags, diagnostics, {

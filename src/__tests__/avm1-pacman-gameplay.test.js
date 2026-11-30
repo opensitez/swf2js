@@ -27,7 +27,7 @@ function canvas(listeners = {}, colorSamples = new Set()) {
 }
 
 it('keeps the authored Pacman gameplay loop running and uses the original maze coordinates', async () => {
-  const fixture = 'flasharchive/Pacman.swf';
+  const fixture = 'archive/flasharchive/Pacman.swf';
   const { doc, diagnostics } = await parse(new Uint8Array(readFileSync(fixture)));
   const { tags, symbolTable } = decode(doc, diagnostics);
   const actionScript = transpileActionScript(tags, diagnostics, {

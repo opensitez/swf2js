@@ -7,57 +7,64 @@ import { Event, EventDispatcher, IOErrorEvent, ProgressEvent, unregisterEnterFra
 import { Point, Rectangle } from './geom.js';
 import { Sprite } from './graphics.js';
 import { global } from './host.js';
-import { cursorFlag, stageSingleton } from './stage.js';
+import { cursorFlag } from './cursor-flag.js';
+import { stageSingleton } from './stage.js';
 import { ApplicationDomain, Security } from './system.js';
 
-export function LoaderInfo(value) {
-  if (!new.target) {
+class LoaderInfo extends EventDispatcher {
+  constructor() {
+    super();
+    this.bytesLoaded = 0;
+    this.bytesTotal = 0;
+    this.bytes = new ByteArray();
+    this.url = (global.location && global.location.href) || 'http://localhost/swoof.swf';
+    this.loaderURL = this.url;
+    this.parameters = {};
+    this.contentType = 'application/x-shockwave-flash';
+    this.swfVersion = 9;
+    this.width = 0;
+    this.height = 0;
+    this.frameRate = 30;
+    this.content = null;
+    this.loader = null;
+    this.sharedEvents = new EventDispatcher();
+    this.applicationDomain = null;
+  }
+
+  _configureRootLoad(metadata) {
+    this.width = metadata.width;
+    this.height = metadata.height;
+    this.frameRate = metadata.frameRate;
+    this.swfVersion = metadata.swfVersion || 9;
+    // Standalone bundles have metadata but do not carry the full source SWF.
+    this.bytes.clear();
+    this.bytes.writeUTFBytes('FWS');
+    this.bytes.writeByte(this.swfVersion);
+    this.bytesTotal = metadata.bytesTotal || 8;
+    for (var i = 0; i < 4; i++) this.bytes.writeByte(this.bytesTotal >>> (8 * i));
+    this.bytes.position = 0;
+    this.bytesLoaded = 0;
+    this.applicationDomain = ApplicationDomain.currentDomain;
+  }
+
+  _completeRootLoad(content) {
+    if (this._rootLoadComplete) return;
+    this._rootLoadComplete = true;
+    this.content = content || null;
+    this.bytesLoaded = this.bytesTotal;
+    this.dispatchEvent(new ProgressEvent(ProgressEvent.PROGRESS, false, false, this.bytesLoaded, this.bytesTotal));
+    this.dispatchEvent(new Event(Event.INIT));
+    this.dispatchEvent(new Event(Event.COMPLETE));
+  }
+}
+const LoaderInfoExport = new Proxy(LoaderInfo, {
+  apply(_target, _this, args) {
+    var value = args[0];
     if (value == null || value instanceof LoaderInfo) return value == null ? null : value;
     throw new TypeError('Cannot coerce value to LoaderInfo');
-  }
-  EventDispatcher.call(this);
-  this.bytesLoaded = 0;
-  this.bytesTotal = 0;
-  this.bytes = new ByteArray();
-  this.url = (global.location && global.location.href) || 'http://localhost/swoof.swf';
-  this.loaderURL = this.url;
-  this.parameters = {};
-  this.contentType = 'application/x-shockwave-flash';
-  this.swfVersion = 9;
-  this.width = 0;
-  this.height = 0;
-  this.frameRate = 30;
-  this.content = null;
-  this.loader = null;
-  this.sharedEvents = new EventDispatcher();
-  this.applicationDomain = null;
-}
-LoaderInfo.prototype = Object.create(EventDispatcher.prototype);
-LoaderInfo.prototype.constructor = LoaderInfo;
-LoaderInfo.prototype._configureRootLoad = function (metadata) {
-  this.width = metadata.width;
-  this.height = metadata.height;
-  this.frameRate = metadata.frameRate;
-  this.swfVersion = metadata.swfVersion || 9;
-  // Standalone bundles have metadata but do not carry the full source SWF.
-  this.bytes.clear();
-  this.bytes.writeUTFBytes('FWS');
-  this.bytes.writeByte(this.swfVersion);
-  this.bytesTotal = metadata.bytesTotal || 8;
-  for (var i = 0; i < 4; i++) this.bytes.writeByte(this.bytesTotal >>> (8 * i));
-  this.bytes.position = 0;
-  this.bytesLoaded = 0;
-  this.applicationDomain = ApplicationDomain.currentDomain;
-};
-LoaderInfo.prototype._completeRootLoad = function (content) {
-  if (this._rootLoadComplete) return;
-  this._rootLoadComplete = true;
-  this.content = content || null;
-  this.bytesLoaded = this.bytesTotal;
-  this.dispatchEvent(new ProgressEvent(ProgressEvent.PROGRESS, false, false, this.bytesLoaded, this.bytesTotal));
-  this.dispatchEvent(new Event(Event.INIT));
-  this.dispatchEvent(new Event(Event.COMPLETE));
-};
+  },
+});
+export { LoaderInfoExport as LoaderInfo };
 
 export var embeddedSwfs = new Map();
 export var companionSwfs = new Map();
@@ -224,38 +231,16 @@ export function stopLoadedMovie(content) {
   for (var i = 0; i < children.length; i++) stopLoadedMovie(children[i]);
 }
 
-export function Loader() {
-  DisplayObjectContainer.call(this);
-  this.content = null;
-  this.contentLoaderInfo = new LoaderInfo();
-  this.contentLoaderInfo.loader = this;
-  this._loadGeneration = 0;
-}
-export var movieLoaderOwners = new WeakMap();
-export function createMovieLoader(info, applicationDomain) {
-  // A LoaderInfo belongs to the loading Loader and can describe a different
-  // movie later. Keep the original origin and domain for the authored class.
-  var owner = { url: info.url || info.loaderURL, applicationDomain: applicationDomain };
-  function MovieLoader() {
-    Loader.call(this);
-    movieLoaderOwners.set(this, owner);
+export class Loader extends DisplayObjectContainer {
+  constructor() {
+    super();
+    this.content = null;
+    this.contentLoaderInfo = new LoaderInfo();
+    this.contentLoaderInfo.loader = this;
+    this._loadGeneration = 0;
   }
-  MovieLoader.prototype = Object.create(Loader.prototype, { constructor: { value: MovieLoader } });
-  Object.defineProperty(MovieLoader, Symbol.hasInstance, { value: function (value) {
-    return Function.prototype[Symbol.hasInstance].call(this === MovieLoader ? Loader : this, value);
-  } });
-  MovieLoader.__swoofQualifiedName = 'flash.display.Loader';
-  return MovieLoader;
-}
-export function loaderOwnerInfo(loader) {
-  var scoped = movieLoaderOwners.get(loader);
-  if (scoped) return scoped;
-  var root = loader.root;
-  return root && root.loaderInfo;
-}
-Loader.prototype = Object.create(DisplayObjectContainer.prototype);
-Loader.prototype.constructor = Loader;
-Loader.prototype.load = function (request, context) {
+
+  load(request, context) {
   var self = this;
   var info = this.contentLoaderInfo;
   this.close();
@@ -293,8 +278,9 @@ Loader.prototype.load = function (request, context) {
   }
   if (policy) policy.then(startImageLoad);
   else startImageLoad();
-};
-Loader.prototype.loadBytes = function (bytes, context) {
+  }
+
+  loadBytes(bytes, context) {
   this.close();
   var generation = this._loadGeneration;
   var compiled = compiledSwfByteArrays.get(bytes);
@@ -325,12 +311,14 @@ Loader.prototype.loadBytes = function (bytes, context) {
   }
   var url = URL.createObjectURL(new Blob([raw], { type: type }));
   this._loadImage(url, url, 'Unable to decode image bytes', generation);
-};
-Loader.prototype._loadError = function (message, generation) {
+  }
+
+  _loadError(message, generation) {
   if (this._loadGeneration !== generation) return;
   try { this.contentLoaderInfo.dispatchEvent(new IOErrorEvent(IOErrorEvent.IO_ERROR, false, false, message)); } catch (_) {}
-};
-Loader.prototype._loadEmbeddedSwf = function (entry, length, version, context, generation, url, missingMessage) {
+  }
+
+  _loadEmbeddedSwf(entry, length, version, context, generation, url, missingMessage) {
   var self = this;
   var info = this.contentLoaderInfo;
   if (context && context.allowCodeImport === false && (!url || context.securityDomain != null)) {
@@ -394,8 +382,9 @@ Loader.prototype._loadEmbeddedSwf = function (entry, length, version, context, g
     if (self._loadGeneration === generation) self._stopPendingEmbeddedMovie();
     self._loadError(error && error.message || 'Unable to load embedded SWF', generation);
   });
-};
-Loader.prototype._loadImage = function (url, objectURL, errorMessage, generation) {
+  }
+
+  _loadImage(url, objectURL, errorMessage, generation) {
   var image = new Image(), self = this;
   this._pendingImage = image;
   this._pendingImageURL = objectURL;
@@ -410,7 +399,91 @@ Loader.prototype._loadImage = function (url, objectURL, errorMessage, generation
     self._loadError(errorMessage, generation);
   };
   image.src = url;
-};
+  }
+
+  _finishImageLoad(image, generation) {
+    var bitmapData = bitmapDataFromImage(image);
+    this._clearContent();
+    if (this._loadGeneration !== generation) return;
+    this.contentLoaderInfo.applicationDomain = null;
+    this._attachLoadedContent(new Bitmap(bitmapData), generation);
+  }
+
+  _attachLoadedContent(content, generation) {
+    content.loaderInfo = this.contentLoaderInfo;
+    this.content = this.contentLoaderInfo.content = content;
+    this.addChild(content);
+    if (this._loadGeneration !== generation) return;
+    try { this.contentLoaderInfo.dispatchEvent(new Event(Event.INIT)); } catch (_) {}
+    if (this._loadGeneration !== generation) return;
+    try { this.contentLoaderInfo.dispatchEvent(new Event(Event.COMPLETE)); } catch (_) {}
+    if (this._loadGeneration !== generation) return;
+    try { this.dispatchEvent(new Event(Event.COMPLETE)); } catch (_) {}
+  }
+
+  _clearContent() {
+    this.content = null;
+    this.contentLoaderInfo.content = null;
+    var children = this._children.slice();
+    for (var i = children.length - 1; i >= 0; i--) this.removeChild(children[i]);
+  }
+
+  unload() {
+    this.close();
+    this._clearContent();
+  }
+
+  unloadAndStop(gc) {
+    var content = this.content;
+    var generation = this._loadGeneration;
+    stopLoadedMovie(content);
+    if (content && content.stop) { try { content.stop(); } catch (_) {} }
+    if (this._loadGeneration === generation) this.unload();
+  }
+
+  _clearPendingImage() {
+    if (this._pendingImage) { this._pendingImage.onload = this._pendingImage.onerror = null; this._pendingImage = null; }
+    if (this._pendingImageURL) {
+      URL.revokeObjectURL(this._pendingImageURL);
+      this._pendingImageURL = null;
+    }
+  }
+
+  close() {
+    this._loadGeneration++;
+    this._clearPendingImage();
+    this._stopPendingEmbeddedMovie();
+  }
+
+  _stopPendingEmbeddedMovie() {
+    var stop = this._pendingEmbeddedStop;
+    this._pendingEmbeddedStop = null;
+    if (stop) stop();
+  }
+}
+export var movieLoaderOwners = new WeakMap();
+export function createMovieLoader(info, applicationDomain) {
+  // A LoaderInfo belongs to the loading Loader and can describe a different
+  // movie later. Keep the original origin and domain for the authored class.
+  var owner = { url: info.url || info.loaderURL, applicationDomain: applicationDomain };
+  class MovieLoader extends Loader {
+    constructor() {
+      super();
+      movieLoaderOwners.set(this, owner);
+    }
+  }
+  Object.defineProperty(MovieLoader, Symbol.hasInstance, { value: function (value) {
+    return Function.prototype[Symbol.hasInstance].call(this === MovieLoader ? Loader : this, value);
+  } });
+  MovieLoader.__swoofQualifiedName = 'flash.display.Loader';
+  return MovieLoader;
+}
+export function loaderOwnerInfo(loader) {
+  var scoped = movieLoaderOwners.get(loader);
+  if (scoped) return scoped;
+  var root = loader.root;
+  return root && root.loaderInfo;
+}
 export function bitmapDataFromImage(image) {
   var bitmapData = Object.create(BitmapData.prototype);
   bitmapData.width = image.naturalWidth || image.width || 0;
@@ -421,197 +494,194 @@ export function bitmapDataFromImage(image) {
   return bitmapData;
 }
 
-Loader.prototype._finishImageLoad = function (image, generation) {
-  var bitmapData = bitmapDataFromImage(image);
-  this._clearContent();
-  if (this._loadGeneration !== generation) return;
-  this.contentLoaderInfo.applicationDomain = null;
-  this._attachLoadedContent(new Bitmap(bitmapData), generation);
-};
-Loader.prototype._attachLoadedContent = function (content, generation) {
-  content.loaderInfo = this.contentLoaderInfo;
-  this.content = this.contentLoaderInfo.content = content;
-  this.addChild(content);
-  if (this._loadGeneration !== generation) return;
-  try { this.contentLoaderInfo.dispatchEvent(new Event(Event.INIT)); } catch (_) {}
-  if (this._loadGeneration !== generation) return;
-  try { this.contentLoaderInfo.dispatchEvent(new Event(Event.COMPLETE)); } catch (_) {}
-  if (this._loadGeneration !== generation) return;
-  try { this.dispatchEvent(new Event(Event.COMPLETE)); } catch (_) {}
-};
-Loader.prototype._clearContent = function () {
-  this.content = null;
-  this.contentLoaderInfo.content = null;
-  var children = this._children.slice();
-  for (var i = children.length - 1; i >= 0; i--) this.removeChild(children[i]);
-};
-Loader.prototype.unload = function () {
-  this.close();
-  this._clearContent();
-};
-Loader.prototype.unloadAndStop = function (gc) {
-  var content = this.content;
-  var generation = this._loadGeneration;
-  stopLoadedMovie(content);
-  if (content && content.stop) { try { content.stop(); } catch (_) {} }
-  if (this._loadGeneration === generation) this.unload();
-};
-Loader.prototype._clearPendingImage = function () {
-  if (this._pendingImage) { this._pendingImage.onload = this._pendingImage.onerror = null; this._pendingImage = null; }
-  if (this._pendingImageURL) {
-    URL.revokeObjectURL(this._pendingImageURL);
-    this._pendingImageURL = null;
+export class FrameLabel extends EventDispatcher {
+  constructor(name, frame) {
+    super();
+    Object.defineProperties(this, {
+      name: { value: name == null ? null : String(name), enumerable: true },
+      frame: { value: frame | 0, enumerable: true },
+    });
   }
-};
-Loader.prototype.close = function () {
-  this._loadGeneration++;
-  this._clearPendingImage();
-  this._stopPendingEmbeddedMovie();
-};
-Loader.prototype._stopPendingEmbeddedMovie = function () {
-  var stop = this._pendingEmbeddedStop;
-  this._pendingEmbeddedStop = null;
-  if (stop) stop();
-};
+}
 
-export function FrameLabel(name, frame) {
-  EventDispatcher.call(this);
-  Object.defineProperties(this, {
-    name: { value: name == null ? null : String(name), enumerable: true },
-    frame: { value: frame | 0, enumerable: true },
+export class Scene extends EventDispatcher {
+  constructor(name, labels, numFrames, offset) {
+    super();
+    Object.defineProperties(this, {
+      name: { value: name == null ? null : String(name), enumerable: true },
+      labels: { value: labels || [], enumerable: true },
+      numFrames: { value: numFrames | 0, enumerable: true },
+      offset: { value: offset | 0 },
+    });
+  }
+}
+
+function readOnlyTimelineProperty(name, read) {
+  Object.defineProperty(MovieClip.prototype, name, {
+    get: function () { return read(this); },
+    set: function () {
+      throw new ReferenceError('Error #1074: Illegal write to read-only property ' + name + ' on ' + this);
+    },
+    enumerable: true,
+    configurable: true,
   });
 }
-FrameLabel.prototype = Object.create(EventDispatcher.prototype);
-FrameLabel.prototype.constructor = FrameLabel;
 
-export function MovieClip() {
-  // AS3 cast: MovieClip(obj) → obj (not a construct)
-  if (!(this instanceof MovieClip)) {
-    return arguments.length ? arguments[0] : undefined;
+class MovieClip extends Sprite {
+  constructor() {
+    super();
+    this.currentFrame = 1;
+    this.totalFrames = 1;
+    this.framesLoaded = 1;
+    this.currentLabel = null;
+    this._swoofCurrentLabels = [];
+    this._swoofScenes = [new Scene('Scene 1', [], 1, 0)];
+    this._swoofCurrentScene = this._swoofScenes[0];
+    this.enabled = true;
+    this.trackAsMenu = false;
+    this._playing = true;
   }
-  Sprite.call(this);
-  this.currentFrame = 1;
-  this.totalFrames = 1;
-  this.framesLoaded = 1;
-  this.currentLabel = null;
-  this.currentLabels = [];
-  this.scenes = [{ name: 'Scene 1', numFrames: 1 }];
-  this.currentScene = this.scenes[0];
-  this.enabled = true;
-  this.trackAsMenu = false;
-  this._playing = true;
+
+  play() {
+    this._playing = true;
+    if (this._swoofHostTimeline) {
+      var tl = _hostTimeline(this);
+      if (tl && tl.play) tl.play();
+    } else if (this._swoofLocalTimeline) this._swoofLocalTimeline.play();
+  }
+
+  stop() {
+    this._playing = false;
+    if (this._swoofHostTimeline) {
+      var tl = _hostTimeline(this);
+      if (tl && tl.stop) tl.stop();
+    } else if (this._swoofLocalTimeline) this._swoofLocalTimeline.stop();
+  }
+
+  gotoAndPlay(f, scene, sceneBias) {
+    if (this._swoofHostTimeline) {
+      var tl = _hostTimeline(this);
+      if (scene == null && sceneBias == null && typeof f === 'number' && this.currentScene) scene = this.currentScene.name;
+      if (tl && tl.gotoAndPlay) { tl.gotoAndPlay(f, scene, sceneBias); return; }
+    } else if (this._swoofLocalTimeline) {
+      this._swoofLocalTimeline.gotoAndPlay(f);
+      return;
+    }
+    if (typeof f === 'number') this.currentFrame = f | 0;
+    this._playing = true;
+  }
+
+  gotoAndStop(f, scene, sceneBias) {
+    if (this._swoofHostTimeline) {
+      var tl = _hostTimeline(this);
+      if (scene == null && sceneBias == null && typeof f === 'number' && this.currentScene) scene = this.currentScene.name;
+      if (tl && tl.gotoAndStop) { tl.gotoAndStop(f, scene, sceneBias); return; }
+    } else if (this._swoofLocalTimeline) {
+      this._swoofLocalTimeline.gotoAndStop(f);
+      return;
+    }
+    if (typeof f === 'number') this.currentFrame = f | 0;
+    this._playing = false;
+  }
+
+  nextFrame() {
+    var tl = this._swoofHostTimeline ? _hostTimeline(this) : this._swoofLocalTimeline;
+    if (tl && tl.nextFrame) tl.nextFrame();
+    else if (this.currentFrame < this.totalFrames) this.gotoAndStop(this.currentFrame + 1);
+  }
+
+  prevFrame() {
+    var tl = this._swoofHostTimeline ? _hostTimeline(this) : this._swoofLocalTimeline;
+    if (tl && tl.prevFrame) tl.prevFrame();
+    else if (this.currentFrame > 1) this.gotoAndStop(this.currentFrame - 1);
+  }
+
+  nextScene() {
+    if (this._swoofHostTimeline) {
+      var tl = _hostTimeline(this);
+      if (tl && tl.nextScene) tl.nextScene();
+      return;
+    }
+    // A sprite has one scene. Either direction lands on its first frame and stops.
+    this.gotoAndStop(1);
+  }
+
+  prevScene() {
+    if (this._swoofHostTimeline) {
+      var tl = _hostTimeline(this);
+      if (tl && tl.prevScene) tl.prevScene();
+      return;
+    }
+    this.gotoAndStop(1);
+  }
+
+  getBytesLoaded() {
+    var info = this.loaderInfo;
+    return info ? info.bytesLoaded : 0;
+  }
+
+  getBytesTotal() {
+    var info = this.loaderInfo;
+    return info ? info.bytesTotal : 0;
+  }
+
+  /**
+   * Flash Player API: addFrameScript(frameIndex0, fn, frameIndex0, fn, ...)
+   * frame indices are 0-based (constructor of timeline scripts).
+   */
+  addFrameScript() {
+    if (!this._frameScripts) this._frameScripts = Object.create(null);
+    for (var i = 0; i + 1 < arguments.length; i += 2) {
+      var fi = arguments[i] | 0;
+      var fn = arguments[i + 1];
+      if (typeof fn !== 'function') continue;
+      if (!this._frameScripts[fi]) this._frameScripts[fi] = [];
+      this._frameScripts[fi].push(fn);
+    }
+  }
 }
-MovieClip.prototype = Object.create(Sprite.prototype);
-MovieClip.prototype.constructor = MovieClip;
+const MovieClipExport = new Proxy(MovieClip, {
+  apply(_t, _this, args) { return args.length ? args[0] : undefined; },
+});
+export { MovieClipExport as MovieClip };
+readOnlyTimelineProperty('currentLabels', function (clip) { return clip._swoofCurrentLabels || []; });
+readOnlyTimelineProperty('scenes', function (clip) { return clip._swoofScenes || []; });
+readOnlyTimelineProperty('currentScene', function (clip) { return clip._swoofCurrentScene || null; });
 export function _hostTimeline(clip) {
   if (clip && clip._swoofTimeline) return clip._swoofTimeline;
   try {
     return (typeof global !== 'undefined' && global.__swoof && global.__swoof.timeline) || null;
   } catch (_) { return null; }
 }
-MovieClip.prototype.play = function () {
-  this._playing = true;
-  if (this._swoofHostTimeline) {
-    var tl = _hostTimeline(this);
-    if (tl && tl.play) tl.play();
-  } else if (this._swoofLocalTimeline) this._swoofLocalTimeline.play();
-};
-MovieClip.prototype.stop = function () {
-  this._playing = false;
-  if (this._swoofHostTimeline) {
-    var tl = _hostTimeline(this);
-    if (tl && tl.stop) tl.stop();
-  } else if (this._swoofLocalTimeline) this._swoofLocalTimeline.stop();
-};
-MovieClip.prototype.gotoAndPlay = function (f, scene, sceneBias) {
-  if (this._swoofHostTimeline) {
-    var tl = _hostTimeline(this);
-    if (scene == null && sceneBias == null && typeof f === 'number' && this.currentScene) scene = this.currentScene.name;
-    if (tl && tl.gotoAndPlay) { tl.gotoAndPlay(f, scene, sceneBias); return; }
-  } else if (this._swoofLocalTimeline) {
-    this._swoofLocalTimeline.gotoAndPlay(f);
-    return;
-  }
-  if (typeof f === 'number') this.currentFrame = f | 0;
-  this._playing = true;
-};
-MovieClip.prototype.gotoAndStop = function (f, scene, sceneBias) {
-  if (this._swoofHostTimeline) {
-    var tl = _hostTimeline(this);
-    if (scene == null && sceneBias == null && typeof f === 'number' && this.currentScene) scene = this.currentScene.name;
-    if (tl && tl.gotoAndStop) { tl.gotoAndStop(f, scene, sceneBias); return; }
-  } else if (this._swoofLocalTimeline) {
-    this._swoofLocalTimeline.gotoAndStop(f);
-    return;
-  }
-  if (typeof f === 'number') this.currentFrame = f | 0;
-  this._playing = false;
-};
-MovieClip.prototype.nextFrame = function () {
-  var tl = this._swoofHostTimeline ? _hostTimeline(this) : this._swoofLocalTimeline;
-  if (tl && tl.nextFrame) tl.nextFrame();
-  else if (this.currentFrame < this.totalFrames) this.gotoAndStop(this.currentFrame + 1);
-};
-MovieClip.prototype.prevFrame = function () {
-  var tl = this._swoofHostTimeline ? _hostTimeline(this) : this._swoofLocalTimeline;
-  if (tl && tl.prevFrame) tl.prevFrame();
-  else if (this.currentFrame > 1) this.gotoAndStop(this.currentFrame - 1);
-};
-MovieClip.prototype.nextScene = function () {
-  var tl = _hostTimeline(this); if (this._swoofHostTimeline && tl && tl.nextScene) tl.nextScene();
-};
-MovieClip.prototype.prevScene = function () {
-  var tl = _hostTimeline(this); if (this._swoofHostTimeline && tl && tl.prevScene) tl.prevScene();
-};
-MovieClip.prototype.getBytesLoaded = function () {
-  var info = this.loaderInfo;
-  return info ? info.bytesLoaded : 0;
-};
-MovieClip.prototype.getBytesTotal = function () {
-  var info = this.loaderInfo;
-  return info ? info.bytesTotal : 0;
-};
-/**
- * Flash Player API: addFrameScript(frameIndex0, fn, frameIndex0, fn, ...)
- * frame indices are 0-based (constructor of timeline scripts).
- */
-MovieClip.prototype.addFrameScript = function () {
-  if (!this._frameScripts) this._frameScripts = Object.create(null);
-  for (var i = 0; i + 1 < arguments.length; i += 2) {
-    var fi = arguments[i] | 0;
-    var fn = arguments[i + 1];
-    if (typeof fn !== 'function') continue;
-    if (!this._frameScripts[fi]) this._frameScripts[fi] = [];
-    this._frameScripts[fi].push(fn);
-  }
-};
 
-export function SimpleButton() {
-  InteractiveObject.call(this);
-  this.enabled = true;
-  this.tabEnabled = true;
-  this.upState = null;
-  this.overState = null;
-  this.downState = null;
-  this.hitTestState = null;
+export class SimpleButton extends InteractiveObject {
+  constructor() {
+    super();
+    this.enabled = true;
+    this.tabEnabled = true;
+    this.upState = null;
+    this.overState = null;
+    this.downState = null;
+    this.hitTestState = null;
+  }
+
+  hitTestPoint(x, y, shapeFlag) {
+    if (this.visible === false || !pointPassesScrollRects(this, x, y)) return false;
+    var target = this.hitTestState || this.upState;
+    if (!target) return super.hitTestPoint(x, y, shapeFlag);
+    var p = this.globalToLocal(new Point(x, y));
+    var bounds = target.graphics && target.graphics.getBounds ? target.graphics.getBounds() : null;
+    if (bounds && !(p.x >= bounds.x && p.y >= bounds.y && p.x <= bounds.x + bounds.width && p.y <= bounds.y + bounds.height)) return false;
+    if (!bounds) {
+      var width = +this.width || +target.width || 0, height = +this.height || +target.height || 0;
+      if (!(p.x >= 0 && p.y >= 0 && p.x < width && p.y < height)) return false;
+    }
+    if (shapeFlag && target.graphics && target.graphics.containsPoint && typeof document !== 'undefined' &&
+        typeof Path2D !== 'undefined' && typeof Path2D.prototype?.moveTo === 'function') {
+      return target.graphics.containsPoint(p.x, p.y);
+    }
+    return true;
+  }
 }
-SimpleButton.prototype = Object.create(InteractiveObject.prototype);
-SimpleButton.prototype.constructor = SimpleButton;
 Object.defineProperty(SimpleButton.prototype, 'useHandCursor', cursorFlag('_useHandCursor', true));
-SimpleButton.prototype.hitTestPoint = function (x, y, shapeFlag) {
-  if (!pointPassesScrollRects(this, x, y)) return false;
-  var target = this.hitTestState || this.upState;
-  if (!target) return DisplayObject.prototype.hitTestPoint.call(this, x, y, shapeFlag);
-  var p = this.globalToLocal(new Point(x, y));
-  var bounds = target.graphics && target.graphics.getBounds ? target.graphics.getBounds() : null;
-  if (bounds && !(p.x >= bounds.x && p.y >= bounds.y && p.x <= bounds.x + bounds.width && p.y <= bounds.y + bounds.height)) return false;
-  if (!bounds) {
-    var width = +this.width || +target.width || 0, height = +this.height || +target.height || 0;
-    if (!(p.x >= 0 && p.y >= 0 && p.x < width && p.y < height)) return false;
-  }
-  if (shapeFlag && target.graphics && target.graphics.containsPoint && typeof document !== 'undefined' && typeof Path2D !== 'undefined') {
-    return target.graphics.containsPoint(p.x, p.y);
-  }
-  return true;
-};
 

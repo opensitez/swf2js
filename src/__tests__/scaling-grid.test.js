@@ -92,7 +92,7 @@ describe('DefineScalingGrid', () => {
   });
 
   it('sizes a script-created Strike Force Heroes 2 slider track through its authored splitter', async () => {
-    const { doc, diagnostics } = await parse(readFileSync('Swf/strike-force-heroes-2.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/Swf/strike-force-heroes-2.swf'));
     const { tags, symbolTable } = decode(doc, diagnostics);
     const symbol = buildSymbolClasses(tags).find(linkage => linkage.name === 'SliderTrack_skin');
     expect(symbol.id).toBe(2437);

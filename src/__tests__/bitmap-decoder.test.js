@@ -90,7 +90,7 @@ describe('DefineBitsLossless2', () => {
   });
 
   it('exports the original Tron indexed contour colors with independent alpha', async () => {
-    const { doc } = await parse(readFileSync('flasharchive/Tron.swf'));
+    const { doc } = await parse(readFileSync('archive/flasharchive/Tron.swf'));
     for (const { id, x, y, edge, opaque } of [
       { id: 189, x: 10, y: 1, edge: [201, 201, 201, 103], opaque: [204, 204, 204, 255] },
       { id: 200, x: 47, y: 1, edge: [240, 240, 240, 35], opaque: [255, 255, 255, 255] },

@@ -31,7 +31,7 @@ it.each([
   { mode: 'two players', versusComputer: false },
   { mode: 'computer', versusComputer: true },
 ])('mounts the authored Checkers board and moves a piece with $mode', async ({ versusComputer }) => {
-  const fixture = 'flasharchive/Checkers.swf';
+  const fixture = 'archive/flasharchive/Checkers.swf';
   const { doc, diagnostics } = await parse(readFileSync(fixture));
   const { tags, symbolTable } = decode(doc, diagnostics);
   const actionScript = transpileActionScript(tags, diagnostics, {

@@ -1,5 +1,5 @@
 import { Bitmap, bitmapChannelIndex, bitmapContourPlan, bitmapDisplayImage, bitmapFilterMargins, bitmapShadowPlan } from './bitmap.js';
-import { DisplayObject, authoredMaskSources, cssColor, detachedAuthoredMaskBases, displayMaskOwners, displayObjectMatrix, localDisplayBounds, readDisplayScale, rectangleFromPoints } from './display.js';
+import { DisplayObject, authoredMaskSources, cssColor, detachedAuthoredMaskBases, displayMaskOwners, displayObjectMatrix, isStageDescendant, localDisplayBounds, readDisplayScale, rectangleFromPoints } from './display.js';
 import { BlendMode, TextFieldType } from './events.js';
 import { BevelFilter, BlurFilter, ColorMatrixFilter, ConvolutionFilter, DisplacementMapFilter, DisplacementMapFilterMode, DropShadowFilter, GlowFilter, GradientBevelFilter, GradientGlowFilter } from './filters.js';
 import { Matrix, Point, Rectangle } from './geom.js';
@@ -7,7 +7,7 @@ import { Graphics } from './graphics.js';
 import { displayMatrix3DInfo, maskAncestorMatrix, matrix3DNearPlane, matrix3DProjectPoint, matrix3DProjectionDenominator } from './matrix3d.js';
 import { _buttonCapture, _hoveredButton, _keyboardButtonCapture } from './input.js';
 import { SimpleButton } from './loader.js';
-import { Mouse } from './stage.js';
+import { Mouse, stageSingleton } from './stage.js';
 import { TextField } from './text-field.js';
 import { paintTextField } from './text-paint.js';
 import { TextLine, paintFteLine, textLineState } from './text.js';
@@ -557,13 +557,13 @@ export function renderDisplayTree(ctx, node, depth, skipEffects, inheritedProjec
   if (node._swoofTimelineCanvas) {
     try { ctx.drawImage(node._swoofTimelineCanvas, 0, 0); } catch (_) {}
   }
-  if (node.graphics && typeof node.graphics._paint === 'function') {
+  if (!node._swoofAuthoredLeaf && node.graphics && typeof node.graphics._paint === 'function') {
     try {
       node.graphics._paint(ctx, maskPass);
       if (recordOpaqueGraphics) recordOpaqueGraphics(node, ctx);
     } catch (_) {}
   }
-  if (node instanceof Bitmap || (node.bitmapData && node.bitmapData._img)) {
+  if (!node._swoofAuthoredLeaf && (node instanceof Bitmap || (node.bitmapData && node.bitmapData._img))) {
     var data = node.bitmapData;
     var img = bitmapDisplayImage(data) || node._img;
     if (img) {
@@ -596,6 +596,30 @@ export function renderDisplayTree(ctx, node, depth, skipEffects, inheritedProjec
       if (formatAlpha != null) ctx.globalAlpha = parentAlpha;
     }
   }
+  ctx.restore();
+  if (node === stageSingleton && !(depth | 0) && !maskPass && !sourceLocal && !skipEffects) {
+    paintKeyboardFocusRect(ctx);
+  }
+}
+
+/** Yellow keyboard focus outline matching AVM1 timeline paint. */
+export function paintKeyboardFocusRect(ctx) {
+  var stage = stageSingleton;
+  var target = stage && stage.focus;
+  if (!ctx || !target || !isStageDescendant(stage, target)) return;
+  if (target instanceof TextField) return;
+  var fr = target.focusRect;
+  if (fr === false) return;
+  if (fr == null && stage.stageFocusRect === false) return;
+  var bounds = typeof target.getBounds === 'function' ? target.getBounds(stage) : null;
+  if (!bounds || !(bounds.width > 0 && bounds.height > 0)) return;
+  if (typeof ctx.strokeRect !== 'function') return;
+  ctx.save();
+  if (typeof ctx.setTransform === 'function') ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalAlpha = 1;
+  ctx.strokeStyle = '#ff0';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(bounds.x, bounds.y, bounds.width, bounds.height);
   ctx.restore();
 }
 

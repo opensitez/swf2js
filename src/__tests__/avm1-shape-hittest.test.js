@@ -19,7 +19,7 @@ function triangle() {
 
 describe('AVM1 MovieClip.hitTest shapeFlag', () => {
   it.each([false, true])('applies the original Riddle School 5 skew in point conversion with nesting %s', async nested => {
-    const { doc, diagnostics } = await parse(readFileSync('flasharchive/Riddle School 5.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/flasharchive/Riddle School 5.swf'));
     let frame = 1;
     let placement;
     for (const raw of doc.tags) {
@@ -272,5 +272,40 @@ describe('AVM1 MovieClip.hitTest shapeFlag', () => {
     const clip = container.attachMovie('fallback', 'clip', 2);
     expect(clip.hitTest(230, 155, true)).toBe(true);
     expect(clip.hitTest(240, 155, true)).toBe(false);
+  });
+
+  it('keeps a hidden collision child in shape hitTest', () => {
+    const matrix = { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
+    const characters = {
+      1: triangle(),
+      2: { type: 'sprite', frames: [{ places: [{ depth: 1, characterId: 1, matrix }] }] },
+      3: { type: 'sprite', frames: [{ places: [{ depth: 1, characterId: 2, matrix }] }] },
+    };
+    const mask = {
+      x: 0, y: 0, scaleX: 100, scaleY: 100, rotation: 0, visible: false,
+      _swoofCharacterId: 2, _swoofSpriteId: 2, _swoofTimelinePlayhead: { frame: 0 },
+    };
+    const level = {
+      x: 0, y: 0, scaleX: 100, scaleY: 100, rotation: 0, visible: false,
+      _swoofCharacterId: 3, _swoofSpriteId: 3, _swoofTimelinePlayhead: { frame: 0 },
+      _swoofSpriteChildren: { '3:1': mask },
+    };
+    mask.parent = level;
+    expect(hitTestAvm1ClipGeometry(characters, level, 2, 2)).toBe(true);
+    expect(hitTestAvm1ClipGeometry(characters, level, 2, 2, null, null, true)).toBe(false);
+    expect(hitTestAvm1ClipGeometry(characters, level, 9, 2)).toBe(false);
+  });
+
+  it('keeps hitTest points in the main timeline when the root scrolls', () => {
+    const root = new Function('CHARACTERS', `${AVM1_RUNTIME_STUB}\nreturn root;`)({ 1: triangle() });
+    const clip = root.attachMovie(1, 'ground', 1);
+    clip._x = 10;
+    clip._y = 4;
+    expect(clip.hitTest(12, 6, true)).toBe(true);
+    root._x = 100;
+    root._y = 40;
+    root._xscale = 50;
+    expect(clip.hitTest(12, 6, true)).toBe(true);
+    expect(clip.hitTest(112, 6, true)).toBe(false);
   });
 });

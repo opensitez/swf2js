@@ -14,6 +14,7 @@
 
 import { AbcReader } from './abc-reader.js';
 import { DiagnosticsCollector } from '../../util/diagnostics.js';
+import { hasSwoofBuiltin } from '../../runtime/swflib/flash.js';
 import { structureCfg } from '../cfg-structurer.js';
 
 // Multiname kinds that pop runtime components from the operand stack
@@ -387,16 +388,17 @@ export function transpileAvm2(abcData, diagnostics, opts = {}) {
     const superRaw = superMn?.localName || null;
     const superQualified = _avm2TypeTraitName(superMn, superRaw, methodTableName);
     const hasSuper = Boolean(superQualified && superQualified !== 'Object');
-    // Resolve via _getlex so flash.utils.ByteArray / swflib builtins work even when
-    // the bare identifier is not a lexical binding (ReferenceError on `extends ByteArray`).
+    const superBinding = swoofBuiltinBinding(superMn);
+    // Unqualified player classes are page globals. Anything else is resolved when
+    // the class statement runs, because the name may be a movie class.
     const nativeSuperNames = new Set(['Sprite', 'MovieClip', 'Shape', 'Bitmap', 'DisplayObject',
       'DisplayObjectContainer', 'EventDispatcher', 'ByteArray', 'Point', 'Rectangle', 'Matrix', 'TextField']);
     const superFallback = _avm2UsesNamespaceIdentity(superMn) ? 'Object' : nativeSuperNames.has(superRaw) ? superRaw : `_getlex(${JSON.stringify(superRaw)}) || Object`;
-    const extendsClause = hasSuper
-      ? superQualified !== superRaw
+    const extendsClause = !hasSuper ? ''
+      : superBinding ? ` extends _swoofPackage(function () { return ${superBinding}; }, function () { return ${superFallback}; })`
+      : superQualified !== superRaw
         ? ` extends (_getDefinition(${JSON.stringify(superQualified)}) || ${superFallback})`
-        : nativeSuperNames.has(superRaw) ? ` extends ${superRaw}` : ` extends (${superFallback})`
-      : '';
+        : nativeSuperNames.has(superRaw) ? ` extends ${superRaw}` : ` extends (${superFallback})`;
 
     const classLines = [];
     classLines.push(`class ${className}${extendsClause} {`);
@@ -860,6 +862,11 @@ class Avm2Context {
 
   _getlexExpression(name, namespaceKeys, nameIndex, receiver = this._lookupReceiver(), scopes = this._scopeExpression()) {
     const multiname = this.cp.multinames[nameIndex];
+    const builtin = swoofBuiltinBinding(multiname);
+    if (builtin) {
+      const redirect = `_getlexScoped(${JSON.stringify(name)}, ${receiver}, ${scopes}${this._classScopeArg(namespaceKeys, false, nameIndex)})`;
+      return `_swoofPackage(function () { return ${builtin}; }, function () { return ${redirect}; })`;
+    }
     if (_avm2UsesNamespaceIdentity(multiname)) {
       const exact = _avm2TypeTraitName(multiname, name, this.methodTableName);
       const lexicalClass = this.lexicalClass || (multiname.nsKind === 0x1A && this.ownerClass) || 'undefined';
@@ -1958,7 +1965,11 @@ class Avm2Context {
           const name = this._multinameTypeName(insn.a);
           const receiver = this._lookupReceiver();
           const scopes = this._scopeExpression();
-          const ctor = `_findProp(${JSON.stringify(name)}, ${receiver}, ${scopes}, true, false${this._classScopeArg()})[${JSON.stringify(name)}] || ${this._getlexExpression(name)}`;
+          const runtime = `(_findProp(${JSON.stringify(name)}, ${receiver}, ${scopes}, true, false${this._classScopeArg()})[${JSON.stringify(name)}] || _getlexScoped(${JSON.stringify(name)}, ${receiver}, ${scopes}${this._classScopeArg(undefined, false, insn.a)}))`;
+          const builtin = swoofBuiltinBinding(multiname);
+          const ctor = builtin
+            ? `_swoofPackage(function () { return ${builtin}; }, function () { return ${runtime}; })`
+            : runtime;
           this.stack.push(this._constructExpression(ctor, args));
         } else {
           const candidates = this.namespaceKeys.lookup(insn.a);
@@ -2486,6 +2497,26 @@ function _hashAvm2Namespace(value) {
   let hash = 0x811c9dc5;
   for (let i = 0; i < value.length; i++) hash = Math.imul(hash ^ value.charCodeAt(i), 0x01000193);
   return (hash >>> 0).toString(16);
+}
+
+/**
+ * A package multiname such as `flash.display.Sprite` is `globalThis.swoof.display.Sprite`
+ * only when that property is on the catalog. The `globalThis` receiver is required
+ * because a split movie is an ES module. A name the catalog does not have returns
+ * null so the caller keeps `_getlex`, which resolves the movie's own class.
+ */
+function swoofBuiltinBinding(multiname) {
+  if (!multiname || multiname.nsKind !== 0x16 || typeof multiname.ns !== 'string') return null;
+  const local = multiname.localName;
+  if (!local || !/^[A-Za-z_$][\w$]*$/.test(local)) return null;
+  if (multiname.ns === 'flash') {
+    return local === 'Vector' && hasSwoofBuiltin('', 'Vector') ? 'globalThis.swoof.Vector' : null;
+  }
+  if (!multiname.ns.startsWith('flash.')) return null;
+  const rest = multiname.ns.slice('flash.'.length);
+  if (!/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/.test(rest)) return null;
+  if (!hasSwoofBuiltin(rest, local)) return null;
+  return `globalThis.swoof.${rest}.${local}`;
 }
 
 function _avm2UsesNamespaceIdentity(multiname) {

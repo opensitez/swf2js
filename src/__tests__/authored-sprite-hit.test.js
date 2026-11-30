@@ -37,7 +37,8 @@ it('hit-tests the authored bounds of an affine MovieClip with no live graphics o
     return hitbox.hitTestPoint(point.x, point.y, false);
   };
 
-  expect(hitbox.numChildren).toBe(0);
+  // numChildren materializes unnamed authored shape/bitmap leaves as indexed children.
+  expect(hitbox.numChildren).toBe(1);
   expect(hitbox.getBounds(hitbox)).toMatchObject({ x: 2, y: -3, width: 12, height: 9 });
   expect(atLocal(8, 1)).toBe(true);
   expect(atLocal(1, 1)).toBe(false);
@@ -58,7 +59,7 @@ it('hit-tests the authored bounds of an affine MovieClip with no live graphics o
 });
 
 it('finds QWOP authored body artwork at the original elbow joint', async () => {
-  const { doc, diagnostics } = await parse(readFileSync('flasharchive/QWOP.swf'));
+  const { doc, diagnostics } = await parse(readFileSync('archive/flasharchive/QWOP.swf'));
   const { tags, symbolTable } = decode(doc, diagnostics);
   const { characters } = buildDisplayList(tags, symbolTable, diagnostics);
   const engine = generateTimelineEngine({

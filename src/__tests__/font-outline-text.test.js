@@ -14,7 +14,7 @@ import { generateTimelineEngine, serializeTimelineData, timelineHelpersSource } 
 import { SWFLIB_SOURCE } from '../runtime/index.js';
 import { DiagnosticsCollector } from '../util/diagnostics.js';
 
-const corpus = ['Swf/bubble-tanks-2.swf', 'Swf/age-of-war.swf', 'Swf/plazma-burst-2.swf'];
+const corpus = ['archive/Swf/bubble-tanks-2.swf', 'archive/Swf/age-of-war.swf', 'archive/Swf/plazma-burst-2.swf'];
 
 function packBits(bits) {
   const bytes = [];
@@ -29,7 +29,7 @@ function tinyGlyph() {
 
 describe('embedded font outline text', () => {
   it('paints the UTF-8 block character from the original Plazma Burst 2 status field', async () => {
-    const { doc, diagnostics } = await parse(readFileSync('Swf/plazma-burst-2.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/Swf/plazma-burst-2.swf'));
     const { symbolTable } = decode(doc, diagnostics);
     const id = 1198;
     const label = '_subj.Main█';
@@ -67,7 +67,7 @@ describe('embedded font outline text', () => {
   });
 
   it('preserves UTF-8 font names from Grow Tower through its text field and packaged font', async () => {
-    const { doc } = await parse(readFileSync('Swf/grow-tower.swf'));
+    const { doc } = await parse(readFileSync('archive/Swf/grow-tower.swf'));
     const { tags, symbolTable } = decode(doc);
     const { characters } = buildDisplayList(tags, symbolTable);
     const japanese = 'ヒラギノ角ゴ8等幅';
@@ -78,7 +78,7 @@ describe('embedded font outline text', () => {
   });
 
   it('retains the authored Age of War full name and copyright in its TrueType font', async () => {
-    const { doc } = await parse(readFileSync('Swf/age-of-war.swf'));
+    const { doc } = await parse(readFileSync('archive/Swf/age-of-war.swf'));
     const { symbolTable } = decode(doc);
     const font = symbolTable.get(197);
     expect(font).toMatchObject({ name: 'Arial_12pt_st', fullName: 'Arial Bold', copyright: expect.stringContaining('©') });
@@ -307,7 +307,7 @@ describe('embedded font outline text', () => {
 
   it('paints the alternate embedded face in Plazma Burst 2’s authored credits links', async () => {
     const diagnostics = new DiagnosticsCollector();
-    const { doc } = await parse(readFileSync('Swf/plazma-burst-2.swf'));
+    const { doc } = await parse(readFileSync('archive/Swf/plazma-burst-2.swf'));
     const { symbolTable } = decode(doc, diagnostics);
     const symbols = new SymbolTable();
     for (const id of [10, 1072, 1279]) symbols.set(id, symbolTable.get(id));
@@ -335,7 +335,7 @@ describe('embedded font outline text', () => {
   });
 
   it('uses the regular and bold Arial outlines in Bubble Tanks 2’s authored credits', async () => {
-    const { doc } = await parse(readFileSync('Swf/bubble-tanks-2.swf'));
+    const { doc } = await parse(readFileSync('archive/Swf/bubble-tanks-2.swf'));
     const { symbolTable } = decode(doc, new DiagnosticsCollector());
     const symbols = new SymbolTable();
     for (const id of [385, 408, 437]) symbols.set(id, symbolTable.get(id));
@@ -368,7 +368,7 @@ describe('embedded font outline text', () => {
   });
 
   it('applies the authored letter spacing to Bubble Tanks 2’s enemy name outlines', async () => {
-    const { doc } = await parse(readFileSync('Swf/bubble-tanks-2.swf'));
+    const { doc } = await parse(readFileSync('archive/Swf/bubble-tanks-2.swf'));
     const { symbolTable } = decode(doc, new DiagnosticsCollector());
     const symbols = new SymbolTable();
     for (const id of [385, 476, 491]) symbols.set(id, symbolTable.get(id));
@@ -426,8 +426,8 @@ describe('embedded font outline text', () => {
   });
 
   it.each([
-    ['flasharchive/PC Breakdown.swf', 284, 287, '0', 'Arial'],
-    ['flasharchive/Super Mario Flash.swf', 11, 144, 'Mario', 'Courier New TUR'],
+    ['archive/flasharchive/PC Breakdown.swf', 284, 287, '0', 'Arial'],
+    ['archive/flasharchive/Super Mario Flash.swf', 11, 144, 'Mario', 'Courier New TUR'],
   ])('uses the linked device-font style in %s', async (file, fontId, textId, text, family) => {
     const { doc } = await parse(readFileSync(file));
     const { symbolTable } = decode(doc, new DiagnosticsCollector());
@@ -453,8 +453,8 @@ describe('embedded font outline text', () => {
   });
 
   it.each([
-    ['flasharchive/PC Breakdown.swf', 287, false, 14],
-    ['Swf/raze-3.swf', 3668, true, 15],
+    ['archive/flasharchive/PC Breakdown.swf', 287, false, 14],
+    ['archive/Swf/raze-3.swf', 3668, true, 15],
   ])('uses the live Canvas size for authored %s EditText %i', async (file, textId, masked, authoredSize) => {
     const { doc, diagnostics } = await parse(readFileSync(file));
     const { symbolTable } = decode(doc, diagnostics);
@@ -497,7 +497,7 @@ describe('embedded font outline text', () => {
   });
 
   it('retains the authored Nv2 credits link color and applies its rollover format', async () => {
-    const { doc, diagnostics } = await parse(readFileSync('Swf/Nv2.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/Swf/Nv2.swf'));
     const { symbolTable } = decode(doc, diagnostics);
     const textId = 71;
     const edit = symbolTable.get(textId);
@@ -543,7 +543,7 @@ describe('embedded font outline text', () => {
   });
 
   it('paints the original Strike Force Heroes HUD feed with per-segment colors', async () => {
-    const { doc, diagnostics } = await parse(readFileSync('Swf/strike-force-heroes-1.swf'));
+    const { doc, diagnostics } = await parse(readFileSync('archive/Swf/strike-force-heroes-1.swf'));
     const { tags, symbolTable } = decode(doc, diagnostics);
     const textId = 1463;
     const edit = symbolTable.get(textId);
@@ -589,7 +589,7 @@ describe('embedded font outline text', () => {
   });
 
   it('uses the emitted Canvas font path for Learn to Fly credits that contain empty space glyphs', async () => {
-    const { doc } = await parse(new Uint8Array(readFileSync('Swf/learn-to-fly.swf')));
+    const { doc } = await parse(new Uint8Array(readFileSync('archive/Swf/learn-to-fly.swf')));
     const { tags, symbolTable } = decode(doc);
     const { characters } = buildDisplayList(tags, symbolTable);
     const { canPaintOutlines } = new Function(`return ${timelineHelpersSource()};`)();

@@ -28,7 +28,7 @@ function createCanvas() {
 }
 
 it('starts QWOP from empty Stage space and advances physics with keyboard input', async () => {
-  const fixture = 'flasharchive/QWOP.swf';
+  const fixture = 'archive/flasharchive/QWOP.swf';
   const { doc, diagnostics } = await parse(new Uint8Array(readFileSync(fixture)));
   const { tags, symbolTable } = decode(doc, diagnostics);
   const actionScript = transpileActionScript(tags, diagnostics, { swfVersion: doc.header.version });

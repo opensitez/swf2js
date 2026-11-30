@@ -36,6 +36,7 @@ const opts = {
   verbose: false,
   warnUnknown: false,
   inspect: false,       // --inspect: pretty-print parse output instead of transpiling
+  swoof: 'file',
   timelineDataMode: 'auto',
   omitEmbeddedSwfBytes: false,
   companionSwfUrls: [],
@@ -55,6 +56,13 @@ for (let i = 0; i < args.length; i++) {
     opts.inspect = true;
   } else if (args[i] === '--actionscript') {
     opts.actionscript = true;
+  } else if (args[i] === '--swoof') {
+    const mode = args[++i];
+    if (mode !== 'file' && mode !== 'split') {
+      process.stderr.write('swoof: --swoof requires file or split\n');
+      process.exit(1);
+    }
+    opts.swoof = mode;
   } else if (args[i] === '--pack-timeline') {
     opts.timelineDataMode = 'packed';
   } else if (args[i] === '--plain-timeline') {
@@ -167,7 +175,7 @@ for (const filePath of inputFiles) {
       outParent,
       diag,
       { usedNames: usedBundleNames, externalTimelineData: true, timelineDataMode: opts.timelineDataMode,
-        omitEmbeddedSwfBytes: opts.omitEmbeddedSwfBytes }
+        omitEmbeddedSwfBytes: opts.omitEmbeddedSwfBytes, swoof: opts.swoof }
     );
     flushDiags();
 
@@ -193,7 +201,7 @@ for (const filePath of inputFiles) {
 process.exit(anyFailed ? 1 : 0);
 
 /**
- * Expand CLI inputs: literal paths plus glob patterns (e.g. Swf/*.swf).
+ * Expand CLI inputs: literal paths plus glob patterns (e.g. archive/Swf/*.swf).
  * Shell may already expand globs; we still expand so quoted patterns work.
  * @param {string[]} patterns
  * @returns {string[]}
@@ -238,14 +246,15 @@ swoof ${VERSION} — SWF-to-browser transpiler
 
 Usage:
   swf2js [options] <file.swf> [file.swf ...]
-  swf2js [options] <glob>            e.g. Swf/*.swf
+  swf2js [options] <glob>            e.g. archive/Swf/*.swf
 
 By default each SWF writes a folder next to that file (same directory):
-  swf2js demos/neon-grid.swf → demos/neon-grid/index.html + bundle.js + assets/
-  swf2js demos/*.swf         → demos/<name>/ for each match
+  swf2js demos/neon-grid.swf → demos/neon-grid/index.html + swoof.js + bundle.js + assets/
+  swf2js archive/Swf/*.swf   → archive/Swf/<name>/ for each match
 
 Options:
   --output-dir, -o <path>   Parent directory for output folders (default: beside each SWF)
+  --swoof file|split        Player as one swoof.js (default) or modules in swoof/
   --inspect                 Pretty-print parse output instead of emitting
   --actionscript            Print transpiled ActionScript JS to stdout
   --pack-timeline           Pack timeline data even for small movies (default: auto at 8 MiB)

@@ -4,9 +4,9 @@ import { AsyncErrorEvent, Event, EventDispatcher, HTTPStatusEvent, IOErrorEvent,
 import { global } from './host.js';
 import { XML } from './xml.js';
 
-export function SharedObject() { EventDispatcher.call(this); }
-SharedObject.prototype = Object.create(EventDispatcher.prototype);
-SharedObject.prototype.constructor = SharedObject;
+export class SharedObject extends EventDispatcher {
+  constructor() { super(); }
+}
 Object.assign(SharedObject, {
   getLocal: function (name, localPath, secure) {
     var key = 'swoof.so.' + String(name || 'default') + (localPath ? '.' + localPath : '');
@@ -238,18 +238,21 @@ export function checkDomainMemoryLength(bytes, length) {
   }
 }
 
-export function ApplicationDomain(parentDomain) {
-  this.parentDomain = parentDomain == null
-    ? (ApplicationDomain.currentDomain || null)
-    : parentDomain;
-  this._domainMemory = null;
-  this._domainMemoryScratch = null;
-  this._definitions = Object.create(null);
-}
-ApplicationDomain.prototype.hasDefinition = function (name) {
-  try { this.getDefinition(name); return true; } catch (_) { return false; }
-};
-ApplicationDomain.prototype.getDefinition = function (name) {
+export class ApplicationDomain {
+  constructor(parentDomain) {
+    this.parentDomain = parentDomain == null
+      ? (ApplicationDomain.currentDomain || null)
+      : parentDomain;
+    this._domainMemory = null;
+    this._domainMemoryScratch = null;
+    this._definitions = Object.create(null);
+  }
+
+  hasDefinition(name) {
+    try { this.getDefinition(name); return true; } catch (_) { return false; }
+  }
+
+  getDefinition(name) {
   var qualified = String(name == null ? '' : name).replace(/::/g, '.').replace(/:/g, '.');
   if (Object.prototype.hasOwnProperty.call(this._definitions, qualified)) return this._definitions[qualified];
   if (this.parentDomain && this.parentDomain !== this && this.parentDomain.hasDefinition(qualified)) {
@@ -271,8 +274,9 @@ ApplicationDomain.prototype.getDefinition = function (name) {
     if (value !== undefined) return value;
   }
   throw new ReferenceError('Definition not found: ' + qualified);
-};
-ApplicationDomain.prototype._registerDefinition = function (name, definition) {
+  }
+
+  _registerDefinition(name, definition) {
   var qualified = String(name == null ? '' : name).replace(/::/g, '.').replace(/:/g, '.');
   if (!qualified) throw new TypeError('Definition name must not be empty.');
   // Flash domains do not replace definitions already visible in an ancestor.
@@ -283,7 +287,14 @@ ApplicationDomain.prototype._registerDefinition = function (name, definition) {
     this._definitions[qualified] = definition;
   }
   return this._definitions[qualified];
-};
+  }
+
+  _getDomainMemoryView() {
+  if (this._domainMemory) return this._domainMemory._getDomainMemoryView();
+  if (!this._domainMemoryScratch) this._domainMemoryScratch = new DataView(new ArrayBuffer(MIN_DOMAIN_MEMORY_LENGTH));
+  return this._domainMemoryScratch;
+  }
+}
 Object.defineProperty(ApplicationDomain.prototype, 'domainMemory', {
   enumerable: true,
   get: function () { return this._domainMemory; },
@@ -299,105 +310,92 @@ Object.defineProperty(ApplicationDomain.prototype, 'domainMemory', {
     changeDomainMemoryUsers(memory, 1);
   },
 });
-ApplicationDomain.prototype._getDomainMemoryView = function () {
-  if (this._domainMemory) return this._domainMemory._getDomainMemoryView();
-  if (!this._domainMemoryScratch) this._domainMemoryScratch = new DataView(new ArrayBuffer(MIN_DOMAIN_MEMORY_LENGTH));
-  return this._domainMemoryScratch;
-};
 ApplicationDomain.currentDomain = new ApplicationDomain(null);
 Object.defineProperty(ApplicationDomain, 'MIN_DOMAIN_MEMORY_LENGTH', { value: MIN_DOMAIN_MEMORY_LENGTH });
 
-export function LoaderContext(checkPolicyFile, applicationDomain, securityDomain) {
-  this.checkPolicyFile = Boolean(checkPolicyFile);
-  this.applicationDomain = applicationDomain == null ? null : applicationDomain;
-  this.securityDomain = securityDomain == null ? null : securityDomain;
-  this._allowCodeImport = true;
-  this.parameters = null;
-}
-Object.defineProperty(LoaderContext.prototype, 'allowCodeImport', {
-  enumerable: true,
-  get: function () { return this._allowCodeImport; },
-  set: function (value) { this._allowCodeImport = Boolean(value); },
-});
-Object.defineProperty(LoaderContext.prototype, 'allowLoadBytesCodeExecution', {
-  get: function () { return this.allowCodeImport; },
-  set: function (value) { this.allowCodeImport = value; },
-});
+export class LoaderContext {
+  constructor(checkPolicyFile, applicationDomain, securityDomain) {
+    this.checkPolicyFile = Boolean(checkPolicyFile);
+    this.applicationDomain = applicationDomain == null ? null : applicationDomain;
+    this.securityDomain = securityDomain == null ? null : securityDomain;
+    this._allowCodeImport = true;
+    this.parameters = null;
+  }
 
-export function URLRequest(url) {
-  this.url = url || '';
-  this.method = 'GET';
-  this.data = null;
-  this.contentType = null;
-  this.requestHeaders = [];
-  this.digest = null;
+  get allowCodeImport() { return this._allowCodeImport; }
+  set allowCodeImport(value) { this._allowCodeImport = Boolean(value); }
+  get allowLoadBytesCodeExecution() { return this.allowCodeImport; }
+  set allowLoadBytesCodeExecution(value) { this.allowCodeImport = value; }
 }
-export function URLRequestHeader(name, value) {
-  this.name = name == null ? '' : String(name);
-  this.value = value == null ? '' : String(value);
+
+export class URLRequest {
+  constructor(url) {
+    this.url = url || '';
+    this.method = 'GET';
+    this.data = null;
+    this.contentType = null;
+    this.requestHeaders = [];
+    this.digest = null;
+  }
 }
-export function URLVariables(source) {
-  if (source != null && String(source) !== '') URLVariables.prototype.decode.call(this, source);
+
+export class URLRequestHeader {
+  constructor(name, value) {
+    this.name = name == null ? '' : String(name);
+    this.value = value == null ? '' : String(value);
+  }
 }
-URLVariables.prototype.decode = function (source) {
-  for (var part of String(source).split('&')) {
-    var equals = part.indexOf('=');
-    if (equals < 0) {
-      var error = new Error('Error #2101: URLVariables requires a URL-encoded name/value pair.');
-      error.errorID = 2101;
-      throw error;
+export class URLVariables {
+  constructor(source) {
+    if (source != null && String(source) !== '') this.decode(source);
+  }
+
+  decode(source) {
+    for (var part of String(source).split('&')) {
+      var equals = part.indexOf('=');
+      if (equals < 0) {
+        var error = new Error('Error #2101: URLVariables requires a URL-encoded name/value pair.');
+        error.errorID = 2101;
+        throw error;
+      }
+      var name = decodeURIComponent(part.slice(0, equals).replace(/\+/g, ' '));
+      var value = decodeURIComponent(part.slice(equals + 1).replace(/\+/g, ' '));
+      var current = Object.prototype.hasOwnProperty.call(this, name) ? this[name] : undefined;
+      if (Array.isArray(current)) current.push(value);
+      else Object.defineProperty(this, name, { configurable: true, enumerable: true, writable: true,
+        value: current == null ? value : [current, value] });
     }
-    var name = decodeURIComponent(part.slice(0, equals).replace(/\+/g, ' '));
-    var value = decodeURIComponent(part.slice(equals + 1).replace(/\+/g, ' '));
-    var current = Object.prototype.hasOwnProperty.call(this, name) ? this[name] : undefined;
-    if (Array.isArray(current)) current.push(value);
-    else Object.defineProperty(this, name, { configurable: true, enumerable: true, writable: true,
-      value: current == null ? value : [current, value] });
   }
-};
-URLVariables.prototype.toString = function () {
-  var out = [];
-  for (var name of Object.keys(this)) {
-    var value = this[name];
-    if (typeof value === 'function') continue;
-    var key = encodeURIComponent(name) + '=';
-    for (var item of Array.isArray(value) ? value : [value]) out.push(key + encodeURIComponent(String(item)));
+
+  toString() {
+    var out = [];
+    for (var name of Object.keys(this)) {
+      var value = this[name];
+      if (typeof value === 'function') continue;
+      var key = encodeURIComponent(name) + '=';
+      for (var item of Array.isArray(value) ? value : [value]) out.push(key + encodeURIComponent(String(item)));
+    }
+    return out.join('&');
   }
-  return out.join('&');
-};
+}
 export var localConnectionReceivers = new Map();
 export var localConnectionStates = new WeakMap();
 export var localConnectionRestricted = new Set(['send', 'connect', 'close', 'allowDomain', 'allowInsecureDomain',
   'client', 'domain', 'onStatus', 'prototype', 'addEventListener', 'removeEventListener', 'dispatchEvent',
   'hasEventListener', 'willTrigger']);
 
-export function LocalConnection() {
-  EventDispatcher.call(this);
-  this.client = this;
-  localConnectionStates.set(this, {
-    domain: securityHost(global.location && (global.location.hostname || global.location.host)) || 'localhost',
-    secure: !!global.location && global.location.protocol === 'https:',
-    allowed: [], insecure: [], registration: null, legacy: false,
-  });
-}
-LocalConnection.prototype = Object.create(EventDispatcher.prototype);
-LocalConnection.prototype.constructor = LocalConnection;
-Object.defineProperty(LocalConnection.prototype, 'domain', { get: function () { return localConnectionStates.get(this).domain; } });
+export class LocalConnection extends EventDispatcher {
+  constructor() {
+    super();
+    this.client = this;
+    localConnectionStates.set(this, {
+      domain: securityHost(global.location && (global.location.hostname || global.location.host)) || 'localhost',
+      secure: !!global.location && global.location.protocol === 'https:',
+      allowed: [], insecure: [], registration: null, legacy: false,
+    });
+  }
 
-export function localConnectionArgument(message) {
-  var error = new Error(message);
-  error.name = 'ArgumentError';
-  return error;
-}
-
-export function localConnectionName(value) {
-  if (value == null) throw new TypeError('A LocalConnection name must be non-null');
-  var name = String(value);
-  if (!name || /[\x00-\x1f\x7f]/.test(name)) throw localConnectionArgument('Invalid LocalConnection name');
-  return name;
-}
-
-LocalConnection.prototype.connect = function (value) {
+  connect(value) {
   var name = localConnectionName(value);
   var state = localConnectionStates.get(this);
   if (name.includes(':')) throw localConnectionArgument('A receiving LocalConnection name cannot contain a colon');
@@ -405,42 +403,24 @@ LocalConnection.prototype.connect = function (value) {
   if (state.registration || localConnectionReceivers.has(key)) throw localConnectionArgument('LocalConnection name is already in use');
   state.registration = { receiver: this, key: key };
   localConnectionReceivers.set(key, state.registration);
-};
-LocalConnection.prototype.close = function () {
+  }
+
+  close() {
   var state = localConnectionStates.get(this);
   if (!state.registration) throw localConnectionArgument('LocalConnection is not connected');
   localConnectionReceivers.delete(state.registration.key);
   state.registration = null;
-};
-LocalConnection.prototype.allowDomain = function (...domains) {
+  }
+
+  allowDomain(...domains) {
   localConnectionStates.get(this).allowed.push(...domains.map(String));
-};
-LocalConnection.prototype.allowInsecureDomain = function (...domains) {
+  }
+
+  allowInsecureDomain(...domains) {
   localConnectionStates.get(this).insecure.push(...domains.map(String));
-};
-
-export function localConnectionCallback(client, name) {
-  if (client == null || typeof client !== 'object') return null;
-  for (var target = client; target && target !== Object.prototype && target !== EventDispatcher.prototype &&
-       target !== LocalConnection.prototype && target !== Avm1LocalConnection.prototype; target = Object.getPrototypeOf(target)) {
-    var property = Object.getOwnPropertyDescriptor(target, name);
-    if (property) return typeof property.value === 'function' ? property.value : null;
   }
-  return null;
-}
 
-export function localConnectionAllows(receiver, sender) {
-  var state = localConnectionStates.get(receiver);
-  var insecure = state.secure && !sender.secure;
-  if (state.legacy) {
-    var policy = localConnectionCallback(receiver, insecure ? 'allowInsecureDomain' : 'allowDomain');
-    if (policy) return policy.call(receiver, sender.domain) === true;
-  }
-  return (!insecure && state.domain === sender.domain) || (insecure ? state.insecure : state.allowed)
-    .some(function (rule) { return domainMatches(rule, sender.domain); });
-}
-
-LocalConnection.prototype.send = function (connectionName, methodName, ...args) {
+  send(connectionName, methodName, ...args) {
   var name = localConnectionName(connectionName);
   var method = localConnectionName(methodName);
   if (localConnectionRestricted.has(method) || Object.prototype.hasOwnProperty.call(Object.prototype, method)) {
@@ -488,41 +468,76 @@ LocalConnection.prototype.send = function (connectionName, methodName, ...args) 
       else if (typeof System.onStatus === 'function') System.onStatus({ level: level, code: '' });
     } else EventDispatcher.prototype.dispatchEvent.call(sender, new StatusEvent(StatusEvent.STATUS, false, false, '', level));
   }, 0);
-};
-
-export function Avm1LocalConnection() {
-  LocalConnection.call(this);
-  localConnectionStates.get(this).legacy = true;
+  }
 }
-Avm1LocalConnection.prototype = Object.create(LocalConnection.prototype, { constructor: { value: Avm1LocalConnection } });
+Object.defineProperty(LocalConnection.prototype, 'domain', { get: function () { return localConnectionStates.get(this).domain; } });
+
+export function localConnectionArgument(message) {
+  var error = new Error(message);
+  error.name = 'ArgumentError';
+  return error;
+}
+
+export function localConnectionName(value) {
+  if (value == null) throw new TypeError('A LocalConnection name must be non-null');
+  var name = String(value);
+  if (!name || /[\x00-\x1f\x7f]/.test(name)) throw localConnectionArgument('Invalid LocalConnection name');
+  return name;
+}
+
+export function localConnectionCallback(client, name) {
+  if (client == null || typeof client !== 'object') return null;
+  for (var target = client; target && target !== Object.prototype && target !== EventDispatcher.prototype &&
+       target !== LocalConnection.prototype && target !== Avm1LocalConnection.prototype; target = Object.getPrototypeOf(target)) {
+    var property = Object.getOwnPropertyDescriptor(target, name);
+    if (property) return typeof property.value === 'function' ? property.value : null;
+  }
+  return null;
+}
+
+export function localConnectionAllows(receiver, sender) {
+  var state = localConnectionStates.get(receiver);
+  var insecure = state.secure && !sender.secure;
+  if (state.legacy) {
+    var policy = localConnectionCallback(receiver, insecure ? 'allowInsecureDomain' : 'allowDomain');
+    if (policy) return policy.call(receiver, sender.domain) === true;
+  }
+  return (!insecure && state.domain === sender.domain) || (insecure ? state.insecure : state.allowed)
+    .some(function (rule) { return domainMatches(rule, sender.domain); });
+}
+
+export class Avm1LocalConnection extends LocalConnection {
+  constructor() {
+    super();
+    localConnectionStates.get(this).legacy = true;
+  }
+
+  connect(name) {
+    try { super.connect(name); return true; } catch (_) { return false; }
+  }
+
+  send(...args) {
+    try { super.send(...args); return true; } catch (_) { return false; }
+  }
+
+  close() {
+    if (localConnectionStates.get(this).registration) super.close();
+  }
+}
 Object.defineProperty(Avm1LocalConnection.prototype, 'domain', { value: function () { return localConnectionStates.get(this).domain; } });
 Avm1LocalConnection.prototype.allowDomain = Avm1LocalConnection.prototype.allowInsecureDomain = undefined;
-Avm1LocalConnection.prototype.connect = function (name) {
-  try { LocalConnection.prototype.connect.call(this, name); return true; } catch (_) { return false; }
-};
-Avm1LocalConnection.prototype.send = function (...args) {
-  try { LocalConnection.prototype.send.apply(this, args); return true; } catch (_) { return false; }
-};
-Avm1LocalConnection.prototype.close = function () {
-  if (localConnectionStates.get(this).registration) LocalConnection.prototype.close.call(this);
-};
 
 export var pendingSocketFailures = new WeakMap();
-export function Socket(host, port) {
-  EventDispatcher.call(this);
-  this.endian = Endian.BIG_ENDIAN;
-  this.objectEncoding = ByteArray.defaultObjectEncoding;
-  this.timeout = 20000;
-  if (host != null || (port | 0) !== 0) this.connect(host, port);
-}
-Socket.prototype = Object.create(EventDispatcher.prototype, { constructor: { value: Socket } });
-Object.defineProperties(Socket.prototype, {
-  connected: { get: function () { return false; } },
-  bytesAvailable: { get: function () { return 0; } },
-  bytesPending: { get: function () { return 0; } },
-});
-export function socketNotOpen() { throw new Error('Socket is not open'); }
-Socket.prototype.connect = function (host, port) {
+export class Socket extends EventDispatcher {
+  constructor(host, port) {
+    super();
+    this.endian = Endian.BIG_ENDIAN;
+    this.objectEncoding = ByteArray.defaultObjectEncoding;
+    this.timeout = 20000;
+    if (host != null || (port | 0) !== 0) this.connect(host, port);
+  }
+
+  connect(host, port) {
   port |= 0;
   if (port < 0 || port > 65535) {
     var error = new Error('Socket port is outside the TCP range');
@@ -541,13 +556,21 @@ Socket.prototype.connect = function (host, port) {
       'Raw TCP sockets are unavailable in this browser.'));
   }, 0);
   pendingSocketFailures.set(socket, failure);
-};
-Socket.prototype.close = function () {
+  }
+
+  close() {
   var failure = pendingSocketFailures.get(this);
   if (failure == null) socketNotOpen();
   pendingSocketFailures.delete(this);
   clearTimeout(failure);
-};
+  }
+}
+Object.defineProperties(Socket.prototype, {
+  connected: { get: function () { return false; } },
+  bytesAvailable: { get: function () { return 0; } },
+  bytesPending: { get: function () { return 0; } },
+});
+export function socketNotOpen() { throw new Error('Socket is not open'); }
 for (var socketOperation of [
   'flush', 'readBoolean', 'readByte', 'readBytes', 'readDouble', 'readFloat', 'readInt', 'readMultiByte',
   'readObject', 'readShort', 'readUnsignedByte', 'readUnsignedInt', 'readUnsignedShort', 'readUTF', 'readUTFBytes',
@@ -555,68 +578,25 @@ for (var socketOperation of [
   'writeObject', 'writeShort', 'writeUnsignedInt', 'writeUTF', 'writeUTFBytes',
 ]) Socket.prototype[socketOperation] = socketNotOpen;
 
-export var URLLoaderDataFormat = { TEXT: 'text', BINARY: 'binary', VARIABLES: 'variables' };
-
-export function URLLoader(request) {
-  EventDispatcher.call(this);
-  this.data = null;
-  this.dataFormat = URLLoaderDataFormat.TEXT;
-  this.bytesLoaded = 0;
-  this.bytesTotal = 0;
-  this.status = 0;
-  this._xhr = null;
-  this._loadGeneration = 0;
-  if (request != null) this.load(request);
-}
-URLLoader.prototype = Object.create(EventDispatcher.prototype);
-URLLoader.prototype.constructor = URLLoader;
-
-export function notifyURLLoader(loader, event) {
-  try { loader.dispatchEvent(event); } catch (_) {}
+export class URLLoaderDataFormat {
+  static TEXT = 'text';
+  static BINARY = 'binary';
+  static VARIABLES = 'variables';
 }
 
-export function requestBody(data) {
-  if (data == null) return null;
-  if (data instanceof URLVariables || Object.getPrototypeOf(data) === Object.prototype) {
-    return URLVariables.prototype.toString.call(data);
+export class URLLoader extends EventDispatcher {
+  constructor(request) {
+    super();
+    this.data = null;
+    this.dataFormat = URLLoaderDataFormat.TEXT;
+    this.bytesLoaded = 0;
+    this.bytesTotal = 0;
+    this.status = 0;
+    this._xhr = null;
+    this._loadGeneration = 0;
+    if (request != null) this.load(request);
   }
-  if (data instanceof ByteArray) return data._getU8().slice();
-  if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) return data;
-  return String(data);
-}
-
-export function requestQueryURL(url, query) {
-  if (!query) return url;
-  var start = url.indexOf('#');
-  var fragment = start < 0 ? '' : url.slice(start);
-  var base = start < 0 ? url : url.slice(0, start);
-  var separator = !base.includes('?') ? '?' : /[?&]$/.test(base) ? '' : '&';
-  return base + separator + query + fragment;
-}
-
-export function responseAddress(url) {
-  try {
-    var absolute = new URL(url, global.location?.href);
-    absolute.hash = '';
-    return absolute.href;
-  } catch (_) { return url.split('#')[0]; }
-}
-
-export function xhrResponseBytes(xhr) {
-  if (xhr.response instanceof ArrayBuffer) return new Uint8Array(xhr.response);
-  if (ArrayBuffer.isView(xhr.response)) return new Uint8Array(xhr.response.buffer, xhr.response.byteOffset, xhr.response.byteLength);
-  var text = xhr.response || '';
-  try { text = xhr.responseText ?? text; } catch (_) {}
-  return new TextEncoder().encode(String(text));
-}
-
-export function urlLoaderText(bytes) {
-  var encoding = bytes[0] === 0xff && bytes[1] === 0xfe ? 'utf-16le' :
-    bytes[0] === 0xfe && bytes[1] === 0xff ? 'utf-16be' : 'utf-8';
-  return new TextDecoder(encoding).decode(bytes);
-}
-
-URLLoader.prototype.load = function (request) {
+  load(request) {
   this.close();
   var generation = this._loadGeneration;
   this.status = 0;
@@ -648,17 +628,15 @@ URLLoader.prototype.load = function (request) {
       if (self._loadGeneration === generation) self._loadRequest(request, url, method, body, form, generation);
     });
   } else this._loadRequest(request, url, method, body, form, generation);
-};
-
-URLLoader.prototype._deferError = function (generation, message) {
+}
+  _deferError(generation, message) {
   var self = this;
   setTimeout(function () {
     if (self._loadGeneration !== generation) return;
     notifyURLLoader(self, new IOErrorEvent(IOErrorEvent.IO_ERROR, false, false, message, 2032));
   }, 0);
-};
-
-URLLoader.prototype._loadRequest = function (request, url, method, body, form, generation) {
+}
+  _loadRequest(request, url, method, body, form, generation) {
   var self = this;
   var xhr, opened = false, responseStatus = null, lastProgress = null;
   var address = responseAddress(url);
@@ -770,17 +748,72 @@ URLLoader.prototype._loadRequest = function (request, url, method, body, form, g
     this._xhr = null;
     this._deferError(generation, error.message);
   }
-};
-
-URLLoader.prototype.close = function () {
+}
+  close() {
   this._loadGeneration++;
   var xhr = this._xhr;
   this._xhr = null;
   if (xhr) {
     try { xhr.abort(); } catch (_) {}
   }
-};
-export var URLRequestMethod = { GET: 'GET', POST: 'POST', PUT: 'PUT', DELETE: 'DELETE' };
+}
+}
+
+export function notifyURLLoader(loader, event) {
+  try { loader.dispatchEvent(event); } catch (_) {}
+}
+
+export function requestBody(data) {
+  if (data == null) return null;
+  if (data instanceof URLVariables || Object.getPrototypeOf(data) === Object.prototype) {
+    return URLVariables.prototype.toString.call(data);
+  }
+  if (data instanceof ByteArray) return data._getU8().slice();
+  if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) return data;
+  return String(data);
+}
+
+export function requestQueryURL(url, query) {
+  if (!query) return url;
+  var start = url.indexOf('#');
+  var fragment = start < 0 ? '' : url.slice(start);
+  var base = start < 0 ? url : url.slice(0, start);
+  var separator = !base.includes('?') ? '?' : /[?&]$/.test(base) ? '' : '&';
+  return base + separator + query + fragment;
+}
+
+export function responseAddress(url) {
+  try {
+    var absolute = new URL(url, global.location?.href);
+    absolute.hash = '';
+    return absolute.href;
+  } catch (_) { return url.split('#')[0]; }
+}
+
+export function xhrResponseBytes(xhr) {
+  if (xhr.response instanceof ArrayBuffer) return new Uint8Array(xhr.response);
+  if (ArrayBuffer.isView(xhr.response)) return new Uint8Array(xhr.response.buffer, xhr.response.byteOffset, xhr.response.byteLength);
+  var text = xhr.response || '';
+  try { text = xhr.responseText ?? text; } catch (_) {}
+  return new TextEncoder().encode(String(text));
+}
+
+export function urlLoaderText(bytes) {
+  var encoding = bytes[0] === 0xff && bytes[1] === 0xfe ? 'utf-16le' :
+    bytes[0] === 0xfe && bytes[1] === 0xff ? 'utf-16be' : 'utf-8';
+  return new TextDecoder(encoding).decode(bytes);
+}
+
+
+
+
+
+export class URLRequestMethod {
+  static GET = 'GET';
+  static POST = 'POST';
+  static PUT = 'PUT';
+  static DELETE = 'DELETE';
+}
 
 export function navigateToURL(request, windowName) {
   var url = request && (request.url || request);

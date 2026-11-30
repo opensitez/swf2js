@@ -20,12 +20,19 @@ function push(...values) {
 
 function movieWithActions(actions, setup, frames = [{ places: [] }], extraCharacters = {}) {
   const listeners = {};
+  const windowListeners = {};
   const canvas = {
     style: {}, width: 240, height: 200,
-    addEventListener(name, listener) { listeners[name] = listener; },
+    addEventListener(name, listener) { (listeners[name] ??= []).push(listener); },
     getBoundingClientRect() { return { left: 10, top: 20, width: 120, height: 100 }; },
   };
-  const sandbox = { document: { getElementById: () => canvas }, requestAnimationFrame: () => 1 };
+  const sandbox = {
+    document: { getElementById: () => canvas },
+    requestAnimationFrame: () => 1,
+    PointerEvent: function PointerEvent() {},
+    addEventListener(name, listener) { (windowListeners[name] ??= []).push(listener); },
+  };
+  sandbox.window = sandbox;
   const sequence = [{ places: [] }, { places: [] }, { places: [] }];
   const engine = generateTimelineEngine({ frames, characters: {
     7: { type: 'sprite', frames: sequence }, ...extraCharacters,
@@ -43,8 +50,11 @@ function movieWithActions(actions, setup, frames = [{ places: [] }], extraCharac
     ] });
   `, sandbox);
   return Object.assign(movie, {
-    pointer(x, y) {
-      listeners.pointermove({ clientX: 10 + x / 2, clientY: 20 + y / 2 });
+    pointer(x, y, { outside = false } = {}) {
+      const event = { clientX: 10 + x / 2, clientY: 20 + y / 2, isPrimary: true,
+        target: outside ? sandbox.document : canvas };
+      const bucket = outside ? windowListeners.pointermove : listeners.pointermove;
+      for (const listener of bucket ?? []) listener(event);
     },
     execute(index) { movie.run[index].call(movie.root); },
   });
@@ -281,6 +291,46 @@ describe('AVM1 clone and drag actions', () => {
     timeline.tick();
     expect(outer.currentFrame).toBe(3);
     expect(inner.currentFrame).toBe(3);
+  });
+
+  it('keeps an authored clip swapped to a negative depth when its placement ends', () => {
+    const frames = [
+      { frameIndex: 0, places: [{ depth: 1, characterId: 7, name: 'outer' }] },
+      { frameIndex: 1, removes: [1] },
+    ];
+    const { root, timeline } = movieWithActions([], 'timeline.enter();', frames);
+    const outer = root.outer;
+    const original = outer.getDepth();
+    outer.swapDepths(-5);
+    expect(outer.getDepth()).toBe(-5);
+    timeline.tick();
+    expect(outer.parent).toBe(root);
+    expect(root.outer).toBe(outer);
+    expect(root.getInstanceAtDepth(-5)).toBe(outer);
+    expect(root.getInstanceAtDepth(original)).toBeUndefined();
+  });
+
+  it('ignores a later timeline move after two authored clips exchange negative depths', () => {
+    const still = { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
+    const moved = { a: 1, b: 0, c: 0, d: 1, tx: 400, ty: 0 };
+    const frames = [
+      { frameIndex: 0, places: [
+        { depth: 1, characterId: 7, name: 'left', matrix: still },
+        { depth: 2, characterId: 7, name: 'right', matrix: still },
+      ] },
+      { frameIndex: 1, places: [{ depth: 2, move: true, matrix: moved }] },
+    ];
+    const { root, timeline } = movieWithActions([], 'timeline.enter();', frames);
+    const left = root.left;
+    const right = root.right;
+    const leftDepth = left.getDepth();
+    const rightDepth = right.getDepth();
+    left.swapDepths(right);
+    expect([left.getDepth(), right.getDepth()]).toEqual([rightDepth, leftDepth]);
+    timeline.tick();
+    expect([left.x, right.x]).toEqual([0, 0]);
+    expect(root.getInstanceAtDepth(leftDepth)).toBe(right);
+    expect(root.getInstanceAtDepth(rightDepth)).toBe(left);
   });
 
   it('runs authored frame scripts on each placed instance and never on the library template', () => {
@@ -550,5 +600,27 @@ describe('AVM1 clone and drag actions', () => {
     movie.pointer(4, 130);
     expect(handle.x).toBeCloseTo(8);
     expect(handle.y).toBeCloseTo(6);
+  });
+
+  it('keeps ActionStartDrag tracking after the pointer leaves the canvas', () => {
+    const movie = movieWithActions([
+      [...push(true, '/piece'), 0x27],
+      [0x28],
+    ], `
+      var piece = root.createEmptyMovieClip('piece', 1);
+      Object.assign(piece, { x: 40, y: 30 });
+      timeline.enter();
+    `);
+    movie.pointer(50, 40);
+    movie.execute(0);
+    const piece = movie.root.piece;
+    expect([piece.x, piece.y]).toEqual([50, 40]);
+    movie.pointer(90, 80, { outside: true });
+    expect([piece.x, piece.y]).toEqual([90, 80]);
+    movie.pointer(-20, -10, { outside: true });
+    expect([piece.x, piece.y]).toEqual([-20, -10]);
+    movie.execute(1);
+    movie.pointer(10, 10, { outside: true });
+    expect([piece.x, piece.y]).toEqual([-20, -10]);
   });
 });

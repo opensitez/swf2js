@@ -193,6 +193,28 @@ describe('DisplayObject enterFrame broadcasts', () => {
     expect(clock.hasEventListener(Event.ENTER_FRAME)).toBe(false);
     expect(pulses).toBe(1);
   });
+
+  it('broadcasts frameConstructed and exitFrame to a detached display object on every pulse', () => {
+    const runtime = makeRuntime();
+    const { stage, builtins: { Event, Shape, Sprite } } = runtime;
+    const parent = new Sprite();
+    const clock = parent.addChild(new Shape());
+    const seen = [];
+    for (const type of [Event.ENTER_FRAME, Event.FRAME_CONSTRUCTED, Event.EXIT_FRAME]) {
+      clock.addEventListener(type, event => seen.push([type, event.target === clock, event.eventPhase]));
+    }
+    runtime.pulseFrameEvents();
+    stage.addChild(parent);
+    runtime.pulseFrameEvents();
+    stage.removeChild(parent);
+    runtime.pulseFrameEvents();
+    const sample = [true, Event.AT_TARGET];
+    expect(seen).toEqual([
+      [Event.ENTER_FRAME, ...sample], [Event.FRAME_CONSTRUCTED, ...sample], [Event.EXIT_FRAME, ...sample],
+      [Event.ENTER_FRAME, ...sample], [Event.FRAME_CONSTRUCTED, ...sample], [Event.EXIT_FRAME, ...sample],
+      [Event.ENTER_FRAME, ...sample], [Event.FRAME_CONSTRUCTED, ...sample], [Event.EXIT_FRAME, ...sample],
+    ]);
+  });
 });
 
 describe('DisplayObjectContainer lifecycle events', () => {

@@ -108,4 +108,12 @@ describe('nested clip-depth masks', () => {
     expect(engine).toContain("globalCompositeOperation = 'destination-in'");
     expect(() => acorn.parse(engine, { ecmaVersion: 2020 })).not.toThrow();
   });
+
+  it('drops a clip-depth mask after its placement is released', () => {
+    const entry = { 1: { characterId: 9, clipDepth: 4, matrix: matrix() } };
+    const live = { _swoofAs3TimelineAttached: true, parent: {} };
+    expect(collectClipDepthMasks(2, entry, null, () => live)).toHaveLength(1);
+    const released = { _swoofReleasedFromTimeline: true, _swoofAs3TimelineAttached: true, parent: null };
+    expect(collectClipDepthMasks(2, entry, null, () => released)).toEqual([]);
+  });
 });

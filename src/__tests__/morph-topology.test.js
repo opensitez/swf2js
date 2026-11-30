@@ -96,7 +96,7 @@ describe('morph contour alignment', () => {
   });
 
   it('keeps paired paths aligned across real MorphShape corpus entries', async () => {
-    const bytes = new Uint8Array(readFileSync('Swf/plazma-burst-2.swf'));
+    const bytes = new Uint8Array(readFileSync('archive/Swf/plazma-burst-2.swf'));
     const { doc } = await parse(bytes);
     const { tags, symbolTable } = decode(doc);
     const { characters } = buildDisplayList(tags, symbolTable);
@@ -126,17 +126,17 @@ describe('live morph geometry', () => {
 
   it.each([
     {
-      file: 'flasharchive/Super Mario 63.swf', sprite: 6420, morph: 6417, avm1: true,
+      file: 'archive/flasharchive/Super Mario 63.swf', sprite: 6420, morph: 6417, avm1: true,
       startFrame: 5, finishFrame: 64, originalWidth: 53, widthAtFinish: 671.4751916, point: [250, -8],
       hitsAtStart: false,
     },
     {
-      file: 'Swf/age-of-war.swf', sprite: 69, morph: 63, avm1: true,
+      file: 'archive/Swf/age-of-war.swf', sprite: 69, morph: 63, avm1: true,
       startFrame: 383, finishFrame: 606, originalWidth: 55.55, widthAtFinish: 27.8, point: [20, 0],
       hitsAtStart: true,
     },
     {
-      file: 'Swf/plazma-burst-2.swf', sprite: 932, morph: 931, avm1: false,
+      file: 'archive/Swf/plazma-burst-2.swf', sprite: 932, morph: 931, avm1: false,
       startFrame: 1, finishFrame: 26, originalWidth: 332, widthAtFinish: 195.4602884, point: [120, 0],
       hitsAtStart: true,
     },

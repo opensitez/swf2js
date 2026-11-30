@@ -57,3 +57,43 @@ it('stops all repeated script channels matching the AVM1 target and optional att
     global: [true, true, true, false, true],
   });
 });
+
+it('initializes Sound state when an AS2 subclass calls super() into the host class', () => {
+  class Audio {
+    paused = true;
+    cloneNode() { return new Audio(); }
+    addEventListener() {}
+    removeEventListener() {}
+    play() { this.paused = false; }
+    pause() { this.paused = true; }
+  }
+  const result = runInNewContext(`
+    ${SWFLIB_SOURCE}
+    __swoof_swflib.timelineHelpers = ${timelineHelpersSource()};
+    const createAvm1Runtime = ${AVM1_RUNTIME_FACTORY_SOURCE};
+    const avm1 = createAvm1Runtime({
+      global: globalThis, runtime: __swoof_swflib, swfVersion: 8,
+      exportAssets: [{ name: 'shot', id: 7 }],
+      characters: {}, displayList: {}, spritePlay: {}, frames: [], frameScripts: [], spriteFrameScripts: {},
+      loaded: { 7: new Audio() },
+    });
+    const HostSound = avm1.globals.Sound;
+    const { _avm1Extend, _avm1Super, _avm1MarkBytecodeFunction, _callMethod } = avm1;
+    const NewSound = _avm1MarkBytecodeFunction(function NewSound(target, linkage) {
+      const superRef = _avm1Super(this, NewSound);
+      _callMethod(superRef, '', [target]);
+      this.attachSound(linkage);
+    });
+    _avm1Extend(NewSound, HostSound);
+    // Construct the same way AVM1 bytecode does for DefineFunction classes.
+    const instance = Object.create(NewSound.prototype);
+    NewSound.call(instance, null, 'shot');
+    const channel = instance.start(0, 1);
+    ({
+      hasChannels: instance._channels instanceof Set,
+      played: Boolean(channel && !channel._stopped),
+    });
+  `, { Audio });
+  expect(result.hasChannels).toBe(true);
+  expect(result.played).toBe(true);
+});

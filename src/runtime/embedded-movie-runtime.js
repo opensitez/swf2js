@@ -83,6 +83,10 @@ export function createEmbeddedMovieRuntime(hostRuntime, hostGlobal, environment,
   childGlobal.Timer = timers.Timer;
   Object.assign(childGlobal, timers.scheduling);
   childGlobal.flash = Object.assign({}, hostGlobal.flash, runtime.packages);
+  // The movie script rebinds `globalThis` to childGlobal. Its rewritten
+  // `globalThis.swoof.*` names must see this movie's Loader, Timer, Sound,
+  // TextBlock, and ApplicationDomain, not the host copies inherited from the page.
+  childGlobal.swoof = Object.assign({}, hostGlobal.swoof, runtime.packages);
 
   var canvas = hostGlobal.document.createElement('canvas');
   canvas.width = metadata.stageW;
@@ -126,7 +130,8 @@ export function createEmbeddedMovieRuntime(hostRuntime, hostGlobal, environment,
 
     var constructingDocumentClass = null;
     function bindConstructingDocument(instance) {
-      if (!constructingDocumentClass || instance.constructor !== constructingDocumentClass) return false;
+      // Use instanceof so Proxy-wrapped constructors (MovieClip cast export) still match.
+      if (!constructingDocumentClass || !(instance instanceof constructingDocumentClass)) return false;
       instance.root = instance;
       instance.loaderInfo = environment.loaderInfo;
       instance.stage = environment.loader && environment.loader.stage || null;

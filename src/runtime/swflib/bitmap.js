@@ -8,24 +8,25 @@ import { BevelFilter, BlurFilter, ColorMatrixFilter, ConvolutionFilter, Displace
 import { Matrix, Point, Rectangle, Vector } from './geom.js';
 import { applyDisplayEffects, blendModeToCanvas, blurPixels, colorMatrixPixels, convolvePixels, displaceBitmapPixels, effectBlurPlan, effectContourPlan, effectShadowPlan, filterBitmapContour, filterBitmapShadow, makeEffectCanvas, renderDisplayTree, setCanvasMatrix } from './render.js';
 
-export function BitmapData(w, h, transparent, fillColor) {
-  this.width = Math.max(0, w | 0);
-  this.height = Math.max(0, h | 0);
-  this.transparent = transparent !== false;
-  this.rect = new Rectangle(0, 0, this.width, this.height);
-  this._canvas = null;
-  this._ctx = null;
-  this._img = null;
-  if (this.width && this.height && typeof document !== 'undefined') {
+export class BitmapData {
+  constructor(w, h, transparent, fillColor) {
+    this.width = Math.max(0, w | 0);
+    this.height = Math.max(0, h | 0);
+    this.transparent = transparent !== false;
+    this.rect = new Rectangle(0, 0, this.width, this.height);
+    this._canvas = null;
+    this._ctx = null;
+    this._img = null;
+    if (this.width && this.height && typeof document !== 'undefined') {
     this._canvas = document.createElement('canvas');
     this._canvas.width = this.width;
     this._canvas.height = this.height;
     this._ctx = this._canvas.getContext('2d', { willReadFrequently: true });
     this._img = this._canvas;
     if (fillColor != null) this.fillRect(this.rect, fillColor >>> 0);
+    }
   }
-}
-BitmapData.prototype._ensure = function () {
+  _ensure() {
   if (this._ctx) return true;
   if (!this.width || !this.height || typeof document === 'undefined') return false;
   var backing = this._img;
@@ -37,16 +38,16 @@ BitmapData.prototype._ensure = function () {
   if (backing) this._ctx.drawImage(backing, 0, 0);
   this._img = this._canvas;
   return true;
-};
-BitmapData.prototype.clone = function () {
+  }
+  clone() {
   var b = new BitmapData(this.width, this.height, this.transparent);
   if (this._canvas && b._ensure()) b._ctx.drawImage(this._canvas, 0, 0);
   else if (this._img && b._ensure()) {
     try { b._ctx.drawImage(this._img, 0, 0); } catch (_) {}
   }
   return b;
-};
-BitmapData.prototype.dispose = function () {
+  }
+  dispose() {
   this._disposed = true;
   this._lockedDisplayImage = null;
   this._ctx = null;
@@ -54,11 +55,11 @@ BitmapData.prototype.dispose = function () {
   this._img = null;
   this.width = 0;
   this.height = 0;
-};
-BitmapData.prototype._getDisplayImage = function () {
+  }
+  _getDisplayImage() {
   return bitmapDisplayImage(this);
-};
-BitmapData.prototype.lock = function () {
+  }
+  lock() {
   if (this._lockedDisplayImage || this._disposed || !this.width || !this.height) return;
   var snapshot = makeEffectCanvas(this);
   var context = snapshot?.getContext('2d');
@@ -68,13 +69,13 @@ BitmapData.prototype.lock = function () {
     if (source) context.drawImage(source, 0, 0);
     this._lockedDisplayImage = snapshot;
   } catch (_) {}
-};
-BitmapData.prototype.unlock = function (changeRect) {
+  }
+  unlock(changeRect) {
   // changeRect is a dirty repaint hint. The Canvas renderer repaints the
   // whole display list, so release the shared snapshot on every unlock.
   this._lockedDisplayImage = null;
-};
-BitmapData.prototype.fillRect = function (rect, color) {
+  }
+  fillRect(rect, color) {
   if (!this._ensure() || !rect) return;
   var a = this.transparent ? ((color >>> 24) & 255) / 255 : 1;
   var r = (color >>> 16) & 255;
@@ -82,8 +83,8 @@ BitmapData.prototype.fillRect = function (rect, color) {
   var b = color & 255;
   this._ctx.fillStyle = 'rgba(' + r + ',' + g + ',' + b + ',' + a + ')';
   this._ctx.fillRect(rect.x || 0, rect.y || 0, rect.width || 0, rect.height || 0);
-};
-BitmapData.prototype.floodFill = function (x, y, color) {
+  }
+  floodFill(x, y, color) {
   x |= 0; y |= 0;
   var width = this.width, height = this.height, transparent = this.transparent;
   if (x < 0 || y < 0 || x >= width || y >= height || !this._ensure()) return;
@@ -129,8 +130,8 @@ BitmapData.prototype.floodFill = function (x, y, color) {
     }
     this._ctx.putImageData(image, 0, 0, minX, minY, maxX - minX + 1, maxY - minY + 1);
   } catch (_) {}
-};
-BitmapData.prototype.compare = function (other) {
+  }
+  compare(other) {
   if (!(other instanceof BitmapData)) throw new TypeError('Expected a BitmapData to compare');
   if (this._disposed || other._disposed) {
     var error = new Error('Invalid BitmapData');
@@ -173,8 +174,8 @@ BitmapData.prototype.compare = function (other) {
     result._ctx.putImageData(image, 0, y);
   }
   return result || 0;
-};
-BitmapData.prototype.pixelDissolve = function (source, sourceRect, destPoint, randomSeed, numPixels, fillColor) {
+  }
+  pixelDissolve(source, sourceRect, destPoint, randomSeed, numPixels, fillColor) {
   if (!(source instanceof BitmapData) || !sourceRect || !destPoint) {
     throw new TypeError('Expected a source bitmap, source rectangle and destination point');
   }
@@ -227,33 +228,8 @@ BitmapData.prototype.pixelDissolve = function (source, sourceRect, destPoint, ra
     this._ctx.putImageData(destination, dx + left, dy + top);
   } catch (_) {}
   return cursor | 0;
-};
-export function bitmapShadowPlan(filter) {
-  if (filter instanceof GlowFilter) return effectShadowPlan(filter, 'glow');
-  if (filter instanceof DropShadowFilter) return effectShadowPlan(filter, 'shadow');
-  return null;
-}
-
-export function bitmapContourPlan(filter) {
-  if (filter instanceof BevelFilter) return effectContourPlan(filter, 'bevel');
-  if (filter instanceof GradientBevelFilter) return effectContourPlan(filter, 'gradientBevel');
-  if (filter instanceof GradientGlowFilter) return effectContourPlan(filter, 'gradientGlow');
-  return null;
-}
-
-export function bitmapFilterMargins(blur, effect) {
-  if (!blur || effect?.inner) return { left: 0, right: 0, top: 0, bottom: 0 };
-  var x = Math.ceil(blur.radiusX) * blur.passes, y = Math.ceil(blur.radiusY) * blur.passes;
-  var dx = effect?.dx || 0, dy = effect?.dy || 0;
-  if (effect?.twoDirections) {
-    x += Math.ceil(Math.abs(dx)); y += Math.ceil(Math.abs(dy));
-    return { left: x, right: x, top: y, bottom: y };
   }
-  return { left: Math.max(0, x - Math.floor(dx)), right: Math.max(0, x + Math.ceil(dx)),
-    top: Math.max(0, y - Math.floor(dy)), bottom: Math.max(0, y + Math.ceil(dy)) };
-}
-
-BitmapData.prototype.generateFilterRect = function (sourceRect, filter) {
+  generateFilterRect(sourceRect, filter) {
   if (sourceRect == null || filter == null) throw new TypeError('Expected a source rectangle and filter');
   var rect = new Rectangle(sourceRect.x, sourceRect.y, sourceRect.width, sourceRect.height);
   if (rect.width > 0 && rect.height > 0) {
@@ -266,8 +242,8 @@ BitmapData.prototype.generateFilterRect = function (sourceRect, filter) {
     rect.height += margin.top + margin.bottom;
   }
   return rect;
-};
-BitmapData.prototype.applyFilter = function (source, sourceRect, destPoint, filter) {
+  }
+  applyFilter(source, sourceRect, destPoint, filter) {
   if (source == null || sourceRect == null || destPoint == null || filter == null) {
     throw new TypeError('Expected a source bitmap, source rectangle, destination point and filter');
   }
@@ -332,8 +308,8 @@ BitmapData.prototype.applyFilter = function (source, sourceRect, destPoint, filt
     this._ctx.putImageData(image, readLeft + dx, readTop + dy,
       left - readLeft, top - readTop, right - left, bottom - top);
   } catch (_) {}
-};
-BitmapData.prototype.copyPixels = function (source, sourceRect, destPoint, alphaBitmapData, alphaPoint, mergeAlpha) {
+  }
+  copyPixels(source, sourceRect, destPoint, alphaBitmapData, alphaPoint, mergeAlpha) {
   if (!this._ensure() || !source || !sourceRect || !destPoint) return;
   if (!source._ensure || !source._ensure() || !source._ctx) return;
   var sourceRectX = Math.floor(+sourceRect.x || 0), sourceRectY = Math.floor(+sourceRect.y || 0);
@@ -395,13 +371,8 @@ BitmapData.prototype.copyPixels = function (source, sourceRect, destPoint, alpha
     }
     this._ctx.putImageData(destImage, dx, dy);
   } catch (_) {}
-};
-export var BitmapDataChannel = { RED: 1, GREEN: 2, BLUE: 4, ALPHA: 8 };
-export function bitmapChannelIndex(channel) {
-  return channel === BitmapDataChannel.RED ? 0 : channel === BitmapDataChannel.GREEN ? 1 :
-    channel === BitmapDataChannel.BLUE ? 2 : channel === BitmapDataChannel.ALPHA ? 3 : -1;
-}
-BitmapData.prototype.copyChannel = function (source, sourceRect, destPoint, sourceChannel, destChannel) {
+  }
+  copyChannel(source, sourceRect, destPoint, sourceChannel, destChannel) {
   if (!source || !sourceRect || !destPoint) throw new TypeError('source, sourceRect, and destPoint are required');
   var sourceIndex = bitmapChannelIndex(sourceChannel), destIndex = bitmapChannelIndex(destChannel);
   if (sourceIndex < 0 || destIndex < 0) throw new RangeError('Invalid BitmapData channel');
@@ -431,8 +402,8 @@ BitmapData.prototype.copyChannel = function (source, sourceRect, destPoint, sour
     }
     this._ctx.putImageData(dest, dx, dy);
   } catch (_) {}
-};
-BitmapData.prototype.threshold = function (source, sourceRect, destPoint, operation, threshold, color, mask, copySource) {
+  }
+  threshold(source, sourceRect, destPoint, operation, threshold, color, mask, copySource) {
   if (!source || !sourceRect || !destPoint) throw new TypeError('source, sourceRect, and destPoint are required');
   var op = String(operation);
   if (['<', '<=', '>', '>=', '==', '!='].indexOf(op) < 0) throw new RangeError('Invalid threshold operation: ' + op);
@@ -479,8 +450,8 @@ BitmapData.prototype.threshold = function (source, sourceRect, destPoint, operat
     this._ctx.putImageData(dest, dx, dy);
   } catch (_) {}
   return count;
-};
-BitmapData.prototype.paletteMap = function (source, sourceRect, destPoint, redArray, greenArray, blueArray, alphaArray) {
+  }
+  paletteMap(source, sourceRect, destPoint, redArray, greenArray, blueArray, alphaArray) {
   if (!source || !sourceRect || !destPoint) throw new TypeError('source, sourceRect, and destPoint are required');
   if (!this._ensure() || !source._ensure || !source._ensure() || !source._ctx) return;
   var sx = Math.floor(+sourceRect.x || 0), sy = Math.floor(+sourceRect.y || 0);
@@ -515,8 +486,8 @@ BitmapData.prototype.paletteMap = function (source, sourceRect, destPoint, redAr
     }
     this._ctx.putImageData(dest, dx, dy);
   } catch (_) {}
-};
-BitmapData.prototype.getPixels = function (rect) {
+  }
+  getPixels(rect) {
   if (!rect) throw new TypeError('rect is required');
   var x = Math.floor(+rect.x || 0), y = Math.floor(+rect.y || 0);
   var width = Math.floor(+rect.width || 0), height = Math.floor(+rect.height || 0);
@@ -533,8 +504,8 @@ BitmapData.prototype.getPixels = function (rect) {
     }
   } catch (_) {}
   return result;
-};
-BitmapData.prototype.setPixels = function (rect, inputByteArray) {
+  }
+  setPixels(rect, inputByteArray) {
   if (!rect || !inputByteArray) throw new TypeError('rect and inputByteArray are required');
   if (typeof inputByteArray.readUnsignedInt !== 'function') throw new TypeError('inputByteArray must provide readUnsignedInt');
   var x = Math.floor(+rect.x || 0), y = Math.floor(+rect.y || 0);
@@ -569,8 +540,8 @@ BitmapData.prototype.setPixels = function (rect, inputByteArray) {
     }
   }
   this._ctx.putImageData(image, left, top);
-};
-BitmapData.prototype.getVector = function (rect) {
+  }
+  getVector(rect) {
   if (!rect) throw new TypeError('rect is required');
   var x = Math.floor(+rect.x || 0), y = Math.floor(+rect.y || 0);
   var width = Math.floor(+rect.width || 0), height = Math.floor(+rect.height || 0);
@@ -587,8 +558,8 @@ BitmapData.prototype.getVector = function (rect) {
     }
   } catch (_) {}
   return result;
-};
-BitmapData.prototype.setVector = function (rect, inputVector) {
+  }
+  setVector(rect, inputVector) {
   if (!rect || inputVector == null) throw new TypeError('rect and inputVector are required');
   if (typeof inputVector.length !== 'number') throw new TypeError('inputVector must be array-like');
   var x = Math.floor(+rect.x || 0), y = Math.floor(+rect.y || 0);
@@ -613,8 +584,8 @@ BitmapData.prototype.setVector = function (rect, inputVector) {
     var rangeError = new RangeError('inputVector does not contain enough pixels');
     throw rangeError;
   }
-};
-BitmapData.prototype.merge = function (source, sourceRect, destPoint, redMultiplier, greenMultiplier, blueMultiplier, alphaMultiplier) {
+  }
+  merge(source, sourceRect, destPoint, redMultiplier, greenMultiplier, blueMultiplier, alphaMultiplier) {
   if (!source || !sourceRect || !destPoint) throw new TypeError('source, sourceRect, and destPoint are required');
   if (!this._ensure() || !source._ensure || !source._ensure() || !source._ctx) return;
   var sx = Math.floor(+sourceRect.x || 0), sy = Math.floor(+sourceRect.y || 0);
@@ -645,8 +616,8 @@ BitmapData.prototype.merge = function (source, sourceRect, destPoint, redMultipl
     }
     this._ctx.putImageData(dest, dx, dy);
   } catch (_) {}
-};
-BitmapData.prototype.colorTransform = function (rect, ct) {
+  }
+  colorTransform(rect, ct) {
   if (!this._ensure() || !rect || !ct) return;
   try {
     var img = this._ctx.getImageData(rect.x || 0, rect.y || 0, rect.width || 0, rect.height || 0);
@@ -659,25 +630,25 @@ BitmapData.prototype.colorTransform = function (rect, ct) {
     }
     this._ctx.putImageData(img, rect.x || 0, rect.y || 0);
   } catch (_) {}
-};
-BitmapData.prototype.getPixel = function (x, y) {
+  }
+  getPixel(x, y) {
   if (!this._ensure()) return 0;
   try {
     var d = this._ctx.getImageData(x | 0, y | 0, 1, 1).data;
     return ((d[0] << 16) | (d[1] << 8) | d[2]) >>> 0;
   } catch (_) { return 0; }
-};
-BitmapData.prototype.getPixel32 = function (x, y) {
+  }
+  getPixel32(x, y) {
   if (!this._ensure()) return 0;
   try {
     var d = this._ctx.getImageData(x | 0, y | 0, 1, 1).data;
     return ((d[3] << 24) | (d[0] << 16) | (d[1] << 8) | d[2]) >>> 0;
   } catch (_) { return 0; }
-};
-BitmapData.prototype.setPixel = function (x, y, color) {
+  }
+  setPixel(x, y, color) {
   this.setPixel32(x, y, 0xff000000 | (color & 0xffffff));
-};
-BitmapData.prototype.setPixel32 = function (x, y, color) {
+  }
+  setPixel32(x, y, color) {
   if (!this._ensure()) return;
   var a = (color >>> 24) & 255;
   var r = (color >>> 16) & 255;
@@ -685,8 +656,8 @@ BitmapData.prototype.setPixel32 = function (x, y, color) {
   var b = color & 255;
   this._ctx.fillStyle = 'rgba(' + r + ',' + g + ',' + b + ',' + (a / 255) + ')';
   this._ctx.fillRect(x | 0, y | 0, 1, 1);
-};
-BitmapData.prototype.getColorBoundsRect = function (mask, color, findColor) {
+  }
+  getColorBoundsRect(mask, color, findColor) {
   if (findColor == null) findColor = true;
   var empty = new Rectangle(0, 0, 0, 0);
   if (!this._ensure() || !this.width || !this.height) return empty;
@@ -708,8 +679,8 @@ BitmapData.prototype.getColorBoundsRect = function (mask, color, findColor) {
     if (maxX < minX || maxY < minY) return empty;
     return new Rectangle(minX, minY, maxX - minX + 1, maxY - minY + 1);
   } catch (_) { return empty; }
-};
-BitmapData.prototype.hitTest = function (firstPoint, firstAlphaThreshold, secondObject, secondBitmapDataPoint, secondAlphaThreshold) {
+  }
+  hitTest(firstPoint, firstAlphaThreshold, secondObject, secondBitmapDataPoint, secondAlphaThreshold) {
   if (!firstPoint || !secondObject) return false;
   var firstX = Math.floor(+firstPoint.x || 0), firstY = Math.floor(+firstPoint.y || 0);
   var firstThreshold = Math.max(0, Math.min(255, firstAlphaThreshold | 0));
@@ -762,83 +733,14 @@ BitmapData.prototype.hitTest = function (firstPoint, firstAlphaThreshold, second
       alphaAt(this, px, py, firstImage) >= firstThreshold;
   }
   return false;
-};
-export function setBitmapDrawSmoothing(ctx, smoothing, quality) {
-  ctx.imageSmoothingEnabled = !!smoothing;
-  if (quality === StageQuality.LOW || quality === StageQuality.MEDIUM) {
-    ctx.imageSmoothingQuality = quality;
-  } else if (quality) {
-    ctx.imageSmoothingQuality = 'high';
   }
-}
-export var avm1BitmapSources = new WeakMap();
-export function drawBitmapData(target, source, matrix, colorTransform, blendMode, clipRect, smoothing, quality) {
-  if (!source || typeof source !== 'object' || !target._ensure()) return;
-  var left = 0, top = 0, right = target.width, bottom = target.height;
-  if (clipRect) {
-    left = Math.max(left, clipRect.x);
-    top = Math.max(top, clipRect.y);
-    right = Math.min(right, clipRect.x + clipRect.width);
-    bottom = Math.min(bottom, clipRect.y + clipRect.height);
-  }
-  if (!(right > left && bottom > top)) return;
-  matrix = matrix || new Matrix();
-  var displaySource = source instanceof DisplayObject;
-  var drawAvm1Source = avm1BitmapSources.get(source);
-  var backing = source.bitmapData;
-  var image = source._canvas || source._img || (backing && (backing._canvas || backing._img)) || source;
-  var rasterized = displaySource || drawAvm1Source || colorTransform || image === target._canvas;
-  var rasterX = Math.floor(left), rasterY = Math.floor(top);
-  // Isolate source effects and snapshot self-draws before modifying the destination.
-  if (rasterized) {
-    var scratch = makeEffectCanvas({
-      width: Math.ceil(right) - rasterX,
-      height: Math.ceil(bottom) - rasterY,
-    });
-    var sourceCtx = scratch && scratch.getContext('2d', colorTransform ? { willReadFrequently: true } : undefined);
-    if (!sourceCtx) return;
-    setBitmapDrawSmoothing(sourceCtx, smoothing, quality);
-    sourceCtx.setTransform(matrix.a, matrix.b, matrix.c, matrix.d, matrix.tx - rasterX, matrix.ty - rasterY);
-    if (displaySource) renderDisplayTree(sourceCtx, source, 0, false, null, true, false, true);
-    else if (drawAvm1Source) drawAvm1Source(sourceCtx, source, {
-      a: matrix.a, b: matrix.b, c: matrix.c, d: matrix.d, tx: (matrix.tx - rasterX) * 20, ty: (matrix.ty - rasterY) * 20,
-    });
-    else {
-      try { sourceCtx.drawImage(image, 0, 0); } catch (_) { return; }
-    }
-    if (colorTransform) applyDisplayEffects(sourceCtx, colorTransform, null);
-    image = scratch;
-  }
-
-  var ctx = target._ctx;
-  ctx.save();
-  try {
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    if (clipRect) {
-      ctx.beginPath();
-      ctx.rect(left, top, right - left, bottom - top);
-      ctx.clip();
-    }
-    ctx.globalCompositeOperation = blendModeToCanvas(blendMode) || 'source-over';
-    setBitmapDrawSmoothing(ctx, smoothing, quality);
-    if (rasterized) ctx.drawImage(image, rasterX, rasterY);
-    else {
-      setCanvasMatrix(ctx, matrix);
-      ctx.drawImage(image, 0, 0);
-    }
-  } catch (_) {
-    // Some DOM sources may not have loaded yet.
-  } finally {
-    ctx.restore();
-  }
-}
-BitmapData.prototype.draw = function (source, matrix, colorTransform, blendMode, clipRect, smoothing) {
+  draw(source, matrix, colorTransform, blendMode, clipRect, smoothing) {
   drawBitmapData(this, source, matrix, colorTransform, blendMode, clipRect, smoothing, null);
-};
-BitmapData.prototype.drawWithQuality = function (source, matrix, colorTransform, blendMode, clipRect, smoothing, quality) {
+  }
+  drawWithQuality(source, matrix, colorTransform, blendMode, clipRect, smoothing, quality) {
   drawBitmapData(this, source, matrix, colorTransform, blendMode, clipRect, smoothing, quality);
-};
-BitmapData.prototype.noise = function (randomSeed, low, high, channelOptions, grayScale) {
+  }
+  noise(randomSeed, low, high, channelOptions, grayScale) {
   if (!this._ensure()) return;
   low = low === undefined ? 0 : low & 255;
   high = high === undefined ? 255 : Math.max(low, high & 255);
@@ -865,11 +767,11 @@ BitmapData.prototype.noise = function (randomSeed, low, high, channelOptions, gr
     }
     this._ctx.putImageData(image, 0, 0);
   } catch (_) {}
-};
+  }
 // Gradient noise follows the W3C SVG 1.1 feTurbulence reference.
 // Copyright © 2015 W3C® (MIT, ERCIM, Keio, Beihang).
 // https://www.w3.org/TR/SVG11/filters.html#feTurbulenceElement
-BitmapData.prototype.perlinNoise = function (baseX, baseY, numOctaves, randomSeed, stitch, fractalNoise, channelOptions, grayScale, offsets) {
+  perlinNoise(baseX, baseY, numOctaves, randomSeed, stitch, fractalNoise, channelOptions, grayScale, offsets) {
   if (!this._ensure()) return;
   channelOptions = channelOptions === undefined ? 7 : channelOptions | 0;
   var state = randomSeed | 0;
@@ -970,26 +872,133 @@ BitmapData.prototype.perlinNoise = function (baseX, baseY, numOctaves, randomSee
     }
     this._ctx.putImageData(image, 0, 0);
   } catch (_) {}
-};
-BitmapData.prototype.scroll = function (x, y) {
+  }
+  scroll(x, y) {
   if (!this._ensure()) return;
   try {
     var img = this._ctx.getImageData(0, 0, this.width, this.height);
     this._ctx.clearRect(0, 0, this.width, this.height);
     this._ctx.putImageData(img, x | 0, y | 0);
   } catch (_) {}
-};
+  }
 
 /** DisplayObject wrapping a loaded HTMLImage / BitmapData. */
-export function Bitmap(bitmapData) {
-  DisplayObject.call(this);
-  this.bitmapData = bitmapData || null;
-  this.smoothing = true;
-  if (bitmapData) {
-    this.width = bitmapData.width || 0;
-    this.height = bitmapData.height || 0;
+}
+
+export function bitmapShadowPlan(filter) {
+  if (filter instanceof GlowFilter) return effectShadowPlan(filter, 'glow');
+  if (filter instanceof DropShadowFilter) return effectShadowPlan(filter, 'shadow');
+  return null;
+}
+
+export function bitmapContourPlan(filter) {
+  if (filter instanceof BevelFilter) return effectContourPlan(filter, 'bevel');
+  if (filter instanceof GradientBevelFilter) return effectContourPlan(filter, 'gradientBevel');
+  if (filter instanceof GradientGlowFilter) return effectContourPlan(filter, 'gradientGlow');
+  return null;
+}
+
+export function bitmapFilterMargins(blur, effect) {
+  if (!blur || effect?.inner) return { left: 0, right: 0, top: 0, bottom: 0 };
+  var x = Math.ceil(blur.radiusX) * blur.passes, y = Math.ceil(blur.radiusY) * blur.passes;
+  var dx = effect?.dx || 0, dy = effect?.dy || 0;
+  if (effect?.twoDirections) {
+    x += Math.ceil(Math.abs(dx)); y += Math.ceil(Math.abs(dy));
+    return { left: x, right: x, top: y, bottom: y };
+  }
+  return { left: Math.max(0, x - Math.floor(dx)), right: Math.max(0, x + Math.ceil(dx)),
+    top: Math.max(0, y - Math.floor(dy)), bottom: Math.max(0, y + Math.ceil(dy)) };
+}
+
+export class BitmapDataChannel {
+  static RED = 1;
+  static GREEN = 2;
+  static BLUE = 4;
+  static ALPHA = 8;
+}
+export function bitmapChannelIndex(channel) {
+  return channel === BitmapDataChannel.RED ? 0 : channel === BitmapDataChannel.GREEN ? 1 :
+    channel === BitmapDataChannel.BLUE ? 2 : channel === BitmapDataChannel.ALPHA ? 3 : -1;
+}
+export function setBitmapDrawSmoothing(ctx, smoothing, quality) {
+  ctx.imageSmoothingEnabled = !!smoothing;
+  if (quality === StageQuality.LOW || quality === StageQuality.MEDIUM) {
+    ctx.imageSmoothingQuality = quality;
+  } else if (quality) {
+    ctx.imageSmoothingQuality = 'high';
   }
 }
-Bitmap.prototype = Object.create(DisplayObject.prototype);
-Bitmap.prototype.constructor = Bitmap;
+export var avm1BitmapSources = new WeakMap();
+export function drawBitmapData(target, source, matrix, colorTransform, blendMode, clipRect, smoothing, quality) {
+  if (!source || typeof source !== 'object' || !target._ensure()) return;
+  var left = 0, top = 0, right = target.width, bottom = target.height;
+  if (clipRect) {
+    left = Math.max(left, clipRect.x);
+    top = Math.max(top, clipRect.y);
+    right = Math.min(right, clipRect.x + clipRect.width);
+    bottom = Math.min(bottom, clipRect.y + clipRect.height);
+  }
+  if (!(right > left && bottom > top)) return;
+  matrix = matrix || new Matrix();
+  var displaySource = source instanceof DisplayObject;
+  var drawAvm1Source = avm1BitmapSources.get(source);
+  var backing = source.bitmapData;
+  var image = source._canvas || source._img || (backing && (backing._canvas || backing._img)) || source;
+  var rasterized = displaySource || drawAvm1Source || colorTransform || image === target._canvas;
+  var rasterX = Math.floor(left), rasterY = Math.floor(top);
+  // Isolate source effects and snapshot self-draws before modifying the destination.
+  if (rasterized) {
+    var scratch = makeEffectCanvas({
+      width: Math.ceil(right) - rasterX,
+      height: Math.ceil(bottom) - rasterY,
+    });
+    var sourceCtx = scratch && scratch.getContext('2d', colorTransform ? { willReadFrequently: true } : undefined);
+    if (!sourceCtx) return;
+    setBitmapDrawSmoothing(sourceCtx, smoothing, quality);
+    sourceCtx.setTransform(matrix.a, matrix.b, matrix.c, matrix.d, matrix.tx - rasterX, matrix.ty - rasterY);
+    if (displaySource) renderDisplayTree(sourceCtx, source, 0, false, null, true, false, true);
+    else if (drawAvm1Source) drawAvm1Source(sourceCtx, source, {
+      a: matrix.a, b: matrix.b, c: matrix.c, d: matrix.d, tx: (matrix.tx - rasterX) * 20, ty: (matrix.ty - rasterY) * 20,
+    });
+    else {
+      try { sourceCtx.drawImage(image, 0, 0); } catch (_) { return; }
+    }
+    if (colorTransform) applyDisplayEffects(sourceCtx, colorTransform, null);
+    image = scratch;
+  }
+
+  var ctx = target._ctx;
+  ctx.save();
+  try {
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    if (clipRect) {
+      ctx.beginPath();
+      ctx.rect(left, top, right - left, bottom - top);
+      ctx.clip();
+    }
+    ctx.globalCompositeOperation = blendModeToCanvas(blendMode) || 'source-over';
+    setBitmapDrawSmoothing(ctx, smoothing, quality);
+    if (rasterized) ctx.drawImage(image, rasterX, rasterY);
+    else {
+      setCanvasMatrix(ctx, matrix);
+      ctx.drawImage(image, 0, 0);
+    }
+  } catch (_) {
+    // Some DOM sources may not have loaded yet.
+  } finally {
+    ctx.restore();
+  }
+}
+export class Bitmap extends DisplayObject {
+  constructor(bitmapData) {
+    super();
+    this.bitmapData = bitmapData || null;
+    this.smoothing = true;
+    if (bitmapData) {
+      this.width = bitmapData.width || 0;
+      this.height = bitmapData.height || 0;
+      this._swoofDisplayImage = bitmapDisplayImage(bitmapData);
+    }
+  }
+}
 

@@ -1,3 +1,5 @@
+import { defineTextAdvancePixels, fontOutlineScale } from '../../runtime/swflib/glyph-metrics.js';
+
 /**
  * @fileoverview Emit browser timeline + display-list runtime JS.
  *
@@ -330,7 +332,8 @@ export function hitTestButtonGeometry(characters, characterId, matrix, x, y, spr
     }
     var depths = Object.keys(entries).map(Number).sort(function (a, b) { return b - a; });
     var maskDepths = depths.filter(function (depth) {
-      return entries[depth].clipDepth != null && !clip?._swoofSpriteChildren?.[characterId + ':' + depth]?._swoofTimelineMaskOverridden;
+      return entries[depth].clipDepth != null && !clip?._swoofSpriteChildren?.[characterId + ':' + depth]?._swoofTimelineMaskOverridden
+        && !clip?._swoofSpriteChildren?.[characterId + ':' + depth]?._swoofReleasedFromTimeline;
     });
     for (var ei = 0; ei < depths.length; ei++) {
       var childDepth = depths[ei], child = entries[childDepth];
@@ -462,7 +465,7 @@ export function collectClipDepthMasks(targetDepth, entries, parentMatrix, clipAt
     if (!mask || mask.clipDepth == null || depth >= targetDepth || (mask.clipDepth | 0) < targetDepth) continue;
     if (mask.characterId == null) continue;
     var clip = clipAtDepth ? clipAtDepth(depth) : mask._clip;
-    if (clip?._swoofTimelineMaskOverridden) continue;
+    if (clip?._swoofTimelineMaskOverridden || clip?._swoofReleasedFromTimeline) continue;
     var local = (clip && resolveLocalMatrix && resolveLocalMatrix(clip)) ||
       mask.matrix || { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
     masks.push({
@@ -1176,6 +1179,9 @@ function timelineEngineBody(bridge) {
   function indexedInteractivePlace(entry, info) {
     return !!entry.tabIndexTag && (info?.type === 'sprite' || info?.type === 'button' || info?.kind === 'edit');
   }
+  function indexedLeaf(info) {
+    return info?.type === 'shape' || info?.type === 'bitmap';
+  }
 
   function syncAs3PlacementColor(clip, value) {
     var transform = clip.transform;
@@ -1513,9 +1519,7 @@ function timelineEngineBody(bridge) {
   var stencilSurfaces = null;
   var timelinePaintedBranches = new Set();
   function mixedChildOrder(entries, owner, clipFor) {
-    if (!owner?._children?.length || owner.visible === false || owner._scrollRect || owner.transform?.matrix3D) return entries;
-    if (owner._swoofHostTimeline && (owner.mask || owner.filters?.length || owner.opaqueBackground != null ||
-        owner.blendMode && owner.blendMode !== 'normal')) return entries;
+    if (!owner?._children?.length || owner.visible === false) return entries;
     var named = new Map();
     for (var entry of entries) {
       var clip = clipFor(entry);
@@ -2478,7 +2482,8 @@ function timelineEngineBody(bridge) {
     var parts = name.split('.');
     if (parts[0] === '_global') { host = textGlobalObject(swoof); parts.shift(); }
     else if (parts[0] === '_root' || parts[0] === 'root' || parts[0] === '_level0') { host = swoof.root || swoof.main; parts.shift(); }
-    if (!host || !parts.length || parts.some(function (part) { return !part; })) return null;
+    parts = parts.filter(function (part) { return part; });
+    if (!host || !parts.length) return null;
     for (var i = 0; i < parts.length - 1; i++) {
       if (parts[i] === '_parent' && host != null) { host = host.parent; continue; }
       if (host == null || !Object.prototype.hasOwnProperty.call(host, parts[i])) return null;
@@ -3145,14 +3150,20 @@ function timelineEngineBody(bridge) {
         wheelText = pickCanvasWheelText(point.x, point.y);
         wheelFocus = runtime.stage?.focus;
       }, true);
-      target._swoofAs3CanvasWheel = function (e, delta, x, y) {
+      function applyCanvasWheel(e, delta, x, y, scroll) {
         if (e.defaultPrevented || e.ctrlKey || !wheelText ||
             runtime.stage?.focus !== wheelFocus && runtime.stage?.focus !== wheelText ||
             pickCanvasWheelText(x, y) !== wheelText) return;
-        if (runtime.scrollCanvasText?.(wheelText, delta)) {
+        if (scroll?.(wheelText, delta)) {
           e.preventDefault?.();
           timeline.render();
         }
+      }
+      target._swoofAs3CanvasWheel = function (e, delta, x, y) {
+        applyCanvasWheel(e, delta, x, y, runtime.scrollCanvasText);
+      };
+      target._swoofAs3CanvasWheelHorizontal = function (e, delta, x, y) {
+        applyCanvasWheel(e, delta, x, y, runtime.scrollCanvasTextHorizontal);
       };
     }
     if (runtime && runtime.setCanvasAuthoredTarget) {
@@ -3351,6 +3362,7 @@ function timelineEngineBody(bridge) {
       else if (hit.avm1Drawing) target.focus?.();
       runtime?.setMovieClipButtonState?.(capturedClip, '_down');
       fireHudEvent(hit, 'press', { name: 'overUpToOverDown', from: 'overUp', to: 'overDown' });
+      if (ev) ev._swoofTimelinePress = true;
       dispatchAs3Mouse(hit, point, 'mouseDown', ev);
       try { if (target.setPointerCapture && ev.pointerId != null) target.setPointerCapture(ev.pointerId); } catch (_) {}
       timeline.render();
@@ -3895,27 +3907,17 @@ function timelineEngineBody(bridge) {
       }
       // Dynamic EditText fields bind to their AVM1 variable.
       if (!info.editable && typeof window !== 'undefined' && window.__swoof) {
-        var swoof = window.__swoof;
-        var host = swoof.root || swoof.main;
         var liveText = null;
-        var foundLiveText = false;
-        var path = String(info.variableName || '').replace(/\\//g, '.').split('.');
         try {
-          if (path.length && (path[0] === '_root' || path[0] === 'root' || path[0] === '_level0')) path.shift();
-          else if (path.length && path[0] === '_global') { host = textGlobalObject(swoof); path.shift(); }
-          if (path.length && host) {
-            var value = host;
-            for (var pi = 0; pi < path.length; pi++) {
-              var part = path[pi];
-              if (!part || value == null || !Object.prototype.hasOwnProperty.call(value, part)) { value = undefined; break; }
-              value = value[part];
-            }
-            if (typeof value === 'string' || typeof value === 'number') { liveText = value; foundLiveText = true; }
+          var binding = textVariableBinding(item, window.__swoof);
+          if (binding && Object.prototype.hasOwnProperty.call(binding.object, binding.key)) {
+            var bound = binding.object[binding.key];
+            if (typeof bound === 'string' || typeof bound === 'number') liveText = bound;
           }
           // Older SWFs sometimes assign instance.text directly instead of using
           // EditText.variableName; retain that behavior as a fallback.
-          if (!foundLiveText && item.name) {
-            var inst = (swoof.main && swoof.main[item.name]) || (swoof.root && swoof.root[item.name]);
+          if (liveText == null && item.name) {
+            var inst = (window.__swoof.main && window.__swoof.main[item.name]) || (window.__swoof.root && window.__swoof.root[item.name]);
             if (inst && Object.prototype.hasOwnProperty.call(inst, 'text') &&
                 (typeof inst.text === 'string' || typeof inst.text === 'number')) liveText = inst.text;
           }
@@ -4316,19 +4318,22 @@ function timelineEngineBody(bridge) {
     ctx.restore();
   }
 
+  ${fontOutlineScale.toString()}
+  ${defineTextAdvancePixels.toString()}
+
   function drawStaticTextGlyphs(ctx, info, matrix) {
     var runs = info.outlineGlyphRuns || [];
     if (!canPaintOutlines(runs, CHARACTERS)) return false;
     var textMatrix = info.matrix ? mulMatrix(matrix || identityMatrix(), info.matrix) : (matrix || identityMatrix());
     for (var ri = 0; ri < runs.length; ri++) {
       var run = runs[ri], font = CHARACTERS[String(run.fontId)];
-      var units = 1024 * (font.version === 3 ? 20 : 1);
-      var scale = (run.fontSize || info.fontSize || 12) / units;
+      var scale = fontOutlineScale(font, run.fontSize || info.fontSize || 12);
       var cursor = 0;
       for (var gi = 0; gi < (run.glyphs || []).length; gi++) {
         var entry = run.glyphs[gi], glyph = font.glyphs[entry.glyphIndex];
+        var step = defineTextAdvancePixels(entry.advance);
         if (!glyph || !glyph.path || !glyph.path.length) {
-          cursor += (entry.advance || 0) / 20;
+          cursor += step;
           continue;
         }
         var glyphMatrix = mulMatrix(textMatrix, {
@@ -4337,7 +4342,7 @@ function timelineEngineBody(bridge) {
           ty: (run.y || 0) * 20,
         });
         drawShapePaths(ctx, { draws: [{ path: glyph.path, fill: { type: 'solid', color: run.color || info.color || '#000' } }] }, glyphMatrix);
-        cursor += (entry.advance || 0) / 20;
+        cursor += step;
       }
     }
     _stubCounts.glyphText = (_stubCounts.glyphText || 0) + 1;
@@ -4360,7 +4365,7 @@ function timelineEngineBody(bridge) {
         for (var gi = 0; gi < run.glyphs.length; gi++) {
           var glyph = run.glyphs[gi];
           if (glyph.text && glyph.text.trim()) ctx.fillText(glyph.text, x, run.y);
-          x += (glyph.advance || 0) / 20;
+          x += defineTextAdvancePixels(glyph.advance);
         }
       }
     } finally {
@@ -4518,8 +4523,10 @@ function timelineEngineBody(bridge) {
     };
   }
 
-  function makePlainClip(info) {
+  function makePlainClip(info, indexedLeafPlace) {
     var builtins = (typeof __swoof_swflib !== 'undefined' && __swoof_swflib.builtins) || {};
+    if (indexedLeafPlace && info?.type === 'shape' && builtins.Shape) return new builtins.Shape();
+    if (indexedLeafPlace && info?.type === 'bitmap' && builtins.Bitmap) return new builtins.Bitmap();
     if (info && info.type === 'text') {
       if (info.kind === 'edit' && builtins.TextField) {
         var field = new builtins.TextField();
@@ -4651,7 +4658,7 @@ function timelineEngineBody(bridge) {
     } else bitmapData._img = image;
   }
 
-  function createInstanceForPlace(entry, parent) {
+  function createInstanceForPlace(entry, parent, indexedLeafPlace) {
     var characterId = entry.characterId, name = entry.name || '';
     var avm1 = typeof ${bridge}createMovieClip === 'function';
     var constructedWithPlacementName = false;
@@ -4702,7 +4709,7 @@ function timelineEngineBody(bridge) {
       }
     }
     var plainPlacement = !clip;
-    if (plainPlacement) clip = makePlainClip(info);
+    if (plainPlacement) clip = makePlainClip(info, indexedLeafPlace);
     // Keep the SWF character id and frame count on generic swflib MovieClips
     // too; their placeholder gotoAndStop methods otherwise hide the local
     // sprite playhead and named children on nonzero frames never get bound.
@@ -4720,7 +4727,7 @@ function timelineEngineBody(bridge) {
         clip._swoofTimelinePlayhead = { frame: 0, playing: true, len: clip.totalFrames };
         if (typeof ${bridge}_avm1PrepareAuthoredClass === 'function') ${call('_avm1PrepareAuthoredClass')}(clip, characterId);
       }
-    } else if (!clip._swoofHasImage) attachTimelineMethods(clip, characterId);
+    } else if (!clip._swoofHasImage && !indexedLeafPlace) attachTimelineMethods(clip, characterId);
     clip._swoofNamed = true;
     if (name && !constructedWithPlacementName) clip[authoredInstanceNameKey(clip, avm1)] = name;
     clip._swoofCharacterId = characterId;
@@ -4744,7 +4751,109 @@ function timelineEngineBody(bridge) {
       if (info.bold && clip.defaultTextFormat.bold == null) clip.defaultTextFormat.bold = true;
       if (info.italic && clip.defaultTextFormat.italic == null) clip.defaultTextFormat.italic = true;
     }
+    if (indexedLeafPlace) seedIndexedLeafArtwork(clip, info, characterId, entry.ratio);
     return clip;
+  }
+
+  function seedIndexedLeafArtwork(clip, info, characterId, ratio) {
+    clip._swoofAuthoredLeaf = true;
+    if (info?.type === 'shape' && clip.graphics) {
+      if (info.morph) {
+        if (clip._swoofSeededRatio === ratio) return;
+        clip._swoofSeededRatio = ratio;
+      } else if (clip._swoofSeededArtwork) return;
+      clip._swoofSeededArtwork = true;
+      var graphics = clip.graphics;
+      graphics.clear();
+      var draws = info.morph ? morphDrawsFor(info, ratio) : (info.draws || []);
+      for (var i = 0; i < draws.length; i++) appendIndexedShapeDraw(graphics, draws[i]);
+    } else if (info?.type === 'bitmap') {
+      var data = indexedBitmapData(info, characterId);
+      if (data) {
+        clip.bitmapData = data;
+        seedPlacedBitmapData(clip.bitmapData, typeof loaded !== 'undefined' ? loaded[info.assetId ?? characterId] : null);
+      }
+    }
+  }
+
+  function authoredColorValue(color) {
+    if (typeof color === 'number' && Number.isFinite(color)) return { color: color >>> 0, alpha: 1 };
+    var match = String(color || '').match(/^#([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/);
+    if (!match) return { color: 0, alpha: 1 };
+    var hex = match[1];
+    if (hex.length === 8) return { color: parseInt(hex.slice(2), 16), alpha: parseInt(hex.slice(0, 2), 16) / 255 };
+    return { color: parseInt(hex, 16), alpha: 1 };
+  }
+
+  function indexedBitmapData(info, characterId) {
+    var bitmapType = typeof __swoof_swflib !== 'undefined' && __swoof_swflib.builtins?.BitmapData;
+    var image = typeof loaded !== 'undefined' ? loaded[info?.assetId ?? characterId] : null;
+    var width = info?.width || image?.width || 0;
+    var height = info?.height || image?.height || 0;
+    return bitmapType && width > 0 && height > 0 ? new bitmapType(width, height, true, 0) : null;
+  }
+
+  function indexedFillDescriptor(fill) {
+    if (!fill) return null;
+    if (fill.type === 'solid') {
+      var solid = authoredColorValue(fill.color);
+      return { solid: true, color: solid.color, alpha: fill.alpha ?? solid.alpha };
+    }
+    if (fill.type === 'linear' || fill.type === 'radial') {
+      var colors = [], alphas = [], ratios = [];
+      for (var stop of fill.stops || []) {
+        var value = authoredColorValue(stop.color);
+        colors.push(value.color);
+        alphas.push(stop.alpha ?? value.alpha);
+        ratios.push(stop.ratio);
+      }
+      return {
+        gradientType: fill.type, colors: colors, alphas: alphas, ratios: ratios, matrix: fill.matrix || null,
+        spreadMethod: fill.spreadMode === 1 ? 'reflect' : fill.spreadMode === 2 ? 'repeat' : 'pad',
+        interpolationMethod: fill.interpolationMode === 1 ? 'linearRGB' : 'rgb', focalPointRatio: fill.focal || 0,
+      };
+    }
+    if (fill.type === 'bitmap') {
+      var source = CHARACTERS[String(fill.bitmapId)];
+      var data = indexedBitmapData(source, fill.bitmapId);
+      var image = typeof loaded !== 'undefined' ? loaded[source?.assetId ?? fill.bitmapId] : null;
+      if (data) seedPlacedBitmapData(data, image);
+      return {
+        bitmap: data, bitmapId: fill.bitmapId, matrix: fill.matrix || null,
+        repeat: fill.repeat !== false, smooth: !!fill.smoothed,
+      };
+    }
+    return null;
+  }
+
+  function appendIndexedShapeDraw(graphics, draw) {
+    if (!draw?.path) return;
+    var fill = indexedFillDescriptor(draw.fill);
+    var stroke = draw.stroke;
+    var strokeFill = stroke?.fill ? indexedFillDescriptor(stroke.fill) : null;
+    if (draw.fill && !fill) return;
+    if (fill?.gradientType) {
+      graphics.beginGradientFill(fill.gradientType, fill.colors, fill.alphas, fill.ratios, fill.matrix,
+        fill.spreadMethod, fill.interpolationMethod, fill.focalPointRatio);
+    } else if (fill?.bitmap || fill?.bitmapId != null) {
+      if (fill.bitmap) graphics.beginBitmapFill(fill.bitmap, fill.matrix, fill.repeat, fill.smooth);
+      else graphics._cmds.push({ op: 'fill', fill: fill });
+    } else if (fill?.solid) graphics.beginFill(fill.color, fill.alpha);
+    if (stroke) {
+      var strokeColor = strokeFill?.solid ? strokeFill.color : (stroke.color ?? 0);
+      graphics.lineStyle(stroke.width ?? stroke.thickness ?? 1, strokeColor, strokeFill?.solid ? strokeFill.alpha : stroke.alpha);
+      if (strokeFill && !strokeFill.solid) graphics._cmds[graphics._cmds.length - 1].line.fill = strokeFill;
+    }
+    for (var c = 0; c < draw.path.length; c++) {
+      var cmd = draw.path[c];
+      var op = cmd && cmd[0];
+      if (op === 'M') graphics.moveTo(cmd[1], cmd[2]);
+      else if (op === 'L') graphics.lineTo(cmd[1], cmd[2]);
+      else if (op === 'Q') graphics.curveTo(cmd[1], cmd[2], cmd[3], cmd[4]);
+      else if (op === 'C') graphics.cubicCurveTo(cmd[1], cmd[2], cmd[3], cmd[4], cmd[5], cmd[6]);
+      else if (op === 'Z') graphics._cmds.push({ op: 'Z' });
+    }
+    if (fill) graphics.endFill();
   }
 
   function attachAuthoredChild(parent, child, avm1, indexedOrder, materializingIndexed) {
@@ -4849,19 +4958,12 @@ function timelineEngineBody(bridge) {
     if (clip._swoofHostTimeline) return clip;
     var movieClipClass = typeof __swoof_swflib !== 'undefined' && __swoof_swflib.builtins.MovieClip;
     var info = CHARACTERS[String(id)];
-    if (movieClipClass && info?.type === 'sprite' && typeof ${bridge}createMovieClip !== 'function' &&
-        !indexedSpriteParents.has(clip)) {
-      __swoof_swflib.registerIndexedAuthoredChildren?.(clip, function () {
-        indexedSpriteParents.add(clip);
-        syncSpriteChildren(clip, id, 0, true);
-      });
-    }
     if (movieClipClass && clip instanceof movieClipClass && info && info.type === 'sprite') {
       var frames = info.frames || [];
       var head = clip._swoofTimelinePlayhead;
       if (!head) {
         head = clip._swoofTimelinePlayhead = { frame: 0, playing: clip._playing !== false, len: Math.max(1, frames.length) };
-        clip.currentLabels = frameLabelsFor(frames, 0, frames.length);
+        clip._swoofCurrentLabels = frameLabelsFor(frames, 0, frames.length);
       }
       function gotoFrame(frame, playing) {
         var target = head.frame;
@@ -4964,7 +5066,7 @@ function timelineEngineBody(bridge) {
     return timeline;
   }
 
-  function syncLinkedSpriteFrame(clip, explicitSeek, clock) {
+  function syncLinkedSpriteFrame(clip, explicitSeek, clock, constructOnly) {
     var id = clip._swoofSpriteId;
     var head = clip._swoofTimelinePlayhead;
     if (!head || clip._swoofLastEnteredFrame === head.frame || (clip._swoofScriptDepth | 0) >= 32) return;
@@ -4986,14 +5088,68 @@ function timelineEngineBody(bridge) {
       // A caller can draw a sought frame offstage after its children and scripts are ready.
       syncSpriteChildren(clip, id, 0);
       if (pendingAuthoredSpriteSizing.has(clip)) syncAuthoredSpriteSizing(clip, id);
-      if (explicitSeek && !clip.stage) {
-        __swoof_swflib.dispatchOffstageFrameConstructed?.(clip);
-        if (head.frame !== fi) return;
+      clip._swoofEnteredOnStage = !!onStage;
+      // Explicit seeks enter the frame offstage the same way as staged pulses, including StartSound.
+      clip._swoofFrameSoundReady = !!(onStage || explicitSeek);
+      __swoof_swflib.dispatchOffstageFrameConstructed?.(clip);
+      if (head.frame !== fi) return;
+      // The whole constructed tree hears frameConstructed before any of its scripts.
+      constructPlacedChildren(clip, clock);
+      if (constructOnly) {
+        if (head.frame === fi) clip._swoofPendingScriptFrame = fi;
+        return;
       }
-      if (onStage) playFrameSounds(frames[fi]);
+      if (head.frame !== fi) return;
+      if (clip._swoofFrameSoundReady) playFrameSounds(frames[fi]);
       runAs3FrameScripts(clip, fi);
+      runPlacedSpriteFrames(clip);
     } finally {
       clip._swoofScriptDepth--;
+    }
+  }
+
+  function placementKeyDepth(key) {
+    var n = Number(String(key).slice(String(key).lastIndexOf(':') + 1));
+    return Number.isFinite(n) ? n : 0;
+  }
+
+  function constructPlacedChildren(parent, clock) {
+    if (!parent || typeof ${bridge}createMovieClip === 'function') return;
+    var placed = parent._swoofSpriteId != null ? parent._swoofSpriteChildren : parent._swoofRootChildren;
+    if (!placed) return;
+    var keys = Object.keys(placed).sort(function (a, b) { return placementKeyDepth(a) - placementKeyDepth(b); });
+    for (var i = 0; i < keys.length; i++) {
+      var clip = placed[keys[i]];
+      if (!clip || clip.parent !== parent || !clip._swoofLocalTimeline) continue;
+      syncLinkedSpriteFrame(clip, !!parent._swoofFrameSoundReady, clock, true);
+    }
+  }
+
+  function runPlacedSpriteFrames(parent) {
+    if (!parent || typeof ${bridge}createMovieClip === 'function') return;
+    var placed = parent._swoofSpriteId != null ? parent._swoofSpriteChildren : parent._swoofRootChildren;
+    if (!placed) return;
+    var keys = Object.keys(placed).sort(function (a, b) { return placementKeyDepth(a) - placementKeyDepth(b); });
+    for (var i = 0; i < keys.length; i++) {
+      var clip = placed[keys[i]];
+      if (!clip || clip.parent !== parent) continue;
+      var pending = clip._swoofPendingScriptFrame;
+      if (pending != null) {
+        clip._swoofPendingScriptFrame = null;
+        var pendingHead = clip._swoofTimelinePlayhead;
+        if (pendingHead && pendingHead.frame === pending) {
+          var pendingFrames = CHARACTERS[String(clip._swoofSpriteId)].frames;
+          if (clip._swoofFrameSoundReady) playFrameSounds(pendingFrames[pending]);
+          try { runAs3FrameScripts(clip, pending); } catch (_) {}
+        }
+        runPlacedSpriteFrames(clip);
+        continue;
+      }
+      if (clip._swoofLocalTimeline) syncLinkedSpriteFrame(clip);
+      else if (as3DocumentReady() && clip.stage != null && !clip._swoofFrame0ScriptRun) {
+        clip._swoofFrame0ScriptRun = true;
+        try { runAs3FrameScripts(clip, 0); } catch (_) {}
+      }
     }
   }
 
@@ -5047,7 +5203,8 @@ function timelineEngineBody(bridge) {
           indexedInteractivePlace(p, childInfo) ||
           (avm1 && (childInfo?.type === 'sprite' || childInfo?.type === 'text' || childInfo?.type === 'button')) ||
           (linked && (p.characterId | 0) !== 0) || (!avm1 && spriteNeedsPlacementInstance(childInfo));
-      var indexedOnly = !eager && childInfo?.type === 'sprite' && indexedSpriteParents.has(parentClip);
+      var indexedOnly = !eager && indexedSpriteParents.has(parentClip) &&
+        (childInfo?.type === 'sprite' || indexedLeaf(childInfo));
       if (eager || indexedOnly) {
         children[key] = { placement: p, info: childInfo, nest: nest, indexedOnly: indexedOnly };
       }
@@ -5085,51 +5242,60 @@ function timelineEngineBody(bridge) {
     var placements = collectSpriteChildren(parentClip, characterId, nest, children);
     var placed = parentClip._swoofSpriteChildren || (parentClip._swoofSpriteChildren = Object.create(null));
     var retainedAliases = null;
-    if (!materializingIndexed) for (var key in placed) {
-      var oldClip = placed[key], current = children[key] && children[key].placement;
-      if (matchesAuthoredPlacement(oldClip, current)) continue;
-      delete placed[key];
-      oldClip._swoofTimelineBitmapEffects = false;
-      if (avm1 && typeof ${bridge}_avm1RetainSwappedClip === 'function' &&
-          ${call('_avm1RetainSwappedClip')}(oldClip, oldClip._swoofLastAuthoredPlacement)) continue;
-      if (oldClip.parent === parentClip) {
-        if (avm1 && typeof ${bridge}_removeMovieClipImpl === 'function') ${call('_removeMovieClipImpl')}(oldClip);
-        else if (typeof parentClip.removeChild === 'function') parentClip.removeChild(oldClip);
-        else oldClip.parent = null;
-      }
-      var oldName = authoredPlacementName(oldClip, avm1);
-      if (oldName && Object.prototype.hasOwnProperty.call(parentClip, oldName) && parentClip[oldName] === oldClip) {
-        if (avm1) delete parentClip[oldName];
-        else {
-          if (!retainedAliases) {
-            retainedAliases = new Map();
-            for (var remainingKey in children) {
-              var remaining = children[remainingKey].placement;
-              var retained = placed[remainingKey];
-              if (remaining.name && retained?.parent === parentClip && matchesAuthoredPlacement(retained, remaining)) {
-                retainedAliases.set(remaining.name, retained);
-              }
-            }
-          }
-          var sibling = retainedAliases.get(oldName);
-          parentClip[oldName] = sibling?.parent === parentClip ? sibling : null;
-        }
-      }
-    }
     var indexedOrder = indexedSpriteParents.has(parentClip) &&
       Object.values(children).some(function (item) { return item.indexedOnly; })
       ? indexedSpritePaintOrder(parentClip, characterId, placements) : null;
-    for (var key in children) {
-      var item = children[key], p = item.placement;
+    var depthKeys = Object.keys(placed);
+    for (var childKey in children) if (depthKeys.indexOf(childKey) < 0) depthKeys.push(childKey);
+    depthKeys.sort(function (a, b) { return placementKeyDepth(a) - placementKeyDepth(b); });
+    for (var ki = 0; ki < depthKeys.length; ki++) {
+      var key = depthKeys[ki];
+      if (!materializingIndexed) {
+        var oldClip = placed[key], current = children[key] && children[key].placement;
+        if (oldClip && !matchesAuthoredPlacement(oldClip, current)) {
+          delete placed[key];
+          oldClip._swoofTimelineBitmapEffects = false;
+          if (!(avm1 && typeof ${bridge}_avm1RetainSwappedClip === 'function' &&
+              ${call('_avm1RetainSwappedClip')}(oldClip, oldClip._swoofLastAuthoredPlacement))) {
+            if (oldClip.parent === parentClip) {
+              if (avm1 && typeof ${bridge}_removeMovieClipImpl === 'function') ${call('_removeMovieClipImpl')}(oldClip);
+              else if (typeof parentClip.removeChild === 'function') parentClip.removeChild(oldClip);
+              else oldClip.parent = null;
+            }
+            var oldName = authoredPlacementName(oldClip, avm1);
+            if (oldName && Object.prototype.hasOwnProperty.call(parentClip, oldName) && parentClip[oldName] === oldClip) {
+              if (avm1) delete parentClip[oldName];
+              else {
+                if (!retainedAliases) {
+                  retainedAliases = new Map();
+                  for (var remainingKey in children) {
+                    var remaining = children[remainingKey].placement;
+                    var retained = placed[remainingKey];
+                    if (remaining.name && retained?.parent === parentClip && matchesAuthoredPlacement(retained, remaining)) {
+                      retainedAliases.set(remaining.name, retained);
+                    }
+                  }
+                }
+                var sibling = retainedAliases.get(oldName);
+                parentClip[oldName] = sibling?.parent === parentClip ? sibling : null;
+              }
+            }
+          }
+        }
+      }
+      var item = children[key];
+      if (!item) continue;
+      var p = item.placement;
       if (materializingIndexed && !item.indexedOnly) continue;
       var clip = placed[key];
       if (!clip) {
-        clip = createInstanceForPlace(p, parentClip);
+        clip = createInstanceForPlace(p, parentClip, item.indexedOnly && indexedLeaf(item.info));
         clip._swoofPlacementBirthFrame = p.birthFrame;
         placed[key] = clip;
         if (p.name) parentClip[p.name] = clip;
       }
       if (avm1 && clip._swoofDetached) continue;
+      if (!avm1 && authoredPlacementDetached(clip, parentClip)) continue;
       syncPlacementName(parentClip, clip, p, avm1);
       if (avm1) clip._swoofLastAuthoredPlacement = p;
       if (avm1) syncAvm1PlaceMatrix(clip, p.matrix);
@@ -5142,20 +5308,21 @@ function timelineEngineBody(bridge) {
       syncPlacementTabIndex(clip, p, item.info, avm1);
       clip._swoofClipDepth = p.clipDepth;
       clip._swoofMaskRatio = p.ratio;
+      if (clip._swoofAuthoredLeaf && item.info?.morph) seedIndexedLeafArtwork(clip, item.info, p.characterId, p.ratio);
       clip._swoofDepth = p.depth;
       attachAuthoredChild(parentClip, clip, avm1, item.indexedOnly ? indexedOrder : null, materializingIndexed);
-      if (materializingIndexed) continue;
       if (item.info && item.info.type === 'sprite') {
         syncSpriteChildren(clip, p.characterId, item.nest + 1);
       }
-      // Children must exist before a SymbolClass frame script refers to them.
-      // (For example Menu.frame1 navigates menfr then applies gunCont.mask.)
-      if (avm1) continue;
-      if (clip._swoofLocalTimeline) syncLinkedSpriteFrame(clip);
-      else if (as3DocumentReady() && clip.stage != null && !clip._swoofFrame0ScriptRun) {
-        clip._swoofFrame0ScriptRun = true;
-        try { runAs3FrameScripts(clip, 0); } catch (_) {}
-      }
+      if (materializingIndexed) continue;
+      // The child is on the list before this clip's frame script. Its own
+      // frame script waits until that script returns.
+    }
+    if (!materializingIndexed && !avm1 && !indexedSpriteParents.has(parentClip)) {
+      __swoof_swflib.registerIndexedAuthoredChildren?.(parentClip, function () {
+        indexedSpriteParents.add(parentClip);
+        syncSpriteChildren(parentClip, characterId, 0, true);
+      });
     }
   }
 
@@ -5170,14 +5337,12 @@ function timelineEngineBody(bridge) {
     if (host.root == null) host.root = host;
     var avm1 = typeof ${bridge}createMovieClip === 'function';
     var placed = host._swoofRootChildren;
+    var armIndexedChildren = false;
     if (!placed) {
       placed = host._swoofRootChildren = Object.create(null);
-      if (!avm1 && typeof __swoof_swflib !== 'undefined') {
-        __swoof_swflib.registerIndexedAuthoredChildren?.(host, function () {
-          indexedRootParents.add(host);
-          syncNamedInstances(host, true);
-        });
-      }
+      // Arm after the eager placements. addChildAt during this pass would
+      // otherwise pull the unnamed sprites in before they are lazy.
+      armIndexedChildren = !avm1 && typeof __swoof_swflib !== 'undefined';
     }
     var retainedAliases = null;
     if (!materializingIndexed) for (var oldDepth in placed) {
@@ -5220,14 +5385,13 @@ function timelineEngineBody(bridge) {
       var rootDepth = depths[i];
       var e = displayList[rootDepth];
       if (!e || e.characterId == null || e._avm1Dynamic) continue;
-      if (!avm1 && e.clipDepth != null) continue;
       var linked = symbolClassNameFor(e.characterId);
       var info = CHARACTERS[String(e.characterId)];
       var eager = e.name || placed[rootDepth] || indexedInteractivePlace(e, info) ||
         (avm1 && (info?.type === 'sprite' || info?.type === 'text' || info?.type === 'button')) ||
         (linked && (e.characterId | 0) !== 0);
-      var indexedOnly = !eager && indexedRootParents.has(host) && info?.type === 'sprite' &&
-        !spriteNeedsPlacementInstance(info);
+      var indexedOnly = !eager && indexedRootParents.has(host) &&
+        (indexedLeaf(info) || info?.type === 'sprite' && !spriteNeedsPlacementInstance(info));
       if (!indexedOnly && (materializingIndexed || !eager)) continue;
       if (indexedOnly && !indexedOrder) {
         indexedOrder = indexedAuthoredPaintOrder(host, depths, function (depth) { return placed[depth]; });
@@ -5241,10 +5405,14 @@ function timelineEngineBody(bridge) {
         e._clip = clip;
         continue;
       }
+      if (!avm1 && authoredPlacementDetached(clip, host)) {
+        e._clip = clip;
+        continue;
+      }
       var authoredTextField = info && info.type === 'text' && clip &&
         typeof clip.setSelection === 'function' && typeof clip.selectionBeginIndex === 'number';
       if (!clip || (!clip._swoofNamed && !authoredTextField)) {
-        clip = createInstanceForPlace(e, host);
+        clip = createInstanceForPlace(e, host, indexedOnly && indexedLeaf(info));
         if (e.name) host[e.name] = clip;
       } else if (!authoredTextField && !clip._swoofHasImage &&
           (typeof clip.gotoAndStop !== 'function' || typeof clip.play !== 'function')) {
@@ -5265,6 +5433,7 @@ function timelineEngineBody(bridge) {
       syncPlacementTabIndex(clip, e, info, avm1);
       clip._swoofClipDepth = e.clipDepth;
       clip._swoofMaskRatio = e.ratio;
+      if (clip._swoofAuthoredLeaf && info?.morph) seedIndexedLeafArtwork(clip, info, e.characterId, e.ratio);
       clip._swoofCharacterId = e.characterId;
       clip._swoofDisplayDepth = depths[i];
       placed[rootDepth] = clip;
@@ -5274,12 +5443,14 @@ function timelineEngineBody(bridge) {
       if (info && info.type === 'sprite') {
         syncSpriteChildren(clip, e.characterId, 0);
       }
-      if (avm1) continue;
-      if (clip._swoofLocalTimeline) syncLinkedSpriteFrame(clip);
-      else if (!clip._swoofFrame0ScriptRun && as3DocumentReady()) {
-        clip._swoofFrame0ScriptRun = true;
-        try { runAs3FrameScripts(clip, 0); } catch (_) {}
-      }
+      // The placement is addressable before the root frame script. Its frame
+      // script runs from runPlacedSpriteFrames after that script returns.
+    }
+    if (armIndexedChildren) {
+      __swoof_swflib.registerIndexedAuthoredChildren?.(host, function () {
+        indexedRootParents.add(host);
+        syncNamedInstances(host, true);
+      });
     }
   }
 
@@ -5605,6 +5776,19 @@ function timelineEngineBody(bridge) {
       var maskPlacements = rootReplacement ? null : clipMaskPlacements(displayList);
       var as3Main = typeof ${bridge}createMovieClip !== 'function' &&
         typeof window !== 'undefined' && window.__swoof?.main;
+      var stageNode = typeof __swoof_swflib !== 'undefined' && __swoof_swflib.stage;
+      var stageKids = stageNode && stageNode._children;
+      var documentIndex = as3Main && stageKids ? stageKids.indexOf(as3Main) : -1;
+      function paintStageSlice(from, to) {
+        if (!stageKids || typeof __swoof_swflib === 'undefined' || !__swoof_swflib.renderDisplayTree) return;
+        var renderStage = __swoof_swflib.renderTimelineStage || __swoof_swflib.renderDisplayTree;
+        for (var stageIndex = from; stageIndex < to && stageIndex < stageKids.length; stageIndex++) {
+          draw.setTransform(1, 0, 0, 1, 0, 0);
+          renderStage(draw, stageKids[stageIndex], 0, false, null, false, false, false, collectStageTextOverlay,
+            undefined, undefined, collectStageTextCover);
+        }
+      }
+      if (documentIndex > 0) paintStageSlice(0, documentIndex);
       if (as3Main) entries = mixedChildOrder(entries, as3Main, function (item) { return item.entry?._clip; });
       var inlineEntries = inlineAvm1Children && new Set();
       for (var item of inlineEntries ? entries : []) {
@@ -5665,9 +5849,11 @@ function timelineEngineBody(bridge) {
         drawCharacter(draw, e.characterId, placedMatrix, 0, e.name || '', rootEffects, instancePath, e._clip);
         draw.globalAlpha = 1;
       }
-      // AS3 stage tree (Plazma etc.) — drawn on top of PlaceObject list
+      // Stage children behind the document paint first. The document and anything
+      // added above it paint after the authored timeline.
       try {
-        if (typeof __swoof_swflib !== 'undefined' && __swoof_swflib.stage && __swoof_swflib.renderDisplayTree) {
+        if (documentIndex > 0) paintStageSlice(documentIndex, stageKids.length);
+        else if (typeof __swoof_swflib !== 'undefined' && __swoof_swflib.stage && __swoof_swflib.renderDisplayTree) {
           draw.setTransform(1, 0, 0, 1, 0, 0);
           var renderStage = __swoof_swflib.renderTimelineStage || __swoof_swflib.renderDisplayTree;
           renderStage(draw, __swoof_swflib.stage, 0, false, null, false, false, false, collectStageTextOverlay,
@@ -6004,8 +6190,8 @@ function timelineEngineBody(bridge) {
   var _spriteScriptDepth = 0;
   var _spriteScriptRunning = new WeakMap();
 
-  function runSpriteFrameScripts(spriteId, fi, instance) {
-    if (instance) {
+  function runSpriteFrameScripts(spriteId, fi, instance, mode) {
+    if (instance && mode !== 'scripts') {
       if (!timeline._entered) return;
       var head = instance._swoofTimelinePlayhead || instance._swoofClonePlayhead;
       if (!head.booted) head.startedTick = timeline._ticks;
@@ -6013,6 +6199,8 @@ function timelineEngineBody(bridge) {
       instance.currentFrame = fi + 1;
       syncSpriteChildren(instance, spriteId, 0);
     }
+    if (mode === 'playhead') return;
+    if (instance && !timeline._entered) return;
     var byFrame = SPRITE_FRAME_SCRIPTS[spriteId];
     if (!byFrame) return;
     var list = byFrame[fi];
@@ -6046,24 +6234,74 @@ function timelineEngineBody(bridge) {
     timeline.gotoAndStop(sceneNavigationFrame(timeline.frame, delta, SCENES) + 1);
   }
 
+  var _publishedScenes = null;
+  function publishedScenes() {
+    if (_publishedScenes) return _publishedScenes;
+    var Scene = typeof __swoof_swflib !== 'undefined' && __swoof_swflib.builtins && __swoof_swflib.builtins.Scene;
+    _publishedScenes = SCENES.map(function (scene) {
+      var labels = frameLabelsFor(FRAMES, scene.offset | 0, scene.numFrames | 0);
+      return Scene ? new Scene(scene.name, labels, scene.numFrames, scene.offset) :
+        { name: scene.name, labels: labels, numFrames: scene.numFrames, offset: scene.offset };
+    });
+    return _publishedScenes;
+  }
+
+  function labelOnFrame(frame) {
+    var start = 0;
+    for (var s = 0; s < SCENES.length; s++) {
+      if (frame >= SCENES[s].offset && frame < SCENES[s].offset + SCENES[s].numFrames) { start = SCENES[s].offset | 0; break; }
+    }
+    var name = null;
+    for (var i = start; i <= frame && i < FRAMES.length; i++) {
+      if (FRAMES[i] && FRAMES[i].label != null) name = FRAMES[i].label;
+    }
+    return name;
+  }
+
+  function timelineSceneLocked(clip) {
+    for (var proto = Object.getPrototypeOf(clip); proto; proto = Object.getPrototypeOf(proto)) {
+      var desc = Object.getOwnPropertyDescriptor(proto, 'scenes');
+      if (desc && (desc.get || desc.set)) return true;
+    }
+    return false;
+  }
+
+  function publishSceneState(clip, scenes, active, labels, frameLabel) {
+    if (!clip) return;
+    clip._swoofScenes = scenes;
+    clip._swoofCurrentScene = active;
+    clip._swoofCurrentLabels = labels;
+    clip.currentLabel = frameLabel;
+    // MovieClip.scenes is read-only. A document subclass inherits that setter
+    // from MovieClip, so the player updates the backing fields only. A plain
+    // AVM1 root has no setter and still receives the public properties.
+    if (!timelineSceneLocked(clip)) {
+      clip.scenes = scenes;
+      clip.currentScene = active;
+      clip.currentLabels = labels;
+    }
+  }
+
   function syncRootFrame() {
-    var activeScene = SCENES.find(function (scene) { return timeline.frame >= scene.offset && timeline.frame < scene.offset + scene.numFrames; }) || SCENES[0];
-    var labels = frameLabelsFor(FRAMES, activeScene.offset, activeScene.numFrames);
+    var scenes = publishedScenes();
+    var index = 0;
+    for (var i = 0; i < SCENES.length; i++) {
+      if (timeline.frame >= SCENES[i].offset && timeline.frame < SCENES[i].offset + SCENES[i].numFrames) { index = i; break; }
+    }
+    var activeScene = scenes[index] || scenes[0];
+    var labels = activeScene.labels || [];
+    var frameLabel = labelOnFrame(timeline.frame | 0);
     if (typeof ${bridge}root !== 'undefined' && ${bridge}root) {
-      ${bridge}root.currentFrame = (timeline.frame | 0) - activeScene.offset + 1;
+      ${bridge}root.currentFrame = (timeline.frame | 0) - (activeScene.offset | 0) + 1;
       ${bridge}root.totalFrames = activeScene.numFrames || FRAME_COUNT;
-      ${bridge}root.scenes = SCENES;
-      ${bridge}root.currentScene = activeScene;
-      ${bridge}root.currentLabels = labels;
+      publishSceneState(${bridge}root, scenes, activeScene, labels, frameLabel);
     }
     var main = (typeof window !== 'undefined' && window.__swoof && window.__swoof.main) || null;
     if (main) {
       if (main._swoofHostTimeline) main._swoofTimeline = timeline;
-      main.currentFrame = (timeline.frame | 0) - activeScene.offset + 1;
+      main.currentFrame = (timeline.frame | 0) - (activeScene.offset | 0) + 1;
       main.totalFrames = activeScene.numFrames || FRAME_COUNT;
-      main.scenes = SCENES;
-      main.currentScene = activeScene;
-      main.currentLabels = labels;
+      publishSceneState(main, scenes, activeScene, labels, frameLabel);
       if (main.framesLoaded < (activeScene.numFrames || FRAME_COUNT)) main.framesLoaded = activeScene.numFrames || FRAME_COUNT;
     }
   }
@@ -6266,7 +6504,9 @@ function timelineEngineBody(bridge) {
         if (typeof console !== 'undefined') console.warn('swoof: frame scripts', err && err.message ? err.message : err);
       }
       if (main) {
+        constructPlacedChildren(main, timeline);
         try { runAs3FrameScripts(main, this.frame | 0); } catch (_) {}
+        runPlacedSpriteFrames(main);
       }
     },
     /** Boot/land helper: scripts then paint. */
@@ -6285,6 +6525,9 @@ function timelineEngineBody(bridge) {
     },
     tick: function (skipPaint) {
       this._ticks = (this._ticks | 0) + 1;
+      if (typeof __swoof_swflib !== 'undefined' && __swoof_swflib.beginFrameConstruction) {
+        __swoof_swflib.beginFrameConstruction();
+      }
       // 1) Advance main scene timeline only while playing
       if (this.playing) {
         if (this.frame < FRAME_COUNT - 1) landRootFrame(this.frame + 1, null, false);
