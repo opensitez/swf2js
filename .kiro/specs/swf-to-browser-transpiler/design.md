@@ -2,35 +2,39 @@
 
 ## Overview
 
-swoof is the SWF-to-browser transpiler built for the Kiroween project. It is a TypeScript CLI tool that reads compiled `.swf` binary files and emits self-contained HTML5 + ES2020 JavaScript bundles that run in any modern browser without a Flash plugin or runtime emulator.
+swoof is a SWF-to-browser transpiler. It reads compiled `.swf` binary files and emits self-contained HTML5 + ES2020 JavaScript bundles that run in any modern browser with no Flash plugin or runtime dependency.
 
-The core approach is **static transpilation**: the tool parses SWF structure and bytecode once at build time and emits JavaScript that the browser executes directly. No Flash interpreter is shipped to the browser. This keeps output bundles lean and predictable, at the cost of needing to handle every SWF construct at transpile time rather than deferring unknown behavior to a runtime.
+The core approach is **static transpilation**: the tool parses SWF structure and bytecode once at build time and emits JavaScript that the browser executes directly. No Flash interpreter is shipped to the browser. This keeps output bundles lean and predictable, at the cost of needing to handle every SWF construct at transpile time.
 
-Both ActionScript 2 (AVM1, SWF versions 1–8) and ActionScript 3 (AVM2, SWF versions 9+) are in scope. The initial focus is format completeness — all tags parsed and decoded — before full bytecode coverage.
+The project is plain JavaScript (ES modules, `"type":"module"`). There is no TypeScript and no build step for the CLI. esbuild is used only to assemble swflib — the browser-side Flash API shim — into `swoof.js`.
+
+Both ActionScript 2 (AVM1, SWF versions 1–8) and ActionScript 3 (AVM2, SWF versions 9+) are in scope. The binary name is `swf2js` (`package.json` → `bin.swf2js = src/cli.js`).
 
 ---
 
 ## Architecture
 
-The pipeline has four sequential stages. Each stage communicates through typed in-memory data structures; no stage writes intermediate files.
+The pipeline has five sequential stages. Each stage communicates through typed in-memory data structures; no stage writes intermediate files (except the Emit stage, which writes the final bundle).
 
 ```mermaid
 flowchart LR
-    SWF([".swf file"]) --> P["Parse\n(SWF_Parser)"]
-    P --> D["Decode\n(Tag_Decoder)"]
-    D --> T["Transpile\n(AVM1_Transpiler\nAVM2_Transpiler\nTimeline_Engine\nShape_Renderer\n(Canvas 2D / WebGL)\n...)"]
-    T --> E["Emit\n(Bundle_Emitter)"]
-    E --> Bundle(["HTML + JS\nbundle"])
+    SWF([".swf file"]) --> P["Parse\n(swf-parser.js)"]
+    P -->|SwfDocument| D["Decode\n(tag-decoder.js)"]
+    D -->|typed tags\n+ SymbolTable| T["Transpile\n(actionscript.js\ntimeline/\ncfg-structurer.js)"]
+    T -->|CompiledActionScript\n+ timeline frames| A["Assemble\n(swflib/assemble.js\nvia esbuild)"]
+    A -->|swoof.js IIFE| E["Emit\n(bundle-emitter.js)"]
+    E --> Bundle(["index.html\nswoof.js\nbundle.js\nassets/"])
 ```
 
 | Stage | Input | Output | Key concern |
 |-------|-------|--------|-------------|
-| **Parse** | Raw bytes | `SwfDocument` (header + ordered `RawTag[]`) | Binary framing, compression, tag boundaries |
-| **Decode** | `SwfDocument` | `SymbolTable` + typed `Tag[]` | Type-safe tag structs, character registration |
-| **Transpile** | Typed tags + `SymbolTable` | `TranspileResult` (JS fragments, asset buffers) | AVM1/AVM2 semantics → ES2020, Canvas 2D / WebGL — browser rendering APIs, timeline/display-list model |
-| **Emit** | `TranspileResult` | HTML file + JS file (+ optional asset files) | Bundle assembly, asset embedding, HTML boilerplate |
+| **Parse** | Raw bytes | `SwfDocument` (header + ordered `RawTag[]`) | Binary framing, compression (FWS/CWS/ZWS), tag boundaries |
+| **Decode** | `SwfDocument` | typed `Tag[]` + `SymbolTable` | Type-safe tag structs, character registration, shape/button decode |
+| **Transpile** | Typed tags + `SymbolTable` | `CompiledActionScript` + serialized timeline data | AVM1/AVM2 semantics → ES2020, timeline frame/character tables |
+| **Assemble** | `src/runtime/swflib/` ES modules | `swoof.js` IIFE | esbuild bundles Flash API shim for the browser |
+| **Emit** | All transpiler outputs | `index.html`, `swoof.js`, `bundle.js`, `assets/` | Bundle assembly, asset encoding, HTML boilerplate |
 
-The CLI orchestrates the pipeline for each input file and owns error collection and exit-code logic.
+The CLI (`src/cli.js`) orchestrates the pipeline for each input file and owns error collection and exit-code logic.
 
 ---
 
@@ -40,285 +44,350 @@ The CLI orchestrates the pipeline for each input file and owns error collection 
 
 ```
 src/
-  cli.ts                  # Entry point, argument parsing, pipeline orchestration
+  cli.js                          # Entry point, argument parsing, pipeline orchestration
   parser/
-    swf-parser.ts         # SWF_Parser: binary → SwfDocument
-    bit-reader.ts         # Bit-level reading helpers (ReadSB, ReadUB, ReadFB, etc.)
-    decompressor.ts       # zlib / LZMA decompression wrappers
+    bit-reader.js                 # BitReader: readUB/SB/FB, RECT, Matrix, RGB/RGBA
+    decompressor.js               # FWS passthrough / CWS (zlib) / ZWS (lzma-js)
+    swf-parser.js                 # parse(bytes) → { doc, diagnostics }
   decoder/
-    tag-decoder.ts        # Tag_Decoder: RawTag[] → typed Tag[], populates SymbolTable
-    tag-types.ts          # Union type for every known tag shape
-    symbol-table.ts       # SymbolTable: Map<characterId, DecodedCharacter>
+    tag-types.js                  # TAG constants, JSDoc typedefs for all tag shapes
+    tag-decoder.js                # decode(doc, diag) → { tags, symbolTable }
+    symbol-table.js               # SymbolTable class (Map<id, DecodedCharacter>)
+    shape-decoder.js              # decodeShape(), decodeMorphShape() — full shape record parser
+    button-decoder.js             # decodeButton() — DefineButton 1–2, hit areas, state records
   transpiler/
+    actionscript.js               # transpileActionScript(tags, diag) coordinator
+    cfg-structurer.js             # structureCFG(blocks) → ES2020 (if/while/switch; fallback: switch(_pc))
     avm1/
-      avm1-transpiler.ts  # AVM1_Transpiler: AVM1 bytecode → JS function bodies
-      avm1-opcodes.ts     # Opcode constants and dispatch table
+      avm1-opcodes.js             # OP constants, HAS_LENGTH set
+      avm1-ir.js                  # BasicBlock typedef, DF2 flags, register preload helpers, IR expr tags
+      avm1-transpiler.js          # Pass 1: bytecode → BasicBlock list + transpileAvm1WithMeta()
+      avm1-rewrite.js             # Pass 2: scope chain, prototype-to-class lifting, _root threading
     avm2/
-      avm2-transpiler.ts  # AVM2_Transpiler: ABC bytecode → JS function bodies
-      abc-reader.ts       # ABC binary format reader
-      avm2-instructions.ts
+      abc-reader.js               # AbcReader: full ABC constant pool, methods, classes, bodies
+      avm2-transpiler.js          # transpileAvm2(abcData, diag) → ES6 class declarations
     timeline/
-      timeline-codegen.ts # Emits the Timeline_Engine JS stub
-      display-list.ts     # Display list mutation types
-    rendering/
-      shape-renderer.ts   # DefineShape → Canvas 2D path commands
-      bitmap-renderer.ts  # DefineBits* → drawImage calls
-      text-renderer.ts    # DefineText/DefineEditText → Canvas text / <input>
-      webgl-renderer.ts    # WebGL sprite-batch renderer for bitmap-heavy SWFs
-    audio/
-      sound-player.ts     # Sound_Player stub codegen + codec-handler registry
+      display-list.js             # buildDisplayList(), buildSymbolClasses(), buildExportAssets()
+      timeline-codegen.js         # generateTimelineEngine(), serializeTimelineData(), hit-test, stroke, morph
   emitter/
-    bundle-emitter.ts     # Bundle_Emitter: assembles HTML + JS output
-    asset-encoder.ts      # Base64 / data-URI helpers
+    asset-encoder.js              # JPEG fix, PNG from RGBA, sound segments, base64/data-URI
+    font-encoder.js               # SWF glyph paths → WOFF/TTF bytes for FontFace
+    timeline-data-codec.js        # encodeTimelineDataScript(), openPackedTimeline()
+    embedded-swf.js               # embeddedSwfFactorySource(), companionSwfKey()
+    bundle-emitter.js             # emit() → index.html + swoof.js + bundle.js + assets/
+  runtime/
+    index.js                      # Re-exports SWFLIB_SOURCE, AVM1_*/AVM2_* stubs/bootstraps
+    avm1-runtime.js               # AVM1_RUNTIME_STUB/BOOTSTRAP/FACTORY_SOURCE, clip event map
+    avm2-runtime.js               # AVM2_RUNTIME_STUB/BOOTSTRAP, createAvm2Runtime()
+    movie-runtime.js              # installMovieRuntime(): asset loading, mountMovie(), scene anchors
+    embedded-movie-runtime.js     # createEmbeddedMovieRuntime()
+    swflib/
+      assemble.js                 # assembleSwflibSource() — esbuild IIFE → swoof.js
+      builtins.js                 # Entry point: imports all modules, exports asPackages + builtins
+      flash.js                    # flashPackageTree() — full flash.* package tree wired to globalThis
+      display.js                  # DisplayObject, DisplayObjectContainer, InteractiveObject
+      graphics.js                 # Graphics, Shape, Sprite, GraphicsPathCommand/Winding
+      bitmap.js                   # Bitmap, BitmapData, BitmapDataChannel
+      bitmap-image.js             # BitmapImage (internal canvas helper)
+      loader.js                   # Loader, LoaderInfo, MovieClip, SimpleButton, Scene, FrameLabel
+      events.js                   # EventDispatcher, Event + 15 event subclasses, Timer, rootTimers
+      geom.js                     # Matrix, Point, Rectangle, ColorTransform, Transform, Vector3D
+      matrix3d.js                 # Matrix3D, PerspectiveProjection helpers
+      filters.js                  # 9 filter types + BitmapFilter base, BitmapFilterQuality/Type
+      sound.js                    # Sound, SoundChannel, SoundMixer, SoundTransform, ID3Info
+      text-field.js               # TextField, TextLineMetrics
+      text.js                     # Font, TextFormat, StyleSheet, textEngine (flash text engine)
+      text-paint.js               # Canvas text measurement + painting helpers
+      glyph-metrics.js            # defineTextAdvancePixels, fontOutlineScale
+      system.js                   # Capabilities, System, Security, ExternalInterface, URLLoader,
+                                  #   SharedObject, LocalConnection, Socket, getDefinitionByName, etc.
+      bytearray.js                # ByteArray, Endian, FlashProxy
+      dictionary.js               # Dictionary
+      context-menu.js             # ContextMenu, ContextMenuItem, As2Color
+      stage.js                    # StageClass, Key, Keyboard, Mouse, MouseCursorData
+      stage-ref.js                # stage singleton access
+      host.js                     # global = globalThis
+      input.js                    # pointer/keyboard input routing
+      pointer-bridge.js           # unified mouse/touch event bridge
+      sprite-drag.js              # startDrag/stopDrag implementation
+      cursor-flag.js              # cursor style management
+      render.js                   # Canvas 2D renderer: shapes, gradients, filters, masks, transforms
+      transform.js                # Transform class (wraps Matrix/ColorTransform on a DisplayObject)
+      inherit.js                  # prototype chain helpers for AVM1 class system
+      marks.js                    # WeakSet/WeakMap marks for internal type discrimination
+      xml.js                      # XML, XMLList, XMLDocument (E4X)
+      projection.js               # PerspectiveProjection
   model/
-    swf-document.ts       # SwfDocument, SwfHeader, RawTag types
-    transpile-result.ts   # TranspileResult intermediate types
+    swf-document.js               # SwfDocument, SwfHeader, RawTag, Rect, Matrix, ColorTransform (JSDoc)
+    transpile-result.js           # TranspileResult, AssetEntry, Diagnostic (JSDoc)
   pretty-printer/
-    pretty-printer.ts     # Pretty_Printer: SwfDocument → human-readable string
+    pretty-printer.js             # prettyPrint(doc, symbolTable): string
   util/
-    diagnostics.ts        # Warning / error collection, structured log entries
-    logger.ts             # CLI output formatting (--verbose, --warn-unknown)
+    diagnostics.js                # DiagnosticsCollector (warn/error/all/hasErrors)
+    logger.js                     # Logger (--verbose/--warn-unknown gating)
+  __tests__/
+    integration/
+      corpus.test.js              # Runs full pipeline against /Users/youness/swoof/Swf/ corpus
 ```
 
 ### Key interfaces
 
-```typescript
-// parser output
-interface SwfDocument {
-  header: SwfHeader;
-  tags: RawTag[];
+All types are JSDoc-annotated plain JavaScript. There is no TypeScript compilation step.
+
+```javascript
+// parser output — src/model/swf-document.js
+/**
+ * @typedef {Object} SwfDocument
+ * @property {SwfHeader} header
+ * @property {RawTag[]} tags
+ */
+
+/**
+ * @typedef {Object} SwfHeader
+ * @property {"FWS"|"CWS"|"ZWS"} signature
+ * @property {number} version
+ * @property {number} fileLength
+ * @property {Rect} frameSize
+ * @property {number} frameRate   // 8.8 fixed-point decoded to fps
+ * @property {number} frameCount
+ */
+
+/**
+ * @typedef {Object} RawTag
+ * @property {number} code
+ * @property {number} length
+ * @property {Uint8Array} data
+ * @property {number} offset    // byte offset in decompressed body
+ */
+
+// decode output — src/decoder/symbol-table.js
+class SymbolTable {
+  get(id)             // → DecodedCharacter | undefined
+  set(id, char)       // void
+  ids()               // → number[]
 }
 
-interface SwfHeader {
-  signature: "FWS" | "CWS" | "ZWS";
-  version: number;
-  fileLength: number;
-  frameSize: Rect;
-  frameRate: number;   // 8.8 fixed-point, frames per second
-  frameCount: number;
-}
+// actionscript coordinator output — src/transpiler/actionscript.js
+/**
+ * @typedef {Object} CompiledActionScript
+ * @property {Array<{ frameIndex: number, spriteId?: number, jsSource: string }>} avm1Scripts
+ * @property {Array<{ name: string, flags: number, jsSource: string }>} avm2Blocks
+ * @property {string[]} jsFragments
+ * @property {string} fullJs
+ * @property {Map<number, string[]>} legacyButtonScripts
+ * @property {boolean} needsSwflib
+ */
 
-interface RawTag {
-  code: number;
-  length: number;
-  data: Uint8Array;
-  offset: number;      // byte offset in decompressed body
-}
-
-// decoder output
-interface SymbolTable {
-  get(id: number): DecodedCharacter | undefined;
-  set(id: number, char: DecodedCharacter): void;
-  ids(): number[];
-}
-
-type DecodedCharacter =
-  | ShapeCharacter
-  | MorphShapeCharacter
-  | BitmapCharacter
-  | SoundCharacter
-  | SpriteCharacter
-  | FontCharacter
-  | TextCharacter
-  | EditTextCharacter
-  | ButtonCharacter
-  | VideoStreamCharacter;
-```
-
-#### Button and video character stubs
-
-**DefineButton 1–2** decodes into a `ButtonCharacter` struct that holds a `characterId` and a `states` array describing which child shapes appear in each button state (up, over, down, hit). Interactive hit-test and event wiring (mouse events, `on(press)` handlers) are out of scope for v1. Buttons are decoded, registered in the `SymbolTable`, and rendered as static shapes only.
-
-**DefineVideoStream** decodes into a `VideoStreamCharacter` stub that holds `characterId`, `width`, `height`, and `codec`. Video playback is explicitly out of scope for v1. The tag is decoded and stored in the `SymbolTable`; the `Bundle_Emitter` emits a `<!-- video character <id>: playback not supported in v1 -->` placeholder comment in the bundle at the point where the video would be placed.
-
-```typescript
-interface ButtonCharacter {
-  characterId: number;
-  states: ButtonState[];
-}
-
-interface VideoStreamCharacter {
-  characterId: number;
-  width: number;
-  height: number;
-  codec: number;
-}
-```
-
-`ButtonCharacter` and `VideoStreamCharacter` are included in the `DecodedCharacter` union above.
-
-#### Rendering target
-
-The Shape_Renderer targets Canvas 2D by default. For SWFs that are bitmap-heavy or apply many simultaneous transforms (detected by a high PlaceObject density in the decoded tag list), the Bundle_Emitter may switch the rendering target to WebGL. Both are native browser APIs — no external library is required. The WebGL path uses a simple sprite-batch renderer: bitmaps are uploaded as WebGL textures and drawn with a quad shader; vector shapes are pre-rasterized to an OffscreenCanvas and uploaded as textures. The choice between Canvas 2D and WebGL is made once per SWF at emit time and is not mixed within a single bundle.
-
-```typescript
-// transpiler output
-interface TranspileResult {
-  jsFragments: string[];        // ordered JS code blocks to concatenate
-  assets: AssetEntry[];         // binary assets (bitmaps, audio)
-  diagnostics: Diagnostic[];
-}
-
-interface AssetEntry {
-  id: number;
-  type: "bitmap" | "audio";
-  mimeType: string;
-  data: Uint8Array;
-}
-
-interface Diagnostic {
-  level: "warning" | "error";
-  stage: "parse" | "decode" | "transpile" | "emit";
-  message: string;
-  context?: Record<string, unknown>;
+// diagnostics — src/util/diagnostics.js
+/**
+ * @typedef {Object} Diagnostic
+ * @property {"warning"|"error"} level
+ * @property {"parse"|"decode"|"transpile"|"emit"} stage
+ * @property {string} message
+ * @property {Record<string, unknown>} [context]
+ */
+class DiagnosticsCollector {
+  warn(message, stage, context)
+  error(message, stage, context)
+  all()         // → Diagnostic[]
+  hasErrors()   // → boolean
 }
 ```
+
+### AVM1 transpilation — 3-pass design
+
+AVM1 bytecode is converted to JavaScript in three passes:
+
+1. **Pass 1 — `avm1-transpiler.js`**: Decodes the bytecode stream into a list of `BasicBlock` objects. Each block holds a list of statement strings (`stmts`) and a branch terminator (`term`). The terminator encodes the block's exit edges: `fallthrough`, `jump`, `branch`, `switch`, `return`, or `throw`. Register model: each `DefineFunction2` register array maps to a JavaScript local array of the same declared length.
+
+2. **Pass 2 — `avm1-rewrite.js`**: IR rewrite pass. Simplifies scope-chain lookups, lifts prototype-assignment patterns to ES6-style class declarations, and threads `_root` / `_level0` references through the emitted code.
+
+3. **Pass 3 — `cfg-structurer.js`**: Shared with AVM2. Converts the `BasicBlock` list (CFG) to structured ES2020 control flow: `if`/`else`, `while`, `do`-`while`, and `switch`. Falls back to a `switch(_pc)` dispatcher only for irreducible subgraphs. Dominators, post-dominators, natural loop detection, and forward-reachability sets are computed iteratively over the reachable blocks.
+
+### AVM2 transpilation
+
+`avm2-transpiler.js` reads AVM2/ABC bytecode via `abc-reader.js` and emits ES6 class declarations. The AVM2 runtime (`avm2-runtime.js`) handles at browser runtime: class system wiring, multiname resolution (namespace-aware, with namespace-qualifier warnings when disambiguation is needed), protected/internal/public access modifiers, E4X XML operations, ByteArray domain memory (`li8`/`si8`/etc.), and `applytype` (Vector.\<T\>). The `cfg-structurer.js` pass is reused for AVM2 method bodies.
+
+### Rendering target
+
+The rendering target is **Canvas 2D only** — there is no WebGL path. `swflib/render.js` is the unified Canvas 2D renderer. It handles: shape fills and strokes (all SWF fill/line styles), all gradient types (linear, radial, focal), bitmap fills, morph shape interpolation, color transforms (multiplicative and additive components), masks (clip depth), all nine filter types (via ImageData manipulation or CSS filter compositing), and 2D/3D transform matrices.
 
 ### CLI interface
 
-The npm package name is `swoof`. The `package.json` bin entry is:
+```
+bin name: swf2js   (package.json → "bin": { "swf2js": "src/cli.js" })
 
-```json
+Options:
+  <file.swf> ...            One or more input SWF paths (glob patterns supported)
+  --output-dir <path>       Output directory (default: alongside each input SWF)
+  --verbose                 Print per-tag and per-opcode diagnostics to stdout
+  --warn-unknown            Print warnings for unrecognized tags/opcodes to stderr
+  --inspect                 Pretty-print parse output instead of transpiling
+  --actionscript            Print transpiled ActionScript JS to stdout
+  --swoof file|split        Bundle layout: single swoof.js (default) or split ES modules
+  --pack-timeline           Force gzip-packed timeline-data.js
+  --plain-timeline          Force plain JSON timeline-data.js
+  --omit-embedded-swf-bytes Strip SWF bytes from binary-data.js
+  --companion-swf <url>     Register a package-relative companion SWF
+  --blank-companion-swf <u> Register a blank stub for a companion SWF URL
+  --version / -v            Print version and exit
+  --help / -h               Print usage and exit
+```
+
+```javascript
+// CLI options object
 {
-  "bin": { "swoof": "dist/cli.js" }
+  outputDir: string | null,       // null = place bundle beside each input SWF
+  verbose: boolean,
+  warnUnknown: boolean,
+  inspect: boolean,
+  swoof: 'file' | 'split',
+  timelineDataMode: 'plain' | 'auto' | 'packed',
+  omitEmbeddedSwfBytes: boolean,
+  companionSwfUrls: string[],
+  blankCompanionSwfUrls: string[],
+  actionscript: boolean,
+  inputPatterns: string[],
 }
 ```
 
-```typescript
-interface CliOptions {
-  inputFiles: string[];
-  outputDir: string;
-  verbose: boolean;
-  warnUnknown: boolean;
-}
-```
+### Output file layout and naming convention
 
-### Output file naming convention
-
-For each input file `<name>.swf`, the `Bundle_Emitter` writes two files:
+For each input file `<name>.swf`:
 
 ```
 <outputDir>/<name>/index.html
-<outputDir>/<name>/bundle.js
+<outputDir>/<name>/swoof.js       — assembled swflib IIFE
+<outputDir>/<name>/bundle.js      — SWF-specific: timeline data + ActionScript + asset refs + installer
+<outputDir>/<name>/assets/        — bitmap PNG/JPEG, audio MP3, font JS, embedded-SWF factory scripts
 ```
 
-The `<name>` is derived from the input file's basename with the `.swf` extension removed. If two input files share the same basename (e.g. `foo/game.swf` and `bar/game.swf`), the second collision is written to `<outputDir>/game_2/`, the third to `<outputDir>/game_3/`, and so on. The suffix is assigned in the order the conflicting files are encountered on the command line.
+When two input files share the same basename (e.g. `foo/game.swf` and `bar/game.swf`), subsequent collisions are written to `<outputDir>/game_2/`, `game_3/`, etc., in command-line order. This is tracked per CLI invocation via a `usedNames` Set in `bundle-emitter.js`.
 
-### Logger interface
+The `--swoof split` mode replaces the single `swoof.js` with a `swoof/` directory of ES modules loaded via `<script type="module" src="swoof/boot.js">`.
 
-`src/util/logger.ts` provides a thin wrapper over `process.stdout`/`process.stderr` that respects the `--verbose` and `--warn-unknown` flags passed from the CLI.
+### swflib assembly
 
-```typescript
-interface Logger {
-  info(msg: string): void;
-  warn(msg: string): void;
-  error(msg: string): void;
-  verbose(msg: string): void;  // only emits when --verbose is active
-}
-```
+`src/runtime/swflib/assemble.js` runs esbuild synchronously during the Emit stage. It bundles `swflib/builtins.js` and all its ES module imports into a single browser IIFE (`format: 'iife'`, `target: 'es2020'`). The resulting source string is written as `swoof.js` alongside `index.html`. All `flash.*` package names are installed on `globalThis` by `swflib/flash.js` at load time.
 
-`warn` output is gated on `--warn-unknown` for tag/opcode diagnostics and is always emitted when `--verbose` is active. `error` always writes to stderr regardless of flags.
+### bundle.js structure
+
+`bundle.js` is generated by `bundle-emitter.js` and contains four sections:
+
+1. **Movie descriptor** — JSON object with stage dimensions, frame rate, background color, asset manifest, symbol classes, and export assets, passed to `mountMovie()`.
+2. **Timeline data** — either inlined as `timelineData: { frames: ..., characters: ..., frameCount: ..., scenes: ... }` or referenced externally via `timeline-data.js` (plain JSON or gzip-packed base64, decoded by `openPackedTimeline()`).
+3. **ActionScript** — transpiled AVM1 function registrations and/or AVM2 ES6 class declarations, preceded by the appropriate AVM1/AVM2 runtime bootstrap stubs.
+4. **Movie installer** — a `mountMovie(movie, installScripts)` call that wires everything to the swflib runtime.
+
+---
 
 ## Data Models
 
 ### SWF document model
 
-The `SwfDocument` captures everything the SWF_Parser extracts from the binary. The ordered `tags` array mirrors the on-disk order exactly, which is required for frame-faithful timeline reconstruction.
+Defined in `src/model/swf-document.js` as JSDoc typedefs:
 
-```typescript
-interface Rect {
-  xMin: number; xMax: number;
-  yMin: number; yMax: number;
-  // all in twips (1/20 px)
-}
+```javascript
+/**
+ * @typedef {Object} Rect
+ * @property {number} xMin  // in twips (1/20 px)
+ * @property {number} xMax
+ * @property {number} yMin
+ * @property {number} yMax
+ */
 
-interface Matrix {
-  a: number; b: number;
-  c: number; d: number;
-  tx: number; ty: number;
-}
+/**
+ * @typedef {Object} Matrix
+ * @property {number} a
+ * @property {number} b
+ * @property {number} c
+ * @property {number} d
+ * @property {number} tx
+ * @property {number} ty
+ */
 
-interface ColorTransform {
-  rMult: number; gMult: number; bMult: number; aMult: number;
-  rAdd: number;  gAdd: number;  bAdd: number;  aAdd: number;
-}
+/**
+ * @typedef {Object} ColorTransform
+ * @property {number} rMult
+ * @property {number} gMult
+ * @property {number} bMult
+ * @property {number} aMult
+ * @property {number} rAdd
+ * @property {number} gAdd
+ * @property {number} bAdd
+ * @property {number} aAdd
+ */
 ```
 
 ### Timeline model
 
-The timeline is represented as an array of frames, each holding its mutations and scripts:
+The display list compiler (`timeline/display-list.js`) produces the data passed to `serializeTimelineData()`. The timeline is an array of frame summaries, each with placed objects and registered scripts. The serialized form is a JSON object with `frames`, `characters`, `frameCount`, and `scenes` fields.
 
-```typescript
-interface TimelineFrame {
-  label?: string;
-  mutations: (PlaceMutation | RemoveMutation)[];
-  scripts: CompiledScript[];  // transpiled AVM1/AVM2 function references
+```javascript
+// frame summary (internal, pre-serialization)
+{
+  label?: string,
+  namedAnchors?: string[],
+  places: Array<{
+    depth: number,
+    characterId?: number,   // absent = modify mode
+    matrix?: Matrix,
+    colorTransform?: ColorTransform,
+    name?: string,
+  }>,
+  removes: number[],        // depths to remove
+  sounds: Array<{ soundId: number, loops: number, ... }>,
 }
 
-type PlaceMutation = {
-  type: "place";
-  depth: number;
-  characterId?: number;    // absent = modify mode
-  matrix?: Matrix;
-  colorTransform?: ColorTransform;
-  name?: string;
-};
-
-type RemoveMutation = {
-  type: "remove";
-  depth: number;
-};
-
-interface CompiledScript {
-  frameIndex: number;         // 0-based frame the script runs on
-  jsSource: string;           // transpiled JS function body (IIFE)
-  origin: "avm1" | "avm2";
+// character summary
+{
+  type: 'sprite' | 'button' | 'edit' | ...,
+  frames?: FrameSummary[],
+  buttonStates?: Record<string, PlacementRecord[]>,
+  hasStream?: boolean,
+  outlineFontId?: number,
 }
 ```
 
-### AVM1 / AVM2 IR
+Scene navigation uses named URL hash anchors. The `movie-runtime.js` reads `namedAnchors` from frame summaries, publishes them to `window.location.hash` on enter, and jumps to the matching frame on page load.
 
-Both transpilers operate on a simple internal representation before emitting JavaScript text:
+### AVM1 IR
 
-```typescript
-// AVM1
-interface Avm1Function {
-  name: string;
-  paramCount: number;
-  registerCount: number;
-  body: Avm1Instruction[];
-}
+Pass 1 of the AVM1 transpiler produces a `BasicBlock` list. Each block has:
 
-// AVM2
-interface AbcMethod {
-  name: string;
-  paramTypes: string[];
-  returnType: string;
-  body: Avm2Instruction[];
-}
-
-interface AbcClass {
-  name: string;
-  superName?: string;
-  interfaces: string[];
-  constructor: AbcMethod;
-  instanceMethods: AbcMethod[];
-  staticMethods: AbcMethod[];
-}
+```javascript
+/**
+ * @typedef {Object} BasicBlock
+ * @property {number} id              — start byte offset (PC)
+ * @property {string[]} stmts         — emitted JS statement strings
+ * @property {"fallthrough"|"jump"|"branch"|"switch"|"return"|"throw"} term
+ * @property {number|null} [next]     — target PC for fallthrough or jump
+ * @property {string} [cond]          — condition JS expression for branch
+ * @property {number|null} [trueTarget]
+ * @property {number|null} [falseTarget]
+ * @property {string} [switchExpr]
+ * @property {number|null} [switchDefault]
+ * @property {Array<{ values: number[], target: number }>} [switchCases]
+ */
 ```
+
+The `DF2` flags (from `avm1-ir.js`) control register preloading for `DefineFunction2`: `PRELOAD_THIS` (0x01), `PRELOAD_ARGUMENTS` (0x04), `PRELOAD_SUPER` (0x10), `PRELOAD_ROOT` (0x40), `PRELOAD_PARENT` (0x80), `PRELOAD_GLOBAL` (0x100). `materializePreloadAliases()` converts these into local variable preambles so that `StoreRegister` on a preloaded slot is valid JS.
+
+### AVM2 IR
+
+`abc-reader.js` parses the full ABC constant pool (integers, uints, doubles, strings, namespaces, namespace sets, multinames) and each method body into an instruction stream. `avm2-transpiler.js` performs a reachability traversal over the instruction stream (so control-flow obfuscation and opaque predicates do not desync decoding), then passes the resulting `BasicBlock` list to `cfg-structurer.js`.
 
 ### Codec-handler registry
 
-```typescript
-type CodecHandler = (rawBytes: Uint8Array) => Promise<AudioBuffer>;
-
-interface CodecRegistry {
-  register(codecId: number, handler: CodecHandler): void;
-  lookup(codecId: number): CodecHandler | undefined;
+```javascript
+// src/runtime/swflib/sound.js
+class SoundMixer {
+  static registerCodec(codecId, handler)   // handler: (Uint8Array) → Promise<AudioBuffer>
+  static lookupCodec(codecId)              // → handler | undefined
 }
 ```
 
-The `codecId` values correspond to SWF codec constants (2 = MP3, 1 = ADPCM, 0 = uncompressed PCM, 6 = Nellymoser, 11 = Speex). The built-in `Sound_Player` registers only the MP3 handler at startup.
+Built-in codec IDs: 0 = PCM, 1 = ADPCM, 2 = MP3, 6 = Nellymoser, 11 = Speex. The MP3 handler is registered at startup; all others fall back to a silent substitute.
 
 ---
 
@@ -328,7 +397,7 @@ The `codecId` values correspond to SWF codec constants (2 = MP3, 1 = ADPCM, 0 = 
 
 ### Property 1: Tag decoding registers all character IDs
 
-*For any* `SwfDocument` whose tag list contains a set of Define* tags with character IDs C, decoding that document SHALL register exactly the IDs in C in the `SymbolTable` — no more, no fewer.
+*For any* `SwfDocument` whose tag list contains a set of Define\* tags with character IDs C, decoding that document SHALL register exactly the IDs in C in the `SymbolTable` — no more, no fewer.
 
 **Validates: Requirements 2.1**
 
@@ -344,15 +413,15 @@ The `codecId` values correspond to SWF codec constants (2 = MP3, 1 = ADPCM, 0 = 
 
 ### Property 3: AVM1 behavioral equivalence
 
-*For any* AVM1 function with pure-function semantics (no display-list side effects, no I/O) and any valid input vector for that function, the transpiled JavaScript function SHALL return a value that is equivalent to the value returned by a reference AVM1 interpreter given the same inputs.
+*For any* AVM1 function with pure-function semantics (no display-list side effects, no I/O) and any valid input vector for that function, the transpiled JavaScript function SHALL return a value equivalent to the value returned by a reference AVM1 interpreter given the same inputs.
 
-**Validates: Requirements 4.6**
+**Validates: Requirements 4.7**
 
 ---
 
 ### Property 4: AVM2 multiname local-name preservation
 
-*For any* AVM2 multiname record, the JavaScript property-access expression emitted by the AVM2_Transpiler SHALL contain the local-name component of that multiname as a property identifier.
+*For any* AVM2 multiname record, the JavaScript property-access expression emitted by `avm2-transpiler.js` SHALL contain the local-name component of that multiname as a property identifier.
 
 **Validates: Requirements 5.4**
 
@@ -368,15 +437,15 @@ The `codecId` values correspond to SWF codec constants (2 = MP3, 1 = ADPCM, 0 = 
 
 ### Property 6: AVM2 behavioral equivalence
 
-*For any* AVM2 method with pure-function semantics and any valid input vector, the transpiled JavaScript function SHALL return a value equivalent to the value returned by a reference AVM2 interpreter given the same inputs.
+*For any* AVM2 method with pure-function semantics (no I/O, no display-list side effects) and any valid input vector, the transpiled JavaScript function SHALL return a value equivalent to the value returned by a reference AVM2 interpreter given the same inputs.
 
-**Validates: Requirements 5.6**
+**Validates: Requirements 5.7**
 
 ---
 
 ### Property 7: Codec-handler round-trip
 
-*For any* codec identifier `id` and any `CodecHandler` function `h`, registering `h` for `id` via `CodecRegistry.register(id, h)` and then calling `CodecRegistry.lookup(id)` SHALL return `h`.
+*For any* codec identifier `id` and any `CodecHandler` function `h`, registering `h` for `id` via `SoundMixer.registerCodec(id, h)` and then calling `SoundMixer.lookupCodec(id)` SHALL return `h`.
 
 **Validates: Requirements 9.6**
 
@@ -384,9 +453,25 @@ The `codecId` values correspond to SWF codec constants (2 = MP3, 1 = ADPCM, 0 = 
 
 ### Property 8: Emitted bundle is syntactically valid ES2020
 
-*For any* SWF binary that completes transpilation without an unrecoverable error, the JavaScript emitted in the output bundle SHALL parse without syntax errors under an ES2020-compliant JavaScript parser.
+*For any* SWF binary that completes transpilation without an unrecoverable error, the JavaScript emitted in `bundle.js` SHALL parse without syntax errors under an ES2020-compliant JavaScript parser.
 
-**Validates: Requirements 11.6**
+**Validates: Requirements 11.8**
+
+---
+
+### Property 9: swflib installs full flash package tree on globalThis
+
+*For any* assembled `swoof.js` loaded in a browser-like environment, `globalThis.flash.display.MovieClip` SHALL be a constructor function, and the complete `flash.*` package tree installed by `swflib/flash.js` SHALL be accessible as properties of `globalThis.flash`.
+
+**Validates: Requirements 13.1, 13.2, 13.3**
+
+---
+
+### Property 10: Timeline data round-trip
+
+*For any* decoded SWF, serializing the display list to the timeline data format via `serializeTimelineData()` and then deserializing it SHALL produce a `frames` array of the same length as the SWF header `frameCount`, with the same set of character IDs placed in each frame.
+
+**Validates: Requirements 6.2, 6.9**
 
 ---
 
@@ -394,7 +479,7 @@ The `codecId` values correspond to SWF codec constants (2 = MP3, 1 = ADPCM, 0 = 
 
 ### Parse stage
 
-- **Compression failure** (corrupt zlib/LZMA body): emit a top-level error diagnostic, abort parsing, return an empty `SwfDocument` with the error attached.
+- **Compression failure** (corrupt zlib/LZMA body): emit a top-level `error` diagnostic, abort parsing, return an empty `SwfDocument` with the error attached.
 - **Tag boundary overrun** (tag length exceeds remaining bytes): record a `warning`-level diagnostic with the tag offset, skip the offending tag, continue parsing subsequent tags.
 - **Out-of-range SWF version**: emit a `warning`-level diagnostic, continue parsing.
 - **Unknown signature bytes**: emit an `error`-level diagnostic, abort.
@@ -408,20 +493,23 @@ The `codecId` values correspond to SWF codec constants (2 = MP3, 1 = ADPCM, 0 = 
 
 - **Unsupported AVM1 opcode**: emit a JS `throw new Error("Unsupported AVM1 opcode 0x<XX>")` at the opcode site, emit a `warning` diagnostic.
 - **Unsupported AVM2 instruction**: emit a JS `throw new Error("Unsupported AVM2 instruction <name>")` at the instruction site, emit a `warning` diagnostic.
-- **Unsupported audio codec**: substitute a silent audio buffer, emit a structured `warning` naming the codec identifier and character ID.
+- **Unsupported audio codec** (ADPCM, PCM, Nellymoser, Speex): substitute a silent asset, emit a structured `warning` naming the codec identifier and character ID.
 - **Missing character reference**: if a PlaceObject references a character ID not in the SymbolTable, emit a `warning` and skip the placement.
 
 ### Emit stage
 
-- **Asset embedding failure** (e.g., base64 conversion error): emit an `error` diagnostic, substitute an empty asset reference, continue.
+- **Asset encoding failure** (e.g., base64 conversion error or corrupt bitmap): emit an `error` diagnostic, substitute an empty asset reference, continue.
+- **Font packaging failure**: emit a `warning` diagnostic naming the character ID, skip the font asset, continue.
+- **Video character**: emit a `<!-- video character <id>: playback not supported -->` placeholder comment in the bundle; `VideoStreamCharacter` is decoded and stored but not rendered.
 
 ### CLI error propagation
 
-Diagnostics accumulate in a `Diagnostic[]` throughout the pipeline. At the CLI level:
+Diagnostics accumulate in a `DiagnosticsCollector` throughout the pipeline. At the CLI level:
+
 - `warning`-level diagnostics are printed to stderr when `--warn-unknown` or `--verbose` is active.
 - `error`-level diagnostics are printed to stderr unconditionally.
 - If any `error`-level diagnostic exists for a given SWF file, the CLI marks that file as failed and continues to the next file.
-- Exit code 0: no failed files. Exit code 1: one or more failed files.
+- Exit code 0: no failed files. Exit code 1: one or more files failed.
 
 ---
 
@@ -429,15 +517,15 @@ Diagnostics accumulate in a `Diagnostic[]` throughout the pipeline. At the CLI l
 
 ### Unit tests
 
-Unit tests cover specific examples and edge cases for each module in isolation:
+150+ test files live in `src/__tests__/`. Unit tests cover specific examples and edge cases for each module in isolation:
 
-- **SWF_Parser**: header parsing, each compression type (FWS/CWS/ZWS), tag boundary edge cases (zero-length tags, long-form tag headers, truncated tag bodies), version out-of-range handling.
-- **Tag_Decoder**: each tag type code maps to the correct typed struct; unknown tag code produces `UnknownTag`.
-- **Pretty_Printer**: output for a small hand-crafted `SwfDocument` matches expected string structure for header fields and tag entries.
-- **AVM1_Transpiler**: each opcode produces syntactically valid JS; `DefineFunction2` register count is preserved.
-- **AVM2_Transpiler**: representative instruction sequences emit correct JS; multiname local-name appears in output; ES6 class structure is correct.
-- **CodecRegistry**: register/lookup for known codec IDs; lookup for unregistered ID returns `undefined`.
-- **Bundle_Emitter**: emitted HTML contains a `<canvas>` element; declared frame rate and background color appear in JS.
+- **`swf-parser.js`**: header parsing, each compression type (FWS/CWS/ZWS), tag boundary edge cases (zero-length tags, long-form tag headers, truncated tag bodies), version out-of-range.
+- **`tag-decoder.js`**: each tag type code maps to the correct typed struct; unknown tag code produces `UnknownTag`.
+- **`pretty-printer.js`**: output for a small hand-crafted `SwfDocument` matches expected string structure.
+- **`avm1-transpiler.js`**: each opcode produces syntactically valid JS; `DefineFunction2` register count is preserved.
+- **`cfg-structurer.js`**: representative CFG topologies produce correct `if`/`while`/`do`-`while`/`switch` output; irreducible graphs fall back to `switch(_pc)`.
+- **`avm2-transpiler.js`**: representative instruction sequences emit correct JS; multiname local-name appears in output; ES6 class structure is correct.
+- **`bundle-emitter.js`**: emitted HTML contains a `<canvas>` element sized to stage dimensions; declared frame rate and background color appear in JS.
 
 ### Property-based tests (fast-check)
 
@@ -450,25 +538,27 @@ Each property test is tagged with a comment in the following format:
 
 | Property | fast-check approach |
 |----------|---------------------|
-| **P1** Tag decoding registers all character IDs | Arbitrary sets of Define* tags; assert `symbolTable.ids()` exactly matches the input character IDs |
-| **P2** AVM1 register count preserved | Arbitrary `DefineFunction2` record with random register count N; assert emitted JS contains `new Array(N)` |
-| **P3** AVM1 behavioral equivalence | Arbitrary pure AVM1 function + input vector; compare transpiled JS output against reference interpreter output |
+| **P1** Tag decoding registers all character IDs | Arbitrary sets of Define\* tags; assert `symbolTable.ids()` exactly matches the input character IDs |
+| **P2** AVM1 register count preserved | Arbitrary `DefineFunction2` record with random N; assert emitted JS contains a local array of length N |
+| **P3** AVM1 behavioral equivalence | Arbitrary pure AVM1 function + input vector; compare transpiled JS output against reference interpreter |
 | **P4** AVM2 multiname local-name preserved | Arbitrary multiname record; assert local-name string appears in emitted property access |
 | **P5** AVM2 class hierarchy mapping | Arbitrary AVM2 class definition; assert ES6 `extends` present for superclasses; all methods present |
 | **P6** AVM2 behavioral equivalence | Arbitrary pure AVM2 method + input vector; compare transpiled JS against reference AVM2 interpreter |
-| **P7** Codec-handler round-trip | Arbitrary codec ID and handler stub; `lookup(id) === handler` |
-| **P8** Emitted bundle is valid ES2020 | Arbitrary SWF from corpus; parse emitted JS with `acorn` or equivalent; assert no syntax error |
+| **P7** Codec-handler round-trip | Arbitrary codec ID and handler stub; `lookupCodec(id) === handler` |
+| **P8** Emitted bundle is valid ES2020 | Arbitrary SWF from corpus; parse emitted `bundle.js` with `acorn`; assert no syntax error |
+| **P9** swflib installs flash package tree | Load assembled `swoof.js` in jsdom; assert `globalThis.flash.display.MovieClip` is a constructor |
+| **P10** Timeline data round-trip | Arbitrary decoded SWF; serialize with `serializeTimelineData()`; deserialize; assert frame count and character IDs match |
 
 ### Integration tests
 
-Integration tests run the full pipeline against the SWF corpus in `/Users/youness/swoof/Swf/`:
+Integration tests in `src/__tests__/integration/corpus.test.js` run the full pipeline against the SWF corpus in `/Users/youness/swoof/Swf/`:
 
 - Every `.swf` file parses without an unhandled exception (Requirement 1.8).
 - Every `.swf` file decodes without data-boundary violations (Requirement 2.4).
-- The emitted bundle for each corpus file passes ES2020 syntax validation.
+- The emitted `bundle.js` for each corpus file passes ES2020 syntax validation.
 - The HTML `<canvas>` in each emitted bundle is sized to the SWF stage dimensions.
 
-Integration tests are slower and run separately from the unit/property test suite (e.g., `npm run test:integration`).
+Integration tests are slower and run separately from the unit/property test suite (`npm run test:integration`).
 
 ### Test runner setup
 
@@ -476,13 +566,13 @@ Integration tests are slower and run separately from the unit/property test suit
 // package.json (excerpt)
 {
   "scripts": {
-    "test": "vitest --run",
+    "test":             "vitest --run",
     "test:integration": "vitest --run --config vitest.integration.config.ts"
   }
 }
 ```
 
-Property tests use fast-check's `fc.assert(fc.property(...))` with `{ numRuns: 100 }` (minimum). Corpus-based integration tests read files from the `Swf/` directory at test time.
+Property tests use `fc.assert(fc.property(...))` with `{ numRuns: 100 }` (minimum). Corpus-based integration tests read files from the `Swf/` directory at test time.
 
 ---
 
@@ -490,11 +580,12 @@ Property tests use fast-check's `fc.assert(fc.property(...))` with `{ numRuns: 1
 
 Key facts from the SWF-19 specification that inform the parser design:
 
-- **Header**: 3-byte signature (`FWS`/`CWS`/`ZWS`), 1-byte version, 4-byte file length (LE). For compressed files, everything after the first 8 bytes is compressed.
-- **RECT**: Variable-bit-width structure. First 5 bits = `Nbits`; then four `Nbits`-wide signed integers (xMin, xMax, yMin, yMax).
-- **Frame rate**: UI16 in 8.8 fixed-point (high byte = integer part).
-- **Tag record**: Short form has 10-bit type, 6-bit length. Long form uses a 16-bit `0x3F` sentinel length followed by a UI32 length. Tag code 0 = `End`.
-- **Character IDs**: UI16, unique per SWF file.
-- **Matrix**: Bit-packed with optional scale, rotate, and translate components.
-- **AVM1 bytecode**: Variable-length instruction stream in `DoAction`/`DoInitAction` data. Terminated by opcode `0x00`.
-- **ABC (AVM2)**: Complete method bodies with verified typed bytecode; must be parsed per the AVM2 spec before transpilation.
+- **Header**: 3-byte signature (`FWS` / `CWS` / `ZWS`), 1-byte version, 4-byte file length (LE). For compressed SWFs, everything after the first 8 bytes is compressed.
+- **RECT**: Variable-bit-width structure. First 5 bits = `Nbits`; then four `Nbits`-wide signed integers (xMin, xMax, yMin, yMax). All values in twips (1/20 pixel).
+- **Frame rate**: UI16 in 8.8 fixed-point (high byte = integer part, low byte = fractional part).
+- **Tag record**: Short form has a 10-bit type code and a 6-bit length field. Long form uses a 16-bit `0x3F` sentinel length followed by a UI32 length. Tag code 0 = `End`.
+- **Character IDs**: UI16, unique per SWF file, used as keys in the `SymbolTable`.
+- **Matrix**: Bit-packed with optional scale, rotate, and translate components; each component group is preceded by a presence flag bit.
+- **AVM1 bytecode**: Variable-length instruction stream in `DoAction` / `DoInitAction` / `DefineButton` data. Instructions with a length field use a UI16 body length immediately after the opcode byte. Terminated by opcode `0x00`.
+- **ABC (AVM2)**: Complete method bodies with verified typed bytecode; must be parsed per the AVM2 specification before transpilation. Each method body carries a maximum-stack-depth hint and a local-variable count.
+- **Compression**: CWS uses zlib (deflate); ZWS uses LZMA. The decompressor in `src/parser/decompressor.js` uses Node.js's built-in `zlib` module for deflate and the `lzma-js` npm package for LZMA.

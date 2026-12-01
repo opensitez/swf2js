@@ -2,39 +2,53 @@
 
 ## Introduction
 
-Kiroween is a SWF-to-browser transpiler that reads compiled `.swf` binary files and emits self-contained JavaScript + Canvas/WebGL bundles that run natively in modern browsers with no plugin or runtime dependency. The approach is static transpilation: the tool parses SWF structure and bytecode once at build time and produces JavaScript the browser executes directly. Both ActionScript 2 (AVM1) and ActionScript 3 (AVM2) SWF files are in scope, with an initial focus on completeness for the SWF binary format before full bytecode coverage.
+swoof (binary name: `swf2js`) is a SWF-to-browser transpiler built for the Kiroween competition. It reads compiled `.swf` binary files and produces self-contained HTML5 + ES2020 bundles that run in any modern browser with no Flash plugin or runtime dependency.
 
-The primary test corpus is a collection of classic Flash games (Age of War, Fancy Pants Adventure, Strike Force Heroes, Plazma Burst 2, Line Rider, etc.) located in `/Users/youness/swoof/Swf/`. Output for each SWF is a standalone HTML page or JS bundle that runs in any evergreen browser.
+The pipeline is strictly one-way: **Parse → Decode → Transpile → Assemble → Emit**. No round-trip back to SWF binary is supported or required.
+
+Each output bundle consists of two JavaScript files loaded in sequence:
+
+1. **`swoof.js`** — the swflib Flash API shim, assembled by esbuild from `src/runtime/swflib/`. It implements the `flash.*` package surface that transpiled ActionScript calls at runtime.
+2. **`bundle.js`** — SWF-specific: serialized timeline data, embedded assets (or references to the `assets/` folder), transpiled ActionScript code, and the installer that wires everything to the shared runtime.
+
+The primary test corpus is a collection of classic Flash games located in `/Users/youness/swoof/Swf/`. Demos in `demos/` (lane-relay, neon-grid, relic-match, signal-sequence, swoof-intro, target-circuit, vesper-patrol) serve as acceptance targets.
 
 ---
 
 ## Glossary
 
-- **Transpiler**: The Kiroween command-line tool that reads one or more `.swf` files and writes JavaScript output.
+- **Transpiler**: The swoof command-line tool (`swf2js`) that reads one or more `.swf` files and writes HTML+JS output bundles.
 - **SWF**: The compiled Shockwave Flash binary format defined in the SWF File Format Specification (SWF-19).
 - **SWF_Parser**: The component responsible for reading SWF binary data and producing an in-memory SWF document model.
-- **Tag**: A self-describing binary record inside an SWF file. Tags carry graphics, shapes, sounds, bytecode, and control data.
+- **Tag**: A self-describing binary record inside an SWF file carrying graphics, shapes, sounds, bytecode, and control data.
 - **Tag_Decoder**: The component that maps each Tag type code to a typed, decoded structure.
+- **Shape_Decoder**: The component (`src/decoder/shape-decoder.js`) that fully decodes SWF shape records — all fill styles, line styles, edge records, and morph shape pairs — into typed geometry structures.
+- **Button_Decoder**: The component (`src/decoder/button-decoder.js`) that fully decodes DefineButton 1–2 tags, including hit areas, state records, and button action bytecode.
 - **AVM1**: ActionScript Virtual Machine 1, used by SWF versions 1–8 (AS2 and earlier).
 - **AVM2**: ActionScript Virtual Machine 2, used by SWF versions 9+ (AS3).
-- **AVM1_Transpiler**: The component that converts AVM1 bytecode (DoAction / DoInitAction tags) to JavaScript.
-- **AVM2_Transpiler**: The component that converts AVM2 bytecode (ABC bytecode in DoABC tags) to JavaScript.
+- **AVM1_Transpiler**: The component (`src/transpiler/avm1/`) that converts AVM1 bytecode to JavaScript through three passes: bytecode → IR blocks (`avm1-transpiler.js`), IR rewrites (`avm1-rewrite.js`), and CFG structuring (`cfg-structurer.js`).
+- **AVM2_Transpiler**: The component (`src/transpiler/avm2/`) that converts AVM2 ABC bytecode to JavaScript, then passes control-flow graphs through the CFG_Structurer.
+- **CFG_Structurer**: The component (`src/transpiler/cfg-structurer.js`) that converts a control-flow graph into structured ES2020 constructs (if/else, while, do-while, switch); for irreducible graphs it emits a `switch(_pc)` dispatcher. Shared by both AVM1 and AVM2 transpilers.
+- **ActionScript_Coordinator**: The component (`src/transpiler/actionscript.js`) that coordinates all ActionScript transpilation: iterates decoded SWF tags, dispatches DoAction / DoInitAction / DoABC / clip-event / button-action bytecode to the appropriate transpiler, and assembles the final `fullJs` output.
 - **Timeline**: The ordered sequence of frames that drives SWF playback, including frame labels, scripts, and display-list mutations.
-- **Timeline_Engine**: The JavaScript runtime stub emitted into every output bundle that drives frame advancement.
+- **Timeline_Engine**: The runtime installed by swflib (`src/runtime/movie-runtime.js`) that drives frame advancement, executes frame scripts, and manages the display list in the browser.
 - **Display_List**: The scene graph maintained per frame, containing placed and transformed display objects.
-- **Shape_Renderer**: The component that converts SWF shape records (DefinShape tags) to Canvas 2D or WebGL draw calls.
+- **Timeline_Data_Codec**: The component (`src/emitter/timeline-data-codec.js`) that serializes the compiled display-list / frame table into either a packed binary format or a plain JS object, written as `timeline-data.js` or inlined into `bundle.js`.
 - **Sprite**: A SWF MovieClip — a nested timeline that can be placed on the display list.
 - **Bitmap**: A raster image embedded in the SWF via DefineBits / DefineBitsLossless tags.
 - **Sound**: An audio asset embedded in the SWF via DefineSound / SoundStream tags.
-- **Sound_Player**: The JavaScript stub emitted into output bundles that schedules and plays audio via the Web Audio API.
 - **Font**: An embedded font defined by DefineFont tags.
-- **Text_Renderer**: The component that converts SWF text records (DefineText / DefineEditText) to Canvas draw calls.
-- **Bundle**: The output artifact produced for a single SWF — an HTML file and one or more JS/asset files.
-- **Bundle_Emitter**: The component that assembles transpiled JS, assets, and the runtime stub into a Bundle.
+- **Font_Encoder**: The component (`src/emitter/font-encoder.js`) that converts SWF glyph paths to browser FontFace-compatible WOFF/TTF bytes written as asset files.
+- **Asset_Encoder**: The component (`src/emitter/asset-encoder.js`) that encodes bitmap characters to PNG (with optional separate alpha-channel files) or JPEG, encodes audio assets, reconstructs sound-stream segments, and provides base64/data-URI helpers.
+- **Bundle**: The output artifact produced for a single SWF — an HTML file, `swoof.js`, `bundle.js`, and an `assets/` subdirectory.
+- **Bundle_Emitter**: The component (`src/emitter/bundle-emitter.js`) that orchestrates asset writing, timeline serialization, ActionScript embedding, and HTML/JS generation into a complete Bundle.
+- **Embedded_SWF**: A sub-SWF referenced by a DefineBinaryData character or loaded via `Loader.loadBytes()`. The Bundle_Emitter compiles each one to its own factory script and registers it so the parent movie can instantiate it at runtime.
+- **swflib**: The browser-side Flash API shim assembled by esbuild from `src/runtime/swflib/` into `swoof.js`. Implements the `flash.*` package surface and the shared `mountMovie` / `createTimelineEngine` / `createAvm1Runtime` / `createAvm2Runtime` entry points.
+- **Movie_Runtime**: The runtime module (`src/runtime/movie-runtime.js`) installed into swflib that handles asset loading, document class boot, scene navigation with named URL-hash anchors, embedded SWF registration, and the full `mountMovie()` lifecycle.
 - **Stage**: The root display surface defined by the SWF header (frame size, frame rate, background color).
 - **Symbol_Table**: The in-memory map from SWF character IDs to decoded Tag structures.
-- **Pretty_Printer**: The component that serializes the in-memory SWF document model back to a human-readable text representation for debugging and round-trip verification.
-- **CLI**: The command-line interface entry point of the Transpiler.
+- **Pretty_Printer**: The component that serializes the in-memory SWF document model to human-readable text for debugging and inspection.
+- **CLI**: The command-line interface entry point of the Transpiler (`src/cli.js`, bin name `swf2js`).
 
 ---
 
@@ -52,7 +66,7 @@ The primary test corpus is a collection of classic Flash games (Age of War, Fanc
 4. WHEN an SWF file uses no compression (FWS signature), THE SWF_Parser SHALL parse the body directly without decompression.
 5. WHEN the SWF header declares a version below 1 or above 45, THE SWF_Parser SHALL emit a warning and continue parsing.
 6. IF a tag's recorded length exceeds the remaining bytes in the SWF body, THEN THE SWF_Parser SHALL record a parse error for that tag and skip to the next tag boundary.
-7. THE SWF_Parser SHALL parse tags for all SWF versions from 1 through 19 (the SWF-19 specification) as defined in `/Users/youness/swoof/doc/swf-spec-19.pdf`.
+7. THE SWF_Parser SHALL parse tags for all SWF versions from 1 through 19 (the SWF-19 specification) as defined in the SWF spec.
 8. FOR ALL valid SWF files in the test corpus, THE SWF_Parser SHALL complete parsing without an unhandled exception.
 
 ### Requirement 2: Tag Decoding
@@ -61,21 +75,20 @@ The primary test corpus is a collection of classic Flash games (Age of War, Fanc
 
 #### Acceptance Criteria
 
-1. THE Tag_Decoder SHALL decode all Define* character tags (DefineShape 1–4, DefineMorphShape 1–2, DefineBits, DefineBitsJPEG 1–4, DefineBitsLossless 1–2, DefineSound, DefineSprite, DefineFont 1–4, DefineText 1–2, DefineEditText, DefineButton 1–2, DefineVideoStream) into typed structures and register each by character ID in the Symbol_Table.
-2. THE Tag_Decoder SHALL decode all control tags (ShowFrame, PlaceObject 1–3, RemoveObject 1–2, DoAction, DoInitAction, DoABC, FrameLabel, SetBackgroundColor, FileAttributes, Metadata, End) into typed structures.
+1. THE Tag_Decoder SHALL decode all Define* character tags (DefineShape 1–4, DefineMorphShape 1–2, DefineBits, DefineBitsJPEG 1–4, DefineBitsLossless 1–2, DefineSound, DefineSprite, DefineFont 1–4, DefineText 1–2, DefineEditText, DefineButton 1–2, DefineVideoStream, DefineBinaryData) into typed structures and register each by character ID in the Symbol_Table.
+2. THE Tag_Decoder SHALL decode all control tags (ShowFrame, PlaceObject 1–3, RemoveObject 1–2, DoAction, DoInitAction, DoABC, FrameLabel, SetBackgroundColor, FileAttributes, Metadata, ImportAssets 1–2, ExportAssets, SymbolClass, End) into typed structures.
 3. WHEN a tag type code is not recognized, THE Tag_Decoder SHALL store the raw bytes under an `UnknownTag` record and emit a diagnostic warning.
 4. FOR ALL SWF files in the test corpus, THE Tag_Decoder SHALL decode every tag without data-boundary violations.
 
 ### Requirement 3: SWF Document Pretty-Printing
 
-**User Story:** As a developer, I want to print the parsed SWF document model as human-readable text, so that I can inspect and debug parse output and verify round-trip fidelity.
+**User Story:** As a developer, I want to print the parsed SWF document model as human-readable text, so that I can inspect and debug parse output.
 
 #### Acceptance Criteria
 
 1. THE Pretty_Printer SHALL format a parsed SWF document model as indented, human-readable text that lists the header fields and each tag in declaration order with its type name and key fields.
 2. WHEN a character-definition tag is printed, THE Pretty_Printer SHALL include the character ID and tag type name.
 3. WHEN a PlaceObject tag is printed, THE Pretty_Printer SHALL include the depth, character ID (if present), and matrix values.
-4. FOR ALL valid SWF files, parsing then printing SHALL produce output that contains the same tag count and character IDs as the parsed model (structural round-trip property).
 
 ### Requirement 4: AVM1 Bytecode Transpilation
 
@@ -88,7 +101,8 @@ The primary test corpus is a collection of classic Flash games (Age of War, Fanc
 3. WHEN an AVM1 opcode is not in the supported set, THE AVM1_Transpiler SHALL emit a JavaScript `throw` statement with a descriptive message and log a build-time warning.
 4. THE AVM1_Transpiler SHALL preserve the AVM1 register model: each function's register array is mapped to a JavaScript local array of the same length.
 5. THE AVM1_Transpiler SHALL map AVM1 built-in objects (Math, String, Array, Object, MovieClip, _root, _level0) to JavaScript equivalents or generated stub objects in the emitted output.
-6. FOR ALL AVM1 functions, the transpiled JavaScript SHALL accept the same positional arguments and return the same value types as the original AVM1 function for all valid inputs (behavioral equivalence property).
+6. THE CFG_Structurer SHALL convert AVM1 control-flow graphs to structured ES2020 constructs (if/else, while, do-while, switch), falling back to a `switch(_pc)` dispatcher for irreducible graphs.
+7. FOR ALL AVM1 functions, the transpiled JavaScript SHALL accept the same positional arguments and return the same value types as the original AVM1 function for all valid inputs (behavioral equivalence property).
 
 ### Requirement 5: AVM2 Bytecode Transpilation
 
@@ -96,16 +110,17 @@ The primary test corpus is a collection of classic Flash games (Age of War, Fanc
 
 #### Acceptance Criteria
 
-1. WHEN a DoABC tag is encountered, THE AVM2_Transpiler SHALL parse the embedded ABC (ActionScript Byte Code) block per the AVM2 specification and transpile each method body to a JavaScript function.
+1. WHEN a DoABC tag is encountered, THE AVM2_Transpiler SHALL parse the embedded ABC block per the AVM2 specification and transpile each method body to a JavaScript function.
 2. THE AVM2_Transpiler SHALL transpile all AVM2 instructions defined in the AVM2 specification, including arithmetic (add, subtract, multiply, divide, modulo, negate), comparison (equals, strictequals, lessthan, lessequals, greaterthan, greaterequals), logical (not, bitnot, bitand, bitor, bitxor, lshift, rshift, urshift), stack (push, pop, dup, swap), local variable (getlocal, setlocal), scope (pushscope, popscope, getscopeobject), property access (getproperty, setproperty, getslot, setslot, findpropstrict, findproperty), control flow (jump, iftrue, iffalse, ifeq, ifne, iflt, ifle, ifgt, ifge, ifstricteq, ifstrictne), object creation (newobject, newarray, newactivation, newclass, construct, constructsuper, constructprop, callproperty, callpropvoid, callsuper, callsupervoid), type (coerce, coerce_a, coerce_s, checkfilter, instanceof, istype, istypelate, astype, astypelate, typeof), and return (returnvalue, returnvoid).
 3. WHEN an AVM2 instruction is not in the supported set, THE AVM2_Transpiler SHALL emit a JavaScript `throw` statement with a descriptive message and log a build-time warning.
 4. THE AVM2_Transpiler SHALL map AVM2 multinames to JavaScript property accesses using the local name component, discarding namespace qualifiers in non-conflicting cases and emitting a warning when a namespace is required for disambiguation.
 5. THE AVM2_Transpiler SHALL map the AVM2 class hierarchy (extends, implements) to JavaScript ES6 class declarations with equivalent method bodies.
-6. FOR ALL AVM2 methods with pure-function semantics (no I/O, no display-list side effects), the transpiled JavaScript function SHALL return the same value as the original AVM2 method for all valid inputs (behavioral equivalence property).
+6. THE CFG_Structurer SHALL convert AVM2 control-flow graphs to structured ES2020 constructs (if/else, while, do-while, switch), falling back to a `switch(_pc)` dispatcher for irreducible graphs.
+7. FOR ALL AVM2 methods with pure-function semantics (no I/O, no display-list side effects), the transpiled JavaScript function SHALL return the same value as the original AVM2 method for all valid inputs (behavioral equivalence property).
 
 ### Requirement 6: Timeline and Display List
 
-**User Story:** As a developer, I want the SWF timeline and display list faithfully represented in the emitted JavaScript, so that frame-by-frame animation and MovieClip nesting work correctly.
+**User Story:** As a developer, I want the SWF timeline and display list faithfully represented in the emitted bundle, so that frame-by-frame animation and MovieClip nesting work correctly in the browser.
 
 #### Acceptance Criteria
 
@@ -117,30 +132,34 @@ The primary test corpus is a collection of classic Flash games (Age of War, Fanc
 6. WHEN a DefineSprite tag defines a Sprite, THE Timeline_Engine SHALL treat the Sprite's internal tag list as an independent nested timeline that runs in sync with the root timeline.
 7. WHILE a Sprite is set to stopped, THE Timeline_Engine SHALL hold the Sprite on its current frame and not advance it.
 8. THE Timeline_Engine SHALL execute FrameLabel tags and expose frame label strings as named jump targets callable from transpiled ActionScript.
+9. THE Timeline_Data_Codec SHALL serialize the compiled frame table and character table into the bundle, either inlined into `bundle.js` or as a separate `timeline-data.js` file loaded before `bundle.js`.
+10. WHEN a named anchor is declared in a FrameLabel tag, THE Timeline_Engine SHALL publish the anchor name to the browser URL hash fragment when that frame is entered, and SHALL navigate to the matching frame when the page loads with that hash.
 
 ### Requirement 7: Shape and Vector Rendering
 
-**User Story:** As a developer, I want SWF vector shapes rendered accurately on the HTML Canvas, so that game graphics appear correctly without Flash.
+**User Story:** As a developer, I want SWF vector shapes rendered accurately on the HTML Canvas at runtime, so that game graphics appear correctly without Flash.
 
 #### Acceptance Criteria
 
-1. WHEN a DefineShape (1–4) tag is placed on the Display_List, THE Shape_Renderer SHALL issue Canvas 2D path commands that reproduce the shape's fill and stroke geometry.
-2. THE Shape_Renderer SHALL support all SWF fill styles: solid color fills, linear gradient fills, radial gradient fills, focal gradient fills, and clipped bitmap fills.
-3. THE Shape_Renderer SHALL support SWF line styles including solid-color strokes with the specified width, cap style, and join style.
-4. WHEN a DefineMorphShape tag is placed on the Display_List, THE Shape_Renderer SHALL interpolate between the start and end shape geometry at the ratio specified by the containing PlaceObject tag.
-5. WHEN a transformation matrix is applied to a display object, THE Shape_Renderer SHALL apply the equivalent `canvas.setTransform` call before rendering the object.
-6. WHEN a color transform is applied to a display object, THE Shape_Renderer SHALL apply the multiplicative and additive color components via Canvas compositing or pixel manipulation.
+1. WHEN a DefineShape (1–4) tag is placed on the Display_List, THE swflib render module SHALL issue Canvas 2D path commands that reproduce the shape's fill and stroke geometry.
+2. THE swflib render module SHALL support all SWF fill styles: solid color fills, linear gradient fills, radial gradient fills, focal gradient fills, and clipped bitmap fills.
+3. THE swflib render module SHALL support SWF line styles including solid-color strokes with the specified width, cap style, and join style.
+4. WHEN a DefineMorphShape tag is placed on the Display_List, THE swflib render module SHALL interpolate between the start and end shape geometry at the ratio specified by the containing PlaceObject tag.
+5. WHEN a transformation matrix is applied to a display object, THE swflib render module SHALL apply the equivalent Canvas transform before rendering the object.
+6. WHEN a color transform is applied to a display object, THE swflib render module SHALL apply the multiplicative and additive color components via Canvas compositing or pixel manipulation.
+7. THE Shape_Decoder SHALL decode all DefineShape 1–4 and DefineMorphShape 1–2 tags into typed geometry structures consumable by the swflib render module at runtime.
 
 ### Requirement 8: Bitmap Asset Handling
 
-**User Story:** As a developer, I want embedded bitmaps extracted and rendered, so that raster-art game assets display correctly.
+**User Story:** As a developer, I want embedded bitmaps extracted at build time and rendered at runtime, so that raster-art game assets display correctly.
 
 #### Acceptance Criteria
 
 1. WHEN a DefineBitsLossless or DefineBitsLossless2 tag is encountered, THE Tag_Decoder SHALL decompress the pixel data (zlib-compressed paletted or ARGB) and store the result as an RGBA pixel buffer in the Symbol_Table.
-2. WHEN a DefineBitsJPEG (1–4) tag is encountered, THE Tag_Decoder SHALL store the JPEG-encoded bytes in the Symbol_Table for use by the Bundle_Emitter.
-3. WHEN the Bundle_Emitter assembles the output, THE Bundle_Emitter SHALL embed bitmap assets as base64-encoded data URIs or as separate binary files referenced by relative URL.
-4. WHEN a bitmap fill references a bitmap character, THE Shape_Renderer SHALL draw the bitmap using the Canvas `drawImage` API with the affine transform specified in the fill style.
+2. WHEN a DefineBitsJPEG (1–4) tag is encountered, THE Tag_Decoder SHALL store the JPEG-encoded bytes in the Symbol_Table for use by the Asset_Encoder.
+3. WHEN the Bundle_Emitter assembles the output, THE Asset_Encoder SHALL write bitmap assets as PNG or JPEG files in the `assets/` subdirectory; WHEN a bitmap has a separate alpha channel, THE Asset_Encoder SHALL write a companion alpha PNG file.
+4. WHEN a bitmap fill references a bitmap character, THE swflib render module SHALL draw the bitmap using the Canvas `drawImage` API with the affine transform specified in the fill style.
+5. WHEN the swflib BitmapData class is instantiated from a loaded image asset, THE swflib BitmapData SHALL expose pixel-level read/write operations (`getPixel`, `setPixel`, `getPixels`, `copyPixels`) compatible with the AS3 `flash.display.BitmapData` API.
 
 ### Requirement 9: Audio Playback
 
@@ -149,23 +168,23 @@ The primary test corpus is a collection of classic Flash games (Age of War, Fanc
 #### Acceptance Criteria
 
 1. WHEN a DefineSound tag is encountered, THE Tag_Decoder SHALL store the raw audio bytes and codec identifier (MP3, ADPCM, PCM, Nellymoser, or Speex) in the Symbol_Table.
-2. WHEN the Bundle_Emitter assembles the output, THE Bundle_Emitter SHALL embed MP3 audio assets as base64-encoded data URIs or separate binary files and emit Web Audio API decoding stubs. MP3 decoded via the Web Audio API is the full supported audio scope for this version.
-3. WHEN a StartSound action is executed in transpiled code, THE Sound_Player SHALL schedule playback of the referenced sound via `AudioContext.decodeAudioData` and `AudioBufferSourceNode`.
-4. WHEN a StopSound action is executed in transpiled code, THE Sound_Player SHALL cancel any in-progress playback of the referenced sound.
-5. WHEN a DefineSound tag declares a codec of ADPCM, PCM, Nellymoser, or Speex, THE Sound_Player SHALL log a structured build-time warning that names the specific codec and the character ID, substitute silence for that asset in the emitted Bundle, and continue processing. ADPCM, PCM, Nellymoser, and Speex support is explicitly out of scope for this version and deferred to a future extension.
-6. THE Sound_Player SHALL expose a codec-handler registration interface so that future codec implementations can be registered without modifying the Sound_Player core (open for extension, closed for modification).
-7. WHEN a SoundStream sequence is encountered, THE Sound_Player SHALL reconstruct the interleaved stream frames into a single audio buffer and schedule continuous playback synchronized to the Timeline_Engine frame clock.
+2. WHEN the Bundle_Emitter assembles the output, THE Asset_Encoder SHALL write MP3 audio assets as files in the `assets/` subdirectory; non-MP3 codecs SHALL produce a build-time warning and a silent substitute asset.
+3. WHEN a StartSound action is executed in transpiled code, THE swflib sound module SHALL schedule playback of the referenced sound via `AudioContext.decodeAudioData` and `AudioBufferSourceNode`.
+4. WHEN a StopSound action is executed in transpiled code, THE swflib sound module SHALL cancel any in-progress playback of the referenced sound.
+5. WHEN a DefineSound tag declares a codec of ADPCM, PCM, Nellymoser, or Speex, THE Asset_Encoder SHALL log a structured build-time warning that names the specific codec and character ID, substitute a silent asset in the emitted Bundle, and continue processing.
+6. WHEN a SoundStream sequence is encountered, THE Asset_Encoder SHALL reconstruct the interleaved stream frames into a single audio file and the Timeline_Engine SHALL schedule continuous playback synchronized to the frame clock.
 
 ### Requirement 10: Text and Font Rendering
 
-**User Story:** As a developer, I want SWF text fields and fonts rendered accurately on Canvas, so that UI text, scores, and labels appear correctly.
+**User Story:** As a developer, I want SWF text fields and fonts rendered accurately at runtime, so that UI text, scores, and labels appear correctly.
 
 #### Acceptance Criteria
 
 1. WHEN a DefineFont tag defines a glyph set, THE Tag_Decoder SHALL decode all glyph shape records and store them in the Symbol_Table keyed by character code.
-2. WHEN a DefineText tag is placed on the Display_List, THE Text_Renderer SHALL draw each text record using the font size, color, and matrix from the tag.
-3. WHEN a DefineEditText tag is placed on the Display_List, THE Text_Renderer SHALL create an HTML `<input>` or `<textarea>` element overlaid on the Canvas for editable fields, or render the initial text as Canvas text for read-only fields.
-4. WHERE embedded font glyphs are present, THE Text_Renderer SHALL render text using the glyph path data from the Symbol_Table rather than relying on a system font.
+2. WHEN a DefineText tag is placed on the Display_List, THE swflib text module SHALL draw each text record using the font size, color, and matrix from the tag.
+3. WHEN a DefineEditText tag is placed on the Display_List, THE swflib text module SHALL create an HTML `<input>` or `<textarea>` element overlaid on the Canvas for editable fields, or render the initial text as Canvas text for read-only fields.
+4. WHERE embedded font glyphs are present, THE Font_Encoder SHALL convert the SWF glyph paths to a browser FontFace-compatible WOFF/TTF asset file so that the swflib text module can render text using the embedded font rather than relying on a system font.
+5. WHEN a DefineFont4 tag carries raw font data, THE Font_Encoder SHALL pass the raw bytes through directly as a font asset file.
 
 ### Requirement 11: Bundle Output
 
@@ -173,12 +192,15 @@ The primary test corpus is a collection of classic Flash games (Age of War, Fanc
 
 #### Acceptance Criteria
 
-1. WHEN transpilation succeeds for a given SWF file, THE Bundle_Emitter SHALL write a primary HTML file containing a `<canvas>` element sized to the SWF Stage dimensions and a `<script>` tag that loads the transpiled JS.
-2. THE Bundle_Emitter SHALL emit a single JavaScript file (or inline script) that includes: the transpiled ActionScript code, the Timeline_Engine stub, the Sound_Player stub, and all asset data URIs or asset loader references.
-3. WHEN the generated HTML page is opened in a browser, THE Timeline_Engine SHALL begin playback automatically at the SWF's declared frame rate without requiring user interaction.
-4. THE Bundle_Emitter SHALL set the HTML `<canvas>` background color to the value declared by the SetBackgroundColor tag in the SWF.
-5. THE Bundle_Emitter SHALL scale the canvas to fit the browser viewport while preserving the SWF Stage aspect ratio.
-6. THE Bundle_Emitter SHALL produce valid HTML5 and ES2020-compatible JavaScript that passes syntax validation without errors.
+1. WHEN transpilation succeeds for a given SWF file, THE Bundle_Emitter SHALL write a primary HTML file containing a `<canvas>` element sized to the SWF Stage dimensions and `<script>` tags that load `swoof.js` then `bundle.js` in order.
+2. THE Bundle_Emitter SHALL write `swoof.js` — the assembled swflib IIFE — alongside `index.html` in the bundle folder.
+3. THE Bundle_Emitter SHALL write `bundle.js` containing: the serialized timeline data (or a reference to `timeline-data.js`), all asset references or data URIs, the transpiled ActionScript code, and the `mountMovie` installer call.
+4. THE Bundle_Emitter SHALL write an `assets/` subdirectory containing bitmap PNG/JPEG files, audio MP3 files, and font JS files referenced by `bundle.js`.
+5. WHEN the generated HTML page is opened in a browser, THE Timeline_Engine SHALL begin playback automatically at the SWF's declared frame rate without requiring user interaction.
+6. THE Bundle_Emitter SHALL set the HTML `<canvas>` background color to the value declared by the SetBackgroundColor tag in the SWF.
+7. THE Bundle_Emitter SHALL scale the canvas to fit the browser viewport while preserving the SWF Stage aspect ratio.
+8. THE Bundle_Emitter SHALL produce valid HTML5 and ES2020-compatible JavaScript that passes syntax validation without errors.
+9. THE Bundle_Emitter SHALL resolve naming collisions when two input SWF files share the same basename by appending `_2`, `_3`, and so on in the order the files appear on the command line.
 
 ### Requirement 12: CLI Interface
 
@@ -194,12 +216,35 @@ The primary test corpus is a collection of classic Flash games (Age of War, Fanc
 6. WHEN all input files have been processed, THE CLI SHALL exit with code 0 if no unrecoverable errors occurred, or exit with code 1 if one or more files failed.
 7. THE CLI SHALL accept a `--version` flag and print the Transpiler version string to standard output.
 
-### Requirement 13: SWF Format Round-Trip Fidelity
+### Requirement 13: swflib Flash API Shim
 
-**User Story:** As a developer, I want to verify that parsing and pretty-printing preserve all structural information, so that I can trust the parse stage as a foundation for transpilation.
+**User Story:** As a developer, I want a complete Flash API shim delivered to the browser in `swoof.js`, so that transpiled ActionScript can call `flash.*` APIs and game logic runs correctly without any plugin.
 
 #### Acceptance Criteria
 
-1. FOR ALL valid SWF files in the test corpus, the count of tags produced by the SWF_Parser SHALL equal the count of tag entries in the Pretty_Printer output (tag-count round-trip property).
-2. FOR ALL valid SWF files in the test corpus, every character ID registered in the Symbol_Table SHALL appear in the Pretty_Printer output (character-ID completeness property).
-3. FOR ALL valid SWF files in the test corpus, re-parsing a re-serialized SWF SHALL produce a Symbol_Table with the same set of character IDs as the original parse (full round-trip property).
+1. THE swflib SHALL implement the `flash.display` package including: DisplayObject, DisplayObjectContainer, InteractiveObject, Sprite, MovieClip, Shape, SimpleButton, Bitmap, BitmapData, Loader, LoaderInfo, and Stage.
+2. THE swflib SHALL implement the `flash.events` package including: EventDispatcher, Event, MouseEvent, KeyboardEvent, TouchEvent, TimerEvent, IOErrorEvent, and ProgressEvent.
+3. THE swflib SHALL implement the `flash.geom` package including: Matrix, Point, Rectangle, ColorTransform, Transform, Vector3D, Matrix3D, and PerspectiveProjection.
+4. THE swflib SHALL implement the `flash.media` package including: Sound, SoundChannel, SoundMixer, and SoundTransform.
+5. THE swflib SHALL implement the `flash.text` package including: TextField, TextFormat, Font, StyleSheet, and TextLineMetrics.
+6. THE swflib SHALL implement the `flash.filters` package including: DropShadowFilter, GlowFilter, BlurFilter, ColorMatrixFilter, ConvolutionFilter, DisplacementMapFilter, BevelFilter, GradientBevelFilter, and GradientGlowFilter.
+7. THE swflib SHALL implement the `flash.utils` package including: ByteArray, Dictionary, and Timer.
+8. THE swflib SHALL implement the `flash.net` package including: URLLoader, URLRequest, LocalConnection, SharedObject, and Socket.
+9. THE swflib SHALL implement the `flash.system` package including: Capabilities, System, Security, ExternalInterface, and ApplicationDomain.
+10. THE swflib SHALL implement the `flash.ui` package including: ContextMenu, Keyboard, Mouse, and Multitouch.
+11. THE swflib SHALL implement the `flash.xml` package including: XML, XMLList, and XMLDocument, as well as the AS3 E4X operators (`..`, `@`, `.*`).
+12. THE swflib SHALL expose AVM1 global stubs for: Key, Mouse, Stage, Color, MovieClipLoader, Sound (AS2), TextField (AS2), and XML (AS2).
+13. THE swflib SHALL expose a `mountMovie(movie, installScripts)` entry point that the Movie_Runtime uses to initialize and start playback when `bundle.js` runs.
+14. WHEN the swflib is assembled by esbuild, THE Bundle_Emitter SHALL write the resulting IIFE as `swoof.js` in the bundle folder so it can be loaded before `bundle.js`.
+
+### Requirement 14: Embedded SWF Support
+
+**User Story:** As a developer, I want SWFs that contain embedded sub-SWFs to compile correctly, so that games using `Loader.loadBytes()` or DefineBinaryData sub-movies run in the browser.
+
+#### Acceptance Criteria
+
+1. WHEN a SWF contains a DefineBinaryData character whose data is a compiled SWF, THE Bundle_Emitter SHALL compile that embedded SWF to its own factory script in the `assets/` subdirectory.
+2. WHEN transpiled ActionScript calls `Loader.loadBytes()` with a registered embedded SWF, THE swflib Loader SHALL resolve the call to the pre-compiled factory script rather than fetching a remote URL.
+3. THE Bundle_Emitter SHALL register each embedded SWF via the `registerCompiledSwf` or `registerEmbeddedSwf` runtime API so the parent movie can instantiate it at runtime.
+4. WHEN two embedded SWFs share the same linkage class name or basename, THE Bundle_Emitter SHALL deduplicate their output folder names by appending a numeric suffix.
+5. WHEN a SWF references an external companion SWF by URL (via ImportAssets or LoadMovie), THE Bundle_Emitter SHALL compile the companion SWF to its own factory script and register it via `registerCompanionSwf` so cross-movie asset sharing works at runtime.
