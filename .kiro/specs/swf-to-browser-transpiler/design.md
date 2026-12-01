@@ -387,7 +387,7 @@ class SoundMixer {
 }
 ```
 
-Built-in codec IDs: 0 = PCM, 1 = ADPCM, 2 = MP3, 6 = Nellymoser, 11 = Speex. The MP3 handler is registered at startup; all others fall back to a silent substitute.
+Built-in codec IDs: 0 = PCM, 1 = ADPCM, 2 = MP3, 6 = Nellymoser, 11 = Speex. The built-in `Sound_Player` registers codec handlers at startup as follows: MP3 (codec 2) is handled natively via the Web Audio API; ADPCM (codec 1) and PCM (codec 0) are decoded to WAV by the Asset_Encoder at build time; Nellymoser (codec 6, formats 4–6) and Speex (codec 11) are decoded to WAV at build time WHEN FFmpeg is available on the export machine, and fall back to a silent WAV substitute with a structured build-time warning when FFmpeg is absent.
 
 ---
 
@@ -502,6 +502,21 @@ Built-in codec IDs: 0 = PCM, 1 = ADPCM, 2 = MP3, 6 = Nellymoser, 11 = Speex. The
 - **Font packaging failure**: emit a `warning` diagnostic naming the character ID, skip the font asset, continue.
 - **Video character**: emit a `<!-- video character <id>: playback not supported -->` placeholder comment in the bundle; `VideoStreamCharacter` is decoded and stored but not rendered.
 
+### Implementation status by subsystem
+
+The following subsystems are partially implemented in the current version. These are known gaps tracked as remaining tasks, not defects.
+
+| Subsystem | Status | Known gaps |
+|---|---|---|
+| Shape rendering | Partial | Exact filter bounds, nested bitmap-alpha masks, scaling-grid under rotation/skew, Flash-exact rasterization |
+| Timeline events | Partial | Exact nested event ordering (FRAME_CONSTRUCTED, exitFrame, child lifecycle), negative-depth remapping |
+| 3D display | Partial | rotationX/rotationY stored and readable; projection of authored subtrees not implemented |
+| flash.text.engine | Partial | TextBlock, TextLine, ElementFormat, ContentElement partially implemented |
+| CSM grid fitting | Partial | DefineFontAlignZones decoded; per-glyph Canvas pixel snapping not yet applied |
+| Audio timing | Partial | Exact seek under scripted jumps, MP3 encoder delay, browser clock drift are approximate |
+| Touch input | Partial | Touch delivery works; full TouchEvent properties and multi-finger tracking incomplete |
+| Loading | Partial | Runtime compilation of arbitrary remote SWF URLs and incremental progress incomplete |
+
 ### CLI error propagation
 
 Diagnostics accumulate in a `DiagnosticsCollector` throughout the pipeline. At the CLI level:
@@ -551,7 +566,7 @@ Each property test is tagged with a comment in the following format:
 
 ### Integration tests
 
-Integration tests in `src/__tests__/integration/corpus.test.js` run the full pipeline against the SWF corpus in `/Users/youness/swoof/Swf/`:
+Integration tests in `src/__tests__/integration/corpus.test.js` run the full pipeline against the demo SWFs under `demos/` and the broader SWF corpus:
 
 - Every `.swf` file parses without an unhandled exception (Requirement 1.8).
 - Every `.swf` file decodes without data-boundary violations (Requirement 2.4).
@@ -572,7 +587,7 @@ Integration tests are slower and run separately from the unit/property test suit
 }
 ```
 
-Property tests use `fc.assert(fc.property(...))` with `{ numRuns: 100 }` (minimum). Corpus-based integration tests read files from the `Swf/` directory at test time.
+Property tests use `fc.assert(fc.property(...))` with `{ numRuns: 100 }` (minimum). Corpus-based integration tests read files from the `demos/` directory and the broader SWF corpus at test time.
 
 ---
 

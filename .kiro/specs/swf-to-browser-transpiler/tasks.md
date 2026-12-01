@@ -249,109 +249,141 @@ Binary name: `swf2js`. Browser runtime: `swoof.js` (swflib IIFE) + `bundle.js` (
 - [x] 14.1 Write 150+ unit tests covering: swf-parser.js, tag-decoder.js, pretty-printer.js, avm1-transpiler.js, cfg-structurer.js, avm2-transpiler.js, bundle-emitter.js
   - _Requirements: 1.1–1.8, 2.1–2.4, 3.1–3.3, 4.1–4.7, 5.1–5.7, 11.8_
 
----
+- [x] 14.2 Audio codec completeness — MP3, ADPCM, PCM event sounds and SoundStream; Nellymoser and Speex via FFmpeg when available; Sound.extract(); ID3 tag parsing; SoundMixer spectrum and transform
+  - All audio tests pass: sound-extract, sound-id3, nellymoser-audio, speex-audio, sound-load, sound-envelope, sound-transform, sound-mixer-spectrum, sound-avm1-stop, embedded-timeline-audio, embedded-script-audio, sound-stream-sprite
+  - _Requirements: 9.1–9.6_
 
-### 15. Test coverage gaps
-
-- [ ] 15.1 Fix failing tests — run `npm test` and get the full suite to green
-  - Diagnose each failing test; fix the implementation or the test fixture as appropriate
-  - All tests in `src/__tests__/` must pass before marking complete
-  - _Requirements: 1.1–14 (all)_
-
-- [ ] 15.2 Update integration corpus test runner
-  - Edit `src/__tests__/integration/corpus.test.js` to reference current demo SWFs under `demos/`
-  - Assert that every emitted `bundle.js` parses without syntax errors under acorn (ES2020)
-  - Assert that every emitted `index.html` contains a `<canvas>` sized to the SWF stage
-  - _Requirements: 1.8, 2.4, 11.8_
-
-- [ ]* 15.3 Verify property-based tests P1–P10 exist and pass
-  - Confirm fast-check tests exist for all ten properties listed in design.md
-  - Each test tagged with `// Feature: swf-to-browser-transpiler, Property <N>: ...`
-  - Run `npm test` and confirm all ten pass with ≥ 100 runs each
-  - _Requirements: 2.1, 4.4, 4.7, 5.4, 5.5, 5.7, 6.9, 9.6, 11.8, 13.1_
-
----
-
-### 16. Audio codec completeness
-
-- [ ]* 16.1 Nellymoser decoder — replace silent substitute in `swflib/sound.js`
-  - Implement a pure-JS Nellymoser 8 kHz decoder (or integrate an existing MIT/BSD library)
-  - Register the handler via `SoundMixer.registerCodec(6, handler)`
-  - Add a unit test: decoded output is a non-silent `AudioBuffer`
-  - _Requirements: 9.2, 9.5_
-
-- [ ]* 16.2 Speex decoder — replace silent substitute in `swflib/sound.js`
-  - Implement or integrate a pure-JS Speex narrowband decoder
-  - Register via `SoundMixer.registerCodec(11, handler)`
-  - Add a unit test: decoded output is a non-silent `AudioBuffer`
-  - _Requirements: 9.2, 9.5_
-
-- [ ]* 16.3 ADPCM decoder — replace silent substitute in `swflib/sound.js`
-  - Implement SWF ADPCM (IMA-style, 2–5 bit) decoder
-  - Register via `SoundMixer.registerCodec(1, handler)`
-  - Add a unit test: decoded output is a non-silent `AudioBuffer`
-  - _Requirements: 9.2, 9.5_
-
----
-
-### 17. swflib API gaps
-
-- [ ] 17.1 Complete `flash.text.engine` (FTE) implementation
-  - Implement `TextBlock`, `TextLine`, `ElementFormat`, `ContentElement` per failing tests: `flash-text-engine-content.test.js`, `flash-text-engine-format.test.js`, `flash-text-engine-line.test.js`
-  - Wire into `src/runtime/swflib/text.js`
+- [x] 14.3 flash.text.engine (FTE) — TextBlock, TextLine, ElementFormat, ContentElement, SpanElement implemented
+  - All FTE tests pass: flash-text-engine-content, flash-text-engine-format, flash-text-engine-line
   - _Requirements: 13.5_
 
-- [ ] 17.2 Fix `flash.net.URLLoader` HTTP status events
-  - Diagnose failure in `urlloader-http-status.test.js`
-  - Emit `HTTPStatusEvent.HTTP_STATUS` on response with correct `status` property
+- [x] 14.4 URLLoader HTTP status events — HTTPStatusEvent.HTTP_STATUS dispatched with correct status integer
   - _Requirements: 13.8_
 
-- [ ]* 17.3 Implement `Sound.extract()`
-  - Write decoded PCM samples into a `ByteArray` as described in AS3 `flash.media.Sound` API
-  - Fix `sound-extract.test.js`
-  - _Requirements: 13.4_
+- [x] 14.5 Scene navigation — nextScene/prevScene, scene-local goto, AS2/AS3 argument normalization, named URL-hash anchors
+  - All scene and anchor tests pass: timeline-scenes (56 tests), timeline-named-anchor (8 tests)
+  - _Requirements: 6.11, 6.12_
 
-- [ ]* 17.4 Implement Sound ID3 tag parsing
-  - Parse ID3v2 frames from MP3 assets; populate `Sound.id3` (`ID3Info`) object
-  - Fix `sound-id3.test.js`
-  - _Requirements: 13.4_
+- [x] 14.6 Event system completeness — event priority ordering, weak listeners, willTrigger, Stage.focus routing, tab focus
+  - _Requirements: 13.2_
 
 ---
 
-### 18. Polish and documentation
+### 15. Fix the 9 failing tests (required)
 
-- [ ]* 18.1 Update `README.md`
-  - Architecture overview, installation (`npm install -g swf2js`), usage examples, demo instructions, known limitations
+- [ ] 15.1 AVM1 CLIP action `onKeyPress` key-code binding
+  - When a PlaceObject clip-event record uses the CLIP action type to register a key-press handler, attach the decoded key code to the placed instance as a `_swoofKeyPressHandlers` entry at decode/transpile time
+  - Fixes 1 test in `avm1-key-events.test.js`
+  - _Requirements: 4.1, 4.2_
+
+- [ ] 15.2 Script-drawn AVM1 control pointer picking through depth and geometry
+  - When a script-drawn MovieClip (via `createEmptyMovieClip` + drawing API) is used as a pointer target, hit testing must use the drawn path geometry and depth order rather than the axis-aligned bounding-box fallback
+  - Fixes 1 test in `avm1-clip-actions.test.js`
+  - _Requirements: 4.5, 6.2_
+
+- [ ] 15.3 AVM1 dynamic clip lifecycle through the full `emit()` pipeline
+  - When `emit()` processes an AVM1 movie that uses `createEmptyMovieClip` to build its display list, the resulting bundle must mount the clips correctly and route pointer input to them
+  - Fixes 2 tests in `avm1-checkers-gameplay.test.js`
+  - _Requirements: 4.5, 11.3_
+
+- [ ] 15.4 MorphShape live bounds and hit-test geometry at non-zero ratios
+  - Compatible morph contours with different segment counts resampled to a shared topology must produce correct live bounds and hit-test results at all intermediate ratio values
+  - Fixes 1 test in `morph-topology.test.js`
+  - _Requirements: 7.4_
+
+- [ ] 15.5 `AntiAliasType` and `GridFitType` as plain string-constant objects
+  - `flash.text.AntiAliasType` and `flash.text.GridFitType` must be plain objects with string values (e.g. `{ NORMAL: 'normal', ADVANCED: 'advanced' }`) not constructor functions
+  - Fixes part of 3 tests in `textfield-programmatic-overlay.test.js`
+  - _Requirements: 13.5_
+
+- [ ] 15.6 `CSMTextSettings` data accessible on `EditText` characters before first paint
+  - Decoded CSMTextSettings (renderer mode, grid fit, thickness, sharpness) must be linked to the matching EditText character symbol and readable before the field is first painted
+  - Fixes remainder of 3 tests in `textfield-programmatic-overlay.test.js`
+  - _Requirements: 10.1, 13.5_
+
+- [ ] 15.7 DefineScalingGrid width/height setters on script-created sprite instances
+  - When a script assigns `width` or `height` to a SymbolClass sprite instance that references a `DefineScalingGrid` rect, compute the nine-slice geometry from the sprite's local authored bounds and apply slice-preserving scale
+  - Currently works for authored placements; failing for script-created instances
+  - Fixes 2 tests in `scaling-grid.test.js`
+  - _Requirements: 6.3, 13.1_
+
+---
+
+### 16. Visual fidelity gaps (optional — no failing tests)
+
+- [ ]* 16.1 Nested and bitmap-alpha mask compositing
+  - Nested masks (a mask applied to a clip that is itself masked) fall back to the outer mask only; implement full recursive mask composition
+  - Bitmap-alpha stencil coverage is incomplete for local-file origins; complete the pixel-coverage path
+  - _Requirements: 7.6_
+
+- [ ]* 16.2 Scaling-grid edge cases
+  - Rotation or skew applied to a grid-scaled sprite falls back to ordinary affine scaling; implement nine-slice slicing under rotated/skewed parent transforms
+  - Shrinking a grid sprite below its authored corner sizes is unsupported; implement clamping
+  - _Requirements: 7.5_
+
+- [ ]* 16.3 CSM grid fitting — apply glyph pixel snapping
+  - `DefineFontAlignZones` per-glyph alignment coordinates are decoded and stored; apply them to Canvas glyph rendering
+  - _Requirements: 10.1_
+
+- [ ]* 16.4 Flash-exact rasterization
+  - Curve controls, stroke envelopes under shear, and conic approximations are currently approximate
+  - _Requirements: 7.1, 7.3_
+
+---
+
+### 17. Display list and input gaps (optional — no failing tests)
+
+- [ ]* 17.1 AS3 3D rotation projection
+  - `rotationX` and `rotationY` are stored and readable; implement perspective projection for authored subtrees and propagate the 3D transform through pointer hit geometry
+  - _Requirements: 6.3_
+
+- [ ]* 17.2 Exact nested Flash lifecycle event ordering
+  - `FRAME_CONSTRUCTED`, `exitFrame`, `addedToStage`, `removedFromStage` must fire in the precise Flash-specified order across deeply nested timelines during simultaneous placements and removals
+  - _Requirements: 6.12_
+
+- [ ]* 17.3 Touch event full property set
+  - Touch delivery works via pointer mapping; implement full `touchPointID`, `isPrimaryTouchPoint`, pressure, and size properties; `Multitouch.inputMode = TOUCH_POINT` multi-finger tracking
+  - _Requirements: 13.10_
+
+---
+
+### 18. Integration test runner (required)
+
+- [ ] 18.1 Update integration corpus test runner
+  - Edit `src/__tests__/integration/corpus.test.js` to reference current demo SWFs under `demos/`
+  - Assert every emitted `bundle.js` parses without syntax errors under acorn (ES2020)
+  - Assert every emitted `index.html` contains a `<canvas>` sized to the SWF stage dimensions
+  - _Requirements: 1.8, 2.4, 11.8_
+
+---
+
+### 19. Release (optional)
+
+- [ ]* 19.1 Update README.md — architecture overview, installation, usage examples, demo instructions, known limitations
   - _Requirements: 12.1_
 
-- [ ]* 18.2 Update `HANDOFF.md`
-  - Current implementation state, remaining gaps, notes for next contributors
-  - Archive or supersede previous handoff content
-
-- [ ]* 18.3 Publish to npm as `swf2js`
-  - Verify `package.json` `name`, `version`, `bin`, `files`, and `license` fields are correct
-  - Run `npm publish --dry-run`; resolve any packaging issues; publish
+- [ ]* 19.2 Publish to npm as `swf2js` — verify `package.json` fields, run `npm publish --dry-run`, publish
+  - _Requirements: 12.1_
 
 ---
 
 ## Notes
 
-- Tasks marked with `*` are optional and can be deferred for a faster path to production.
-- All remaining required tasks (15.1, 15.2, 17.1, 17.2) must pass before the project can be considered complete.
-- Property tests (15.3) validate universal correctness properties from the design document; they complement unit tests rather than replace them.
-- Audio codec tasks (16.1–16.3) are optional because the pipeline already substitutes silent assets and logs a structured warning, satisfying Requirements 9.2 and 9.5.
+- **Test suite: 1312 passing / 9 failing / 1321 total across 153 test files.**
+- Required remaining tasks: 15.1–15.7 (fix 9 failing tests) and 18.1 (corpus runner update).
+- All other remaining tasks are optional — visual fidelity improvements and release polish.
+- Tasks 14.2–14.6 record recently completed work verified by passing tests.
 
 ## Task Dependency Graph
 
 ```json
 {
   "waves": [
-    { "id": 0, "tasks": ["15.1"] },
-    { "id": 1, "tasks": ["15.2", "17.1", "17.2"] },
-    { "id": 2, "tasks": ["15.3", "17.3", "17.4"] },
-    { "id": 3, "tasks": ["16.1", "16.2", "16.3"] },
-    { "id": 4, "tasks": ["18.1", "18.2"] },
-    { "id": 5, "tasks": ["18.3"] }
+    { "id": 0, "tasks": ["15.1", "15.2", "15.3", "15.4", "15.5", "15.6", "15.7"] },
+    { "id": 1, "tasks": ["18.1"] },
+    { "id": 2, "tasks": ["16.1", "16.2", "16.3", "16.4", "17.1", "17.2", "17.3"] },
+    { "id": 3, "tasks": ["19.1"] },
+    { "id": 4, "tasks": ["19.2"] }
   ]
 }
 ```

@@ -118,7 +118,7 @@ The output is self-contained ES2020 — class definitions, method bodies, and ru
 ### 3. Convert multiple movies for the browser
 
 ```bash
-node src/cli.js -o out Swf/*.swf
+node src/cli.js -o out archive/Swf/*.swf
 ```
 
 ---
@@ -129,13 +129,13 @@ Open the generated `index.html` in a browser and keep its companion files and `a
 
 | File | Contents |
 |---|---|
-| `swflib.js` | Shared player with `__swoof_swflib.mountMovie(...)`, Flash APIs, AVM1 and AVM2 helpers, Canvas rendering, effects, input, and audio |
+| `swoof.js` | Shared player with `__swoof_swflib.mountMovie(...)`, the `swoof.*` API, AVM1 and AVM2 helpers, Canvas rendering, effects, input, and audio. `--swoof split` writes the same modules into `swoof/` instead |
 | `timeline-data.js` | Frames, scene labels, symbols, and geometry. CLI output packs timelines at 8 MiB when packing saves space. |
 | `binary-data.js` | Original linked ByteArray payloads, retained for ActionScript code that reads or changes them |
 | `bundle.js` | One shared-player call with movie metadata, compiled ActionScript, and compact class and namespace metadata |
 | `assets/` | Images, sounds, and compiled embedded movies loaded on demand. Named children use paths such as `assets/preloader/preloader.js`. |
 
-Every conversion using the same transpiler sources emits the same `swflib.js`. Each folder includes a copy for direct file playback. A web server can use one shared copy for its generated pages. Packed timelines use gzip in a classic JavaScript sidecar and open directly from disk in browsers with `DecompressionStream` gzip support. Use `--plain-timeline` for older browsers or to inspect a large timeline as text.
+The player source is the ES modules in `src/runtime/swflib/`. The default output bundles them into one `swoof.js` with no import statements, so a generated folder still opens from disk. `--swoof split` copies those modules into a `swoof/` folder and loads them from `swoof/boot.js`; that form needs a web server. Every conversion using the same transpiler sources emits the same player. Each folder includes a copy for playback. A web server can use one shared copy for its generated pages. Packed timelines use gzip in a classic JavaScript sidecar and open directly from disk in browsers with `DecompressionStream` gzip support. Use `--plain-timeline` for older browsers or to inspect a large timeline as text.
 
 The shared AVM2 runtime registers classes and methods, initializes activation slots, and caches ordered property keys from each compiled block's namespace table. Compiled AVM1 scripts use shared enumeration and string helpers.
 
@@ -154,7 +154,7 @@ These options are repeatable. Explicit mappings also accept complete HTTP(S) URL
 A source SWF can carry its local mappings in a sibling `<movie>.companions.json` file. The JSON object maps requested SWF URLs to paths inside the source directory. Explicit CLI mappings take precedence. Raze 2 uses this manifest to preserve its offline companion on ordinary rebuilds.
 
 ```sh
-node src/cli.js Swf/raze-2.swf
+node src/cli.js archive/Swf/raze-2.swf
 ```
 
 AS3 `Loader.load` and AVM1 clip loading use these compiled companions, including with `--omit-embedded-swf-bytes`.
@@ -188,7 +188,7 @@ src/
     cfg-structurer.js       # Control-flow graph → structured JS (while/if/else)
     actionscript.js         # Coordinator: runs AVM1 + AVM2 transpilation
   util/                     # Diagnostics, bit utilities
-Swf/                        # Test corpus (27 Flash games)
+archive/Swf/                # Test corpus (27 Flash games)
 ```
 
 ---
@@ -201,9 +201,9 @@ Swf/                        # Test corpus (27 Flash games)
 | AVM1 ActionScript transpilation | ✅ |
 | AVM2 ActionScript 3 transpilation | ✅ |
 | CFG structured control flow | ✅ |
-| Timeline / display-list codegen | 🚧 In progress |
-| Shape → Canvas 2D rendering | 🚧 In progress |
-| Audio / sound playback | 🚧 In progress |
+| Timeline / display-list codegen | ✅ |
+| Shape → Canvas 2D rendering | ✅ |
+| Audio / sound playback | ✅ |
 | HTML bundle output | Available through the CLI |
 
-**Capability matrix** (shapes, morphs, tweens, swflib W/P/S audit, corpus needs): see [SUPPORT.md](./SUPPORT.md).
+**Capability matrix** (shapes, morphs, tweens, swflib)

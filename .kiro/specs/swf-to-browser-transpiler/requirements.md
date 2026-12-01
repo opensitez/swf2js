@@ -104,6 +104,8 @@ The primary test corpus is a collection of classic Flash games located in `/User
 6. THE CFG_Structurer SHALL convert AVM1 control-flow graphs to structured ES2020 constructs (if/else, while, do-while, switch), falling back to a `switch(_pc)` dispatcher for irreducible graphs.
 7. FOR ALL AVM1 functions, the transpiled JavaScript SHALL accept the same positional arguments and return the same value types as the original AVM1 function for all valid inputs (behavioral equivalence property).
 
+> **Known failing (1 test):** AVM1 `CLIP` action `onKeyPress` binding — when a PlaceObject clip-event record uses the `CLIP` action type to bind a key-press handler, the decoded key code must be attached to the placed instance as a `_swoofKeyPressHandlers` entry. One test (`avm1-key-events`) covers this binding path and currently fails.
+
 ### Requirement 5: AVM2 Bytecode Transpilation
 
 **User Story:** As a developer, I want AVM2 (ABC) bytecode transpiled to JavaScript, so that AS3-era Flash games execute in a modern browser without an interpreter.
@@ -134,6 +136,12 @@ The primary test corpus is a collection of classic Flash games located in `/User
 8. THE Timeline_Engine SHALL execute FrameLabel tags and expose frame label strings as named jump targets callable from transpiled ActionScript.
 9. THE Timeline_Data_Codec SHALL serialize the compiled frame table and character table into the bundle, either inlined into `bundle.js` or as a separate `timeline-data.js` file loaded before `bundle.js`.
 10. WHEN a named anchor is declared in a FrameLabel tag, THE Timeline_Engine SHALL publish the anchor name to the browser URL hash fragment when that frame is entered, and SHALL navigate to the matching frame when the page loads with that hash.
+11. THE Timeline_Engine SHALL support scene-based navigation: `nextScene()`, `prevScene()`, scene-local goto targets, and normalization of AS2 scene-first vs AS3 frame-first goto arguments so that scripted seeks work correctly across both VM versions.
+12. WHEN an explicit seek lands on an offstage frame that contains a linked MovieClip, THE Timeline_Engine SHALL dispatch `FRAME_CONSTRUCTED` to listening display objects after preparing the frame's placed children and before running the frame's scripts.
+
+> **Known partial:** Exact nested Flash event ordering (the precise sequence of `FRAME_CONSTRUCTED`, `exitFrame`, child-added, and child-removed events across deeply nested timelines), negative-depth remapping for unnamed graphic symbols, and AS3 3D rotation projection (`rotationX`/`rotationY` on authored subtrees) are partially implemented in the current version.
+
+> **Known failing (3 tests):** (a) AVM1 script-drawn control pointer picking — when a script-drawn MovieClip is used as a pointer target, hit testing must use the drawn geometry and depth order. One test fails. (b) AVM1 dynamic clip lifecycle via full `emit()` — when `emit()` processes an AVM1 movie using `createEmptyMovieClip`, two tests fail.
 
 ### Requirement 7: Shape and Vector Rendering
 
@@ -148,6 +156,11 @@ The primary test corpus is a collection of classic Flash games located in `/User
 5. WHEN a transformation matrix is applied to a display object, THE swflib render module SHALL apply the equivalent Canvas transform before rendering the object.
 6. WHEN a color transform is applied to a display object, THE swflib render module SHALL apply the multiplicative and additive color components via Canvas compositing or pixel manipulation.
 7. THE Shape_Decoder SHALL decode all DefineShape 1–4 and DefineMorphShape 1–2 tags into typed geometry structures consumable by the swflib render module at runtime.
+8. THE swflib render module SHALL treat the following items as known partial approximations in v1: exact filter-effect bounding-box computation, nested masks and bitmap-alpha stencil masks on `file://` URLs, scaling-grid (DefineScalingGrid) edge cases under rotation or skew or when the instance is shrunk below corner sizes, and Flash-exact curve rasterization under shear transforms.
+
+> **Known partial:** Exact filter bounds, nested bitmap-alpha masks, scaling-grid behaviour under rotation or skew, shrinking a grid sprite below its authored corner sizes, and Flash-exact rasterization (precise curve controls, conic approximations, stroke envelopes under shear transforms) are approximate in the current implementation.
+
+> **Known failing (1 test):** MorphShape live bounds and hit testing — intermediate morph topology (compatible contours with different segment counts resampled to a shared topology) must produce correct live bounds and hit-test geometry at non-zero ratios. One test (`morph-topology`) covers this case and currently fails.
 
 ### Requirement 8: Bitmap Asset Handling
 
@@ -168,11 +181,16 @@ The primary test corpus is a collection of classic Flash games located in `/User
 #### Acceptance Criteria
 
 1. WHEN a DefineSound tag is encountered, THE Tag_Decoder SHALL store the raw audio bytes and codec identifier (MP3, ADPCM, PCM, Nellymoser, or Speex) in the Symbol_Table.
-2. WHEN the Bundle_Emitter assembles the output, THE Asset_Encoder SHALL write MP3 audio assets as files in the `assets/` subdirectory; non-MP3 codecs SHALL produce a build-time warning and a silent substitute asset.
+2. WHEN the Bundle_Emitter assembles the output, THE Asset_Encoder SHALL emit audio assets as follows: MP3-encoded sounds are written as MP3 files; ADPCM and PCM sounds are decoded and written as WAV files using the declared frame count to trim encoder padding; Nellymoser and Speex sounds are decoded to mono WAV files WHEN FFmpeg is available at export time.
 3. WHEN a StartSound action is executed in transpiled code, THE swflib sound module SHALL schedule playback of the referenced sound via `AudioContext.decodeAudioData` and `AudioBufferSourceNode`.
 4. WHEN a StopSound action is executed in transpiled code, THE swflib sound module SHALL cancel any in-progress playback of the referenced sound.
-5. WHEN a DefineSound tag declares a codec of ADPCM, PCM, Nellymoser, or Speex, THE Asset_Encoder SHALL log a structured build-time warning that names the specific codec and character ID, substitute a silent asset in the emitted Bundle, and continue processing.
-6. WHEN a SoundStream sequence is encountered, THE Asset_Encoder SHALL reconstruct the interleaved stream frames into a single audio file and the Timeline_Engine SHALL schedule continuous playback synchronized to the frame clock.
+5. WHEN a DefineSound tag declares a Nellymoser or Speex codec AND FFmpeg is not available at export time, THE Asset_Encoder SHALL emit a structured build-time warning naming the specific codec and character ID and substitute a silent WAV asset for that sound. WHEN FFmpeg is available, Nellymoser and Speex SHALL be decoded to WAV assets rather than substituted with silence.
+6. WHEN a SoundStream sequence uses MP3, ADPCM, or PCM encoding, THE Asset_Encoder SHALL reconstruct the interleaved per-block stream frames into a single continuous audio asset, using per-block sample counts and signed seek offsets for MP3 to align timeline frames to media positions. WHEN a SoundStream uses Nellymoser or Speex AND FFmpeg is available at export time, THE Asset_Encoder SHALL decode the stream blocks to a WAV asset using per-block decoded frame sizes for frame alignment.
+7. WHEN a SoundStream sequence is encountered, THE Asset_Encoder SHALL reconstruct the interleaved stream frames into a single audio file and the Timeline_Engine SHALL schedule continuous playback synchronized to the frame clock.
+
+> **Implementation note:** MP3, ADPCM, PCM, Nellymoser, and Speex are all implemented. Nellymoser and Speex require FFmpeg on the export machine PATH; when FFmpeg is absent a structured warning is emitted and a silent WAV substitute is used. Sound.extract(), ID3 tag parsing, SoundStream sync, and SoundMixer are fully implemented and tested.
+
+> **Known partial:** Exact audio seek behaviour under scripted playhead jumps, SoundStream browser clock drift compensation, MP3 encoder delay, autoplay policy interactions, and envelope completion timing are approximate in the current implementation.
 
 ### Requirement 10: Text and Font Rendering
 
@@ -185,6 +203,10 @@ The primary test corpus is a collection of classic Flash games located in `/User
 3. WHEN a DefineEditText tag is placed on the Display_List, THE swflib text module SHALL create an HTML `<input>` or `<textarea>` element overlaid on the Canvas for editable fields, or render the initial text as Canvas text for read-only fields.
 4. WHERE embedded font glyphs are present, THE Font_Encoder SHALL convert the SWF glyph paths to a browser FontFace-compatible WOFF/TTF asset file so that the swflib text module can render text using the embedded font rather than relying on a system font.
 5. WHEN a DefineFont4 tag carries raw font data, THE Font_Encoder SHALL pass the raw bytes through directly as a font asset file.
+
+> **Known partial:** CSM grid fitting — DefineFontAlignZones per-glyph alignment coordinates are decoded and stored but not yet applied to Canvas glyph rendering (pixel snapping). Mixed per-range formatting in native editable fields and RTL horizontal scrolling are incomplete.
+>
+> **Known failing (3 tests):** `AntiAliasType` and `GridFitType` must be exposed as plain string-valued objects rather than constructor functions, and `CSMTextSettings` data decoded from the SWF must be accessible on the corresponding `EditText` character before first paint.
 
 ### Requirement 11: Bundle Output
 
@@ -236,6 +258,14 @@ The primary test corpus is a collection of classic Flash games located in `/User
 12. THE swflib SHALL expose AVM1 global stubs for: Key, Mouse, Stage, Color, MovieClipLoader, Sound (AS2), TextField (AS2), and XML (AS2).
 13. THE swflib SHALL expose a `mountMovie(movie, installScripts)` entry point that the Movie_Runtime uses to initialize and start playback when `bundle.js` runs.
 14. WHEN the swflib is assembled by esbuild, THE Bundle_Emitter SHALL write the resulting IIFE as `swoof.js` in the bundle folder so it can be loaded before `bundle.js`.
+
+> **Known partial:** The following swflib subsystems are partial in the current implementation:
+> - **Display list:** exact nested Flash event ordering, negative-depth remapping for unnamed graphics, explicit indexed child insertion into isolated or projected containers.
+> - **Input:** touch event delivery works; full touch event property set (touchPointID, pressure, size) is incomplete. Full-screen and in-canvas alignment in `noScale` mode are incomplete.
+> - **3D display:** `rotationX` and `rotationY` scalar values are stored and readable; projection of authored subtrees and pointer hit geometry for 3D-rotated clips is not implemented.
+> - **Loading:** runtime compilation of arbitrary remote SWF URLs, incremental load progress for large assets, and full browser sandbox parity are incomplete.
+>
+> **Known failing (2 tests):** DefineScalingGrid width/height setters on script-created sprites — when a script assigns `width` or `height` to a sprite that has an authored `DefineScalingGrid` rect, the nine-slice geometry must be computed from the sprite's local bounds. Two tests (`scaling-grid`) cover this path and currently fail.
 
 ### Requirement 14: Embedded SWF Support
 
