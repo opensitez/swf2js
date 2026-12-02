@@ -15,7 +15,7 @@ import { emit, backgroundFromTags } from './emitter/bundle-emitter.js';
 import { DiagnosticsCollector } from './util/diagnostics.js';
 import { Logger } from './util/logger.js';
 
-const VERSION = '0.1.1';
+const VERSION = '0.1.2';
 
 // --- Argument parsing ---
 const args = process.argv.slice(2);

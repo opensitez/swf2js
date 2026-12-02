@@ -1,6 +1,6 @@
 {
   "name": "swf2js",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "SWF-to-browser transpiler — converts compiled .swf files to self-contained HTML/JS bundles",
   "license": "SEE LICENSE IN LICENSE-GPL",
   "type": "module",
@@ -21,6 +21,7 @@
   },
   "dependencies": {
     "acorn": "^8.19.0",
+    "esbuild": "^0.21.5",
     "lzma-js": "^1.0.1"
   }
 }
