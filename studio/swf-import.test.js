@@ -1,6 +1,7 @@
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -8,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { createStudioServer } from './server.js';
 import { convertSwf } from './server/swf-import.js';
 import { parseProjectJson, serializeProject } from './src/project-io.js';
+import { gradientPlacement } from './src/vector-style.js';
 import { hasScripts, referencedScripts } from './src/scripts.js';
 
 const demos = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../demos');
@@ -106,5 +108,19 @@ describe('SWF projects on the server', () => {
     assert.deepEqual(Object.keys(loaded.parts.scripts).sort(), loaded.project.scripts.map(script => script.id).sort());
     assert.equal((await readdir(path.join(dir, id, 'scripts'))).length, 2);
     assert.ok(hasScripts(parseProjectJson(JSON.stringify(loaded.project))));
+  });
+
+  const breakdown = path.resolve(demos, '../archive/flasharchive/PC Breakdown.swf');
+  it('opens PC Breakdown and preserves the gradient on its subpixel artwork', { skip: !existsSync(breakdown) }, async () => {
+    const opened = await fetch(`${base}/api/swf/open`, { method: 'POST', body: await readFile(breakdown),
+      headers: { 'X-File-Name': 'PC Breakdown.swf' } });
+    const result = await opened.json();
+    assert.equal(opened.status, 201, result.error?.message);
+    const loaded = await (await fetch(`${base}/api/projects/${result.id}`)).json();
+    const project = parseProjectJson(JSON.stringify(loaded.project));
+    // The 0.05 × 0.35 px contour has an identity SWF gradient, offset from its center.
+    const part = project.symbols.find(symbol => symbol.name === 'Shape 234').elements[26];
+    assert.deepEqual([part.width, part.height], [1, 1]);
+    assert.deepEqual(gradientPlacement(part), { a: 1, b: 0, c: 0, d: 1, tx: -32.375, ty: -3.625 });
   });
 });

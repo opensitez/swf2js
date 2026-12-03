@@ -113,4 +113,30 @@ export async function verifyMasks({ click, change, js, scrub, pixel, drag, expor
   const above = (x, y) => js(`Array.from(document.querySelector('#preview-surface canvas').getContext('2d').getImageData(${x},${y},1,1).data)`);
   assert.deepEqual(await above(455, 232), blue);
   assert.equal((await above(425, 230))[3], 0, 'Canvas above native input also inherits clipping');
+
+  // Imported masks swapped at one depth (a mask slot) keep clipping, as in Flash: the target
+  // links to the first, a symbol takes over on frame 2 (its line does not clip), and with
+  // nothing at the depth on frame 3 the target shows unmasked.
+  if (await js("document.querySelector('#preview-button').getAttribute('aria-pressed')") === 'true') await click('#preview-button');
+  // Drawn at 200 × 200 and placed at half size: the circle is 60 px wide on stage.
+  const blob = { id: 'blob', name: 'Blob', width: 200, height: 200, elements: [
+    box('dot', 100, 100, 120, 120, { type: 'circle' }),
+    box('rule', 100, 190, 200, 1, { type: 'line', strokeWidth: 10, stroke: '#ffffff' }),
+  ] };
+  await load({ stage, symbols: [blob], scenes: [{ durationFrames: 3, elements: [
+    box('slotA', 300, 225, 100, 100, { depth: 3, clipDepth: 5, keyframes: [{ frame: 1 }, { frame: 2, blank: true }] }),
+    box('slotB', 500, 225, 100, 100, { type: 'symbol', symbolId: 'blob', depth: 3, clipDepth: 5,
+      keyframes: [{ frame: 1, blank: true }, { frame: 2 }, { frame: 3, blank: true }] }),
+    box('body', 400, 225, 300, 200, { fill: '#ff0000', depth: 4, maskId: 'slotA' }),
+  ] }] });
+  await scrub(1);
+  assert.deepEqual(await pixel(500, 225), black);
+  await scrub(2);
+  assert.deepEqual(await pixel(300, 225), black, 'The swapped-in mask replaces the first');
+  assert.deepEqual(await pixel(500, 225), red, 'A symbol in the slot clips by its filled shapes');
+  assert.deepEqual(await pixel(470, 197), black, 'Inside the symbol box, outside its circle');
+  assert.deepEqual(await pixel(500, 270), black, 'A line in a symbol mask does not clip');
+  await scrub(3);
+  assert.deepEqual(await pixel(300, 225), red, 'Nothing in the slot: unmasked, as in Flash');
+  assert.deepEqual(await pixel(500, 225), red);
 }

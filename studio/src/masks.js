@@ -5,6 +5,21 @@ export function maskSources(timeline) {
   return new Set(timeline.elements.map(element => element.maskId).filter(Boolean));
 }
 
+/**
+ * Mask slots (swooflib-integration.md): Flash swaps a mask by placing another object at its depth
+ * with the same clip depth. Returns source id → the objects in its slot (the source included),
+ * for imported sources that keep a `clipDepth`.
+ */
+export function maskSlots(timeline) {
+  const slots = new Map();
+  for (const id of maskSources(timeline)) {
+    const source = timeline.elements.find(element => element.id === id);
+    if (source?.clipDepth === undefined || source.depth === undefined) continue;
+    slots.set(id, timeline.elements.filter(element => element.depth === source.depth && element.clipDepth === source.clipDepth));
+  }
+  return slots;
+}
+
 export function maskCandidates(timeline, target) {
   const children = new Map();
   for (const element of timeline.elements) {

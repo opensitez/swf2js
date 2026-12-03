@@ -12,7 +12,7 @@ const divider = document.querySelector('#timeline-divider');
 const center = document.querySelector('.center-panel');
 const tabs = [...dock.querySelectorAll('[role=tab]')];
 const sceneSwitcher = document.querySelector('#scene-switcher');
-const moreTools = document.querySelector('.more-tools');
+const toolMenus = [...document.querySelectorAll('.more-tools')];
 const documentProperties = document.querySelector('#document-properties');
 const elementForm = document.querySelector('#element-form');
 
@@ -75,7 +75,7 @@ document.addEventListener('pointerdown', event => {
     }
   }
   if (!sceneSwitcher.contains(event.target)) sceneSwitcher.open = false;
-  if (!moreTools.contains(event.target)) moreTools.open = false;
+  for (const menu of toolMenus) if (!menu.contains(event.target)) menu.open = false;
 }, true);
 
 sceneSwitcher.addEventListener('click', event => {
@@ -88,7 +88,7 @@ sceneSwitcher.addEventListener('click', event => {
 
 document.addEventListener('keydown', event => {
   if (event.key !== 'Escape' || document.querySelector('dialog[open]')) return;
-  const popup = [sceneSwitcher, moreTools].find(item => item.open);
+  const popup = [sceneSwitcher, ...toolMenus].find(item => item.open);
   if (popup) {
     popup.open = false;
     popup.querySelector('summary').focus();
@@ -269,13 +269,15 @@ viewport.addEventListener('lostpointercapture', () => {
 viewport.addEventListener('auxclick', event => { if (event.button === 1) event.preventDefault(); });
 
 function positionMoreTools() {
-  if (!moreTools.open) return;
-  const menu = moreTools.querySelector('.more-tools-menu');
-  const rect = moreTools.getBoundingClientRect();
-  menu.style.left = `${rect.right + 5}px`;
-  menu.style.top = `${Math.max(4, Math.min(rect.top, innerHeight - menu.offsetHeight - 5))}px`;
+  for (const tools of toolMenus) {
+    if (!tools.open) continue;
+    const menu = tools.querySelector('.more-tools-menu');
+    const rect = tools.getBoundingClientRect();
+    menu.style.left = `${rect.right + 5}px`;
+    menu.style.top = `${Math.max(4, Math.min(rect.top, innerHeight - menu.offsetHeight - 5))}px`;
+  }
 }
-moreTools.addEventListener('toggle', positionMoreTools);
+for (const menu of toolMenus) menu.addEventListener('toggle', positionMoreTools);
 document.querySelector('.toolbar').addEventListener('scroll', positionMoreTools);
 window.addEventListener('resize', positionMoreTools);
 

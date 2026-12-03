@@ -1,4 +1,5 @@
-// ActionScript kept from imported SWFs (studiospec/actionscript.md). Scripts live once in the
+// ActionScript: kept from imported SWFs as bytecode (`avm1`), or written in Studio (`actionscript`)
+// (studiospec/actionscript.md). Scripts live once in the
 // project's `scripts` table and are referenced by ID from frame events (`{ type: 'script' }`),
 // button symbols, and placed movie clips (`scriptEvents`). Studio does not run them itself:
 // Preview runs projects with scripts on the swf2js player.
@@ -29,12 +30,21 @@ export function readScripts(raw) {
     if (typeof item.id !== 'string' || !item.id.trim()) throw new Error(`${label}.id must be text`);
     if (seen.has(item.id)) throw new Error(`Duplicate script id "${item.id}"`);
     seen.add(item.id);
-    if (item.language !== 'avm1') throw new Error(`${label}.language "${item.language}" is not supported`);
     if (!Number.isInteger(item.swfVersion) || item.swfVersion < 1 || item.swfVersion > 60) throw new Error(`${label}.swfVersion must be a SWF version`);
-    if (typeof item.bytecode !== 'string' || !BASE64.test(item.bytecode)) throw new Error(`${label}.bytecode must be base64`);
-    const script = { id: item.id, language: 'avm1', swfVersion: item.swfVersion, bytecode: item.bytecode };
+    let script;
+    if (item.language === 'avm1') {
+      // Imported: the original bytecode, shown as ActionScript but kept as it was.
+      if (typeof item.bytecode !== 'string' || !BASE64.test(item.bytecode)) throw new Error(`${label}.bytecode must be base64`);
+      script = { id: item.id, language: 'avm1', swfVersion: item.swfVersion, bytecode: item.bytecode };
+      if (item.source !== undefined) script.source = String(item.source);
+    } else if (item.language === 'actionscript') {
+      // Written or edited: the code is the source of truth, compiled for Preview and export.
+      if (typeof item.code !== 'string') throw new Error(`${label}.code must be text`);
+      script = { id: item.id, language: 'actionscript', swfVersion: item.swfVersion, code: item.code };
+    } else {
+      throw new Error(`${label}.language "${item.language}" is not supported`);
+    }
     if (item.name !== undefined) script.name = String(item.name).slice(0, 120);
-    if (item.source !== undefined) script.source = String(item.source);
     return script;
   });
 }
@@ -71,6 +81,18 @@ export function referencedScripts(project) {
     for (const element of timeline.elements) for (const event of element.scriptEvents ?? []) ids.add(event.script);
   }
   return ids;
+}
+
+/** How many places run the script: frame actions, button and clip handlers, `#initclip`. */
+export function scriptUseCount(project, id) {
+  let count = 0;
+  for (const timeline of [...project.scenes, ...(project.symbols ?? [])]) {
+    for (const event of timeline.events ?? []) for (const action of event.actions) if (action.type === 'script' && action.script === id) count++;
+    for (const event of timeline.scriptEvents ?? []) if (event.script === id) count++;
+    if (timeline.initScript === id) count++;
+    for (const element of timeline.elements) for (const event of element.scriptEvents ?? []) if (event.script === id) count++;
+  }
+  return count;
 }
 
 /** Reject references to scripts missing from the table. */

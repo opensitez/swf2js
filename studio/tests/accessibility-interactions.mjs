@@ -31,7 +31,7 @@ export async function verifyAccessibility({ call, js, key, click, change, scrub,
   await click('#project-io-submit');
   await focus('#preview-button');
   await tab();
-  assert.ok(await focused('.tool-group button'));
+  assert.ok(await focused('.toolbar [tabindex="0"]'));
   await key('Home', 'Home', 36);
   assert.ok(await focused('[data-tool=select]'));
   await key('ArrowDown', 'ArrowDown', 40);
@@ -41,9 +41,11 @@ export async function verifyAccessibility({ call, js, key, click, change, scrub,
   await key('End', 'End', 35);
   await enter();
   await tab();
-  assert.ok(await focused('[data-tool=roundedRectangle]'));
+  assert.ok(await focused('.shape-tools [data-tool=rectangle]'));
   await enter();
-  assert.ok(await focused('.more-tools summary'));
+  assert.ok(await focused('.shape-tools summary'));
+  assert.equal(await js("document.querySelector('.shape-tools').open"), false);
+  assert.equal(await js("document.querySelector('#stage').dataset.tool"), 'rectangle');
   await tab();
   assert.ok(await focused('#scene-switcher summary'));
   await enter();

@@ -323,14 +323,6 @@ button, select, summary { border-radius: 4px; }
   background: currentColor;
   clip-path: polygon(100% 0,100% 100%,0 75%);
 }
-.glyph-rectangle::before, .glyph-ellipse::before {
-  content: "";
-  position: absolute;
-  inset: 3px 1px;
-  border: 1.6px solid currentColor;
-  border-radius: 1px;
-}
-.glyph-ellipse::before { border-radius:50%;inset:2px 1px; }
 .glyph-polygon { background:currentColor;clip-path:polygon(50% 0,100% 36%,82% 94%,18% 94%,0 36%); }
 .glyph-polygon::after {
   content: "";
@@ -339,17 +331,7 @@ button, select, summary { border-radius: 4px; }
   background: var(--panel);
   clip-path: inherit;
 }
-.is-active .glyph-polygon::after { background:var(--accent-bg); }
-.glyph-line::after {
-  content: "";
-  position: absolute;
-  left: 8px;
-  top: -1px;
-  width: 2px;
-  height: 21px;
-  background: currentColor;
-  transform: rotate(43deg);
-}
+.shape-tools:has([aria-pressed=true]) .glyph-polygon::after { background:var(--accent-bg); }
 .glyph-pen { background:currentColor;clip-path:polygon(5% 98%,18% 37%,67% 7%,90% 30%,61% 80%); }
 .glyph-pen::after {
   content: "";
@@ -363,11 +345,6 @@ button, select, summary { border-radius: 4px; }
   transform: rotate(46deg);
 }
 .glyph-text::before { content:"T";font:600 21px/18px Georgia,serif; }
-.glyph-more {
-  font-size: 16px;
-  line-height: 16px;
-  letter-spacing: 1px;
-}
 .more-tools-menu, .scene-menu {
   z-index: 9;
   padding: 5px;
@@ -376,7 +353,12 @@ button, select, summary { border-radius: 4px; }
   background: var(--strip);
   box-shadow: 0 8px 22px #0006;
 }
-.more-tools-menu { position:fixed; min-width:158px; }
+.more-tools-menu {
+  position: fixed;
+  min-width: 158px;
+  max-height: calc(100dvh - 12px);
+  overflow-y: auto;
+}
 .more-tools-menu button {
   display: block;
   width: 100%;
@@ -384,6 +366,12 @@ button, select, summary { border-radius: 4px; }
   text-align: left;
   font-size: 12px;
 }
+.glyph-controls { font-size: 20px; line-height: 18px; }
+.control-tools-menu {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(105px, 1fr));
+}
+.more-tools-menu button:focus-visible { outline-offset: -2px; }
 .more-tools-menu button.is-active { color:var(--accent); }
 .center-panel {
   display: grid;
@@ -1519,6 +1507,11 @@ input[type=checkbox] {
 .swf-player { position:absolute; inset:0; width:100%; height:100%; border:0; background:#111; z-index:20; }
 .swf-player[hidden] { display:none; }
 .event-script { font:12px/1.4 ui-monospace,monospace; color:var(--text, inherit); align-self:center; }
+.script-editor-card { width: min(860px, calc(100vw - 32px)); }
+.script-code { width: 100%; min-height: 360px; resize: vertical; font: 12px/1.5 ui-monospace, monospace; tab-size: 2; white-space: pre; }
+.script-code[readonly] { opacity: 0.8; }
+.script-check { min-height: 1.4em; margin: 4px 0 0; font-size: 12px; }
+.script-check.has-error { color: var(--danger, #e5484d); }
 
 /* Busy indicator (busy.js). The spinner animates a transform only, so the browser keeps it turning
    on the compositor while the main thread works. */

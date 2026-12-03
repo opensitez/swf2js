@@ -1,3 +1,5 @@
+import { controlDefinitions } from '../../swooflib/control-definitions.js';
+
 export const eventActions = {
   play: 'Play', stop: 'Stop', gotoFrame: 'Go to frame', gotoScene: 'Go to scene',
   show: 'Show object', hide: 'Hide object', toggleVisibility: 'Toggle visibility',
@@ -16,13 +18,18 @@ export function normalizeEvents(events, timeline, project) {
   const seen = new Set();
   const validFrame = n => Number.isInteger(n) && n >= 1 && n <= timeline.durationFrames;
   return events.map(raw => {
-    if (!raw || !['timelineStart', 'frameEnter'].includes(raw.trigger)) throw new Error('Unsupported timeline event trigger');
+    if (!raw) throw new Error('Unsupported timeline event trigger');
     const event = { trigger: raw.trigger };
+    if (!['timelineStart', 'frameEnter'].includes(raw.trigger)) {
+      const source = timeline.elements.find(element => element.id === raw.source && element.type === 'control');
+      if (!source || !controlDefinitions[source.control]?.events.includes(raw.trigger)) throw new Error('Unsupported control event or source');
+      event.source = source.id;
+    }
     if (raw.trigger === 'frameEnter') {
       if (!validFrame(raw.frame)) throw new Error(`Event frame must be between 1 and ${timeline.durationFrames}`);
       event.frame = raw.frame;
     }
-    const key = event.frame ?? event.trigger;
+    const key = event.source ? JSON.stringify([event.source, event.trigger]) : event.frame ?? event.trigger;
     if (seen.has(key)) throw new Error(`Duplicate timeline event at ${key}`);
     seen.add(key);
     if (!Array.isArray(raw.actions) || !raw.actions.length) throw new Error('An event needs at least one action');
@@ -53,12 +60,12 @@ export function normalizeEvents(events, timeline, project) {
 }
 
 // Removing a target also removes instructions that would point to a missing ID.
-export function removeEventTargets(timeline, ids, matches) {
+export function removeEventTargets(timeline, ids, matches, removeSources = false) {
   if (!timeline.events) return;
   for (const event of timeline.events) {
     event.actions = event.actions.filter(action => !matches(action.type) || !ids.has(action.target));
   }
-  timeline.events = timeline.events.filter(event => event.actions.length);
+  timeline.events = timeline.events.filter(event => event.actions.length && !(removeSources && ids.has(event.source)));
   if (!timeline.events.length) delete timeline.events;
 }
 

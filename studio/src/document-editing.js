@@ -39,7 +39,7 @@ export function removeObjects(scene, ids) {
   if (scene.elements.some(el => removed.has(el.id) && isElementLocked(scene, el))) {
     throw new Error('Unlock the layer before deleting these objects');
   }
-  removeEventTargets(scene, removed, objectAction);
+  removeEventTargets(scene, removed, objectAction, true);
   scene.elements = scene.elements.filter(el => !removed.has(el.id));
   pruneGroups(scene);
   removeMissingMasks(scene);
@@ -52,6 +52,9 @@ export function removeProjectScene(project, id) {
   const removedIds = new Set([id]);
   for (const owner of [...project.scenes, ...(project.symbols ?? [])]) {
     removeEventTargets(owner, removedIds, type => type === 'gotoScene');
+  }
+  for (const symbol of project.symbols ?? []) {
+    if (symbol.initAt?.scene === id) delete symbol.initAt;
   }
   const [removed] = project.scenes.splice(index, 1);
   return { removed, next: project.scenes[Math.max(0, index - 1)] };

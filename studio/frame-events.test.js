@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createEventDispatcher, normalizeEvents } from './src/frame-events.js';
+import { removeObjects, removeProjectScene } from './src/document-editing.js';
 import { editSceneFrame, resizeScene } from './src/frame-editing.js';
 import { parseProjectJson, serializeProject } from './src/project-io.js';
 
@@ -26,6 +27,32 @@ test('ordered timeline events and jump targets round-trip and follow frame edits
   assert.equal(scene.events[1].actions[1].target, 8);
   assert.doesNotMatch(serializeProject(project([])), /"events"/);
 });
+test('control actions belong to their source instance and survive frame edits', () => {
+  const doc = parseProjectJson(JSON.stringify({ stage, scenes: [{ id: 'scene', durationFrames: 8,
+    elements: [{ id: 'a', type: 'control', control: 'CheckBox' }, { id: 'b', type: 'control', control: 'Button' }],
+    events: ['a', 'b'].map(source => ({ source, trigger: 'click', actions: [{ type: 'gotoFrame', target: 5 }] })) }] }));
+  const scene = doc.scenes[0];
+  editSceneFrame(scene, 2, true, doc);
+  assert.deepEqual(scene.events.map(item => [item.source, item.actions[0].target]), [['a', 6], ['b', 6]]);
+  assert.throws(() => normalizeEvents([{ ...scene.events[0], trigger: 'scroll' }], scene, doc), /control event/);
+  removeObjects(scene, ['a']);
+  assert.deepEqual(parseProjectJson(serializeProject(doc)).scenes[0].events.map(item => item.source), ['b']);
+});
+
+test('component initialization stays anchored to edited scenes', () => {
+  const doc = parseProjectJson(JSON.stringify({ stage, scenes: [{ id: 'a', elements: [] }, { id: 'b', durationFrames: 8, elements: [] }],
+    symbols: [{ id: 's', width: 200, height: 160, elements: [], initScript: 'init', initAt: { scene: 'b', frame: 3 } }],
+    scripts: [{ id: 'init', name: 'Initialize', swfVersion: 7, language: 'avm1', bytecode: 'AA==' }] }));
+  const scene = doc.scenes[1], symbol = doc.symbols[0];
+  editSceneFrame(scene, 1, true, doc);
+  assert.equal(symbol.initAt.frame, 4);
+  resizeScene(scene, 3, doc);
+  assert.equal(symbol.initAt.frame, 3);
+  removeProjectScene(doc, 'b');
+  assert.equal(symbol.initAt, undefined);
+  assert.deepEqual(parseProjectJson(serializeProject(doc)).symbols[0].initScript, 'init');
+});
+
 test('unrecognized triggers, instructions, invalid targets and unreachable actions fail validation', () => {
   for (const events of [
     [{ trigger: 'script', actions: [stop] }], [enter(1, { type: 'javascript' })],

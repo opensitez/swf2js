@@ -244,7 +244,7 @@ export function createProjectStore(root, { assetLimit = 50 * 1024 * 1024, assetG
           for (const asset of Array.isArray(document.assets) ? document.assets : []) {
             if (asset?.data === undefined) throw invalid('New projects must embed their media');
             const stored = await storeDataUrl(dir, asset.data, { name: String(asset.name ?? 'media'), limit: assetLimit });
-            assets.push({ id: asset.id, ...stored, name: asset.name, kind: stored.kind });
+            assets.push({ id: asset.id, ...stored, name: asset.name, kind: stored.kind, ...(asset.linkage !== undefined ? { linkage: asset.linkage } : {}) });
           }
           return { ...document, assets };
         };

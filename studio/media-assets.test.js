@@ -50,3 +50,13 @@ test('bitmap fit and crop preserve proportions and history shares immutable medi
   assert.equal(saved.assets[0], assets[0]);
   assert.notEqual(saved.assets, assets);
 });
+test('sounds keep their linkage name, and only sounds may have one', () => {
+  const raw = structuredClone(project);
+  raw.assets[1].linkage = 'Coin';
+  const parsed = parse(raw);
+  assert.equal(parsed.assets.find(asset => asset.id === 's').linkage, 'Coin');
+  assert.equal(parseProjectJson(serializeProject(parsed)).assets.find(asset => asset.id === 's').linkage, 'Coin');
+  for (const edit of [p => { p.assets[0].linkage = 'Picture'; }, p => { p.assets[1].linkage = ' '; }, p => { p.assets[1].linkage = 7; }]) {
+    const bad = structuredClone(project); edit(bad); assert.throws(() => parse(bad), /linkage/);
+  }
+});

@@ -6,27 +6,39 @@ export function readAssets(raw) {
   if (!Array.isArray(raw)) throw new Error('Assets must be an array');
   const ids = new Set();
   return raw.map(asset => {
-    if (!asset || typeof asset.id !== 'string' || !asset.id.trim() || ids.has(asset.id)) throw new Error('Each asset needs a unique ID');
-    ids.add(asset.id);
-    if (typeof asset.name !== 'string' || !asset.name.trim()) throw new Error('Each asset needs a file name');
-    if (!['image', 'audio'].includes(asset.kind)) throw new Error(`${asset.name} must be an image or a sound`);
-    if (asset.data === undefined && asset.hash !== undefined) {
-      // A served asset references content-addressed bytes stored beside the project.
-      if (typeof asset.hash !== 'string' || !/^[0-9a-f]{64}$/.test(asset.hash) ||
-          typeof asset.type !== 'string' || !SERVED_TYPES.test(asset.type) || !asset.type.startsWith(asset.kind + '/') ||
-          typeof asset.src !== 'string' || !asset.src.startsWith(`assets/${asset.hash}.`) ||
-          !Number.isInteger(asset.bytes) || asset.bytes < 1) {
-        throw new Error(`The stored media entry for ${asset.name} is invalid`);
+    const entry = readAsset(asset, ids);
+    // A sound exported for scripts keeps its export name (Sound.attachSound).
+    if (asset.linkage !== undefined) {
+      if (asset.kind !== 'audio' || typeof asset.linkage !== 'string' || !asset.linkage.trim() || asset.linkage.length > 256) {
+        throw new Error(`The linkage name of ${asset.name} must be text, on a sound`);
       }
-      return { id: asset.id, name: asset.name, kind: asset.kind, type: asset.type, hash: asset.hash, bytes: asset.bytes, src: asset.src };
+      entry.linkage = asset.linkage;
     }
-    if (typeof asset.data !== 'string' ||
-        !asset.data.startsWith('data:' + asset.kind + '/') ||
-        !/^data:(?:image|audio)\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/]+=*$/i.test(asset.data)) {
-      throw new Error(`Embed the ${asset.name} file in the project as base64 media`);
-    }
-    return { id: asset.id, name: asset.name, kind: asset.kind, data: asset.data };
+    return entry;
   });
+}
+
+function readAsset(asset, ids) {
+  if (!asset || typeof asset.id !== 'string' || !asset.id.trim() || ids.has(asset.id)) throw new Error('Each asset needs a unique ID');
+  ids.add(asset.id);
+  if (typeof asset.name !== 'string' || !asset.name.trim()) throw new Error('Each asset needs a file name');
+  if (!['image', 'audio'].includes(asset.kind)) throw new Error(`${asset.name} must be an image or a sound`);
+  if (asset.data === undefined && asset.hash !== undefined) {
+    // A served asset references content-addressed bytes stored beside the project.
+    if (typeof asset.hash !== 'string' || !/^[0-9a-f]{64}$/.test(asset.hash) ||
+        typeof asset.type !== 'string' || !SERVED_TYPES.test(asset.type) || !asset.type.startsWith(asset.kind + '/') ||
+        typeof asset.src !== 'string' || !asset.src.startsWith(`assets/${asset.hash}.`) ||
+        !Number.isInteger(asset.bytes) || asset.bytes < 1) {
+      throw new Error(`The stored media entry for ${asset.name} is invalid`);
+    }
+    return { id: asset.id, name: asset.name, kind: asset.kind, type: asset.type, hash: asset.hash, bytes: asset.bytes, src: asset.src };
+  }
+  if (typeof asset.data !== 'string' ||
+      !asset.data.startsWith('data:' + asset.kind + '/') ||
+      !/^data:(?:image|audio)\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/]+=*$/i.test(asset.data)) {
+    throw new Error(`Embed the ${asset.name} file in the project as base64 media`);
+  }
+  return { id: asset.id, name: asset.name, kind: asset.kind, data: asset.data };
 }
 
 // Served assets resolve through the open project's media route; embedded ones use their data URL.
@@ -46,7 +58,20 @@ export function readClips(raw, timeline, assets) {
       throw new Error(`Choose clip frames between 1 and ${timeline.durationFrames}, with the end at or after the start`);
     }
     if (clip.loop !== undefined && typeof clip.loop !== 'boolean') throw new Error('Clip loop must be a boolean');
-    return { id: clip.id, assetId: clip.assetId, start: clip.start, end: clip.end, loop: clip.loop ?? false };
+    const result = { id: clip.id, assetId: clip.assetId, start: clip.start, end: clip.end, loop: clip.loop ?? false };
+    if (clip.streamSync !== undefined) {
+      const sync = clip.streamSync;
+      if (!sync || !Number.isInteger(sync.sampleRate) || sync.sampleRate <= 0 || !Number.isInteger(sync.latencySeek) ||
+          !Number.isInteger(sync.codec) || !Array.isArray(sync.seekMap) || !sync.seekMap.length) throw new Error('Invalid audio stream timing');
+      const seekMap = sync.seekMap.map((block, i) => {
+        if (!block || ![block.frame, block.audioSampleStart, block.sampleCount, block.seekSamples].every(Number.isSafeInteger) ||
+            block.audioSampleStart < 0 || block.sampleCount < 0 || (i && block.frame <= sync.seekMap[i - 1].frame)) throw new Error('Invalid audio stream seek map');
+        const { frame, audioSampleStart, sampleCount, seekSamples } = block;
+        return { frame, audioSampleStart, sampleCount, seekSamples };
+      });
+      result.streamSync = { codec: sync.codec, sampleRate: sync.sampleRate, latencySeek: sync.latencySeek, seekMap };
+    }
+    return result;
   });
 }
 

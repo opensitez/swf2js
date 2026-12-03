@@ -1,3 +1,4 @@
+import { readPlacementFilters } from './placement-effects.js';
 import { readTrigger } from './interaction-triggers.js';
 import { readTransition } from './scene-transition.js';
 import { readNumber, readInteger, stageRanges, numericPoseRange } from './numeric-fields.js';
@@ -9,6 +10,8 @@ import { appearanceKinds, hasVectorFill, readAppearance } from './vector-style.j
 import { validateSymbolReferences } from './symbols.js';
 import { displayUnits, pruneGroups } from './groups.js';
 import { readScriptEvents, readScripts, referencedScripts, validateScriptReferences } from './scripts.js';
+import { controlDefinitions } from '../../swooflib/control-definitions.js';
+import { readControl } from './authored-controls.js';
 import { readComponent, readComponentSymbol } from './components.js';
 import { POSE_NUMERIC_FIELDS, normalizeSceneLayers, orderedSceneLayers } from './model.js';
 
@@ -16,6 +19,7 @@ export const PROJECT_FORMAT = 'swoof-studio';
 export const PROJECT_VERSION = 1;
 
 export const ELEMENT_TYPES = new Set([
+  'control',
   'bitmap',
   'symbol',
   'rectangle',
@@ -175,7 +179,7 @@ export function validateButtonAction(action, scene, project) {
 function normalizeVectorStyle(raw, target, element, label) {
   for (const property of Object.keys(appearanceKinds)) {
     if (raw[property] === undefined) continue;
-    if (['text', 'symbol', 'bitmap'].includes(element.type) || (property === 'gradient' && !hasVectorFill(element))) {
+    if (['text', 'symbol', 'bitmap', 'control'].includes(element.type) || (property === 'gradient' && !hasVectorFill(element))) {
       throw new Error(`${label}.${property} is unsupported on this element`);
     }
     target[property] = readAppearance(property, raw[property], `${label}.${property}`);
@@ -198,6 +202,8 @@ function normalizeKeyframeStyleFields(raw, kfLabel, target) {
     if (typeof raw.bold !== 'boolean') throw new Error(`${kfLabel}.bold must be a boolean`);
     target.bold = raw.bold;
   }
+  if (raw.filters !== undefined) target.filters = readPlacementFilters(raw.filters, kfLabel);
+  if (raw.blendMode !== undefined) target.blendMode = readInteger(raw.blendMode, kfLabel, 0, 14);
   if (raw.mirror !== undefined) target.mirror = readBoolean(raw.mirror, `${kfLabel}.mirror`);
   if (raw.colorTransform !== undefined) {
     const colorTransform = readColorTransform(raw.colorTransform, `${kfLabel}.colorTransform`);
@@ -321,11 +327,12 @@ function normalizeElement(raw, index, stage, durationFrames, layerIds, defaultLa
 
   const isText = raw.type === 'text';
   const name = raw.name === undefined ? `${raw.type} ${index + 1}` : readNonEmptyString(raw.name, `${label}.name`, 48);
+  const control = raw.type === 'control' ? readControl(raw, label) : null;
   const defaultPose = {
     x: stage.width / 2,
     y: stage.height / 2,
-    width: isText ? 280 : 120,
-    height: isText ? 72 : 84,
+    width: control ? controlDefinitions[control.control].width : isText ? 280 : 120,
+    height: control ? controlDefinitions[control.control].height : isText ? 72 : 84,
     scaleX: 1,
     scaleY: 1,
     rotation: 0,
@@ -369,6 +376,7 @@ function normalizeElement(raw, index, stage, durationFrames, layerIds, defaultLa
     buttonAction: normalizeButtonAction(raw.buttonAction, label),
     keyframes: [],
   };
+  if (control) Object.assign(element, control);
   if (raw.depth !== undefined) element.depth = readInteger(raw.depth, `${label}.depth`, -16384, 1048575);
   if (raw.clipDepth !== undefined) element.clipDepth = readInteger(raw.clipDepth, `${label}.clipDepth`, -16384, 1048575);
   if (raw.field !== undefined) {
@@ -385,8 +393,18 @@ function normalizeElement(raw, index, stage, durationFrames, layerIds, defaultLa
     if (scriptEvents) element.scriptEvents = scriptEvents;
   }
 
+  if (raw.bitmapFill !== undefined) {
+    if (raw.type !== 'path' || !raw.closed) throw new Error(`${label}.bitmapFill requires a closed path`);
+    const { matrix, repeat, smoothed } = raw.bitmapFill;
+    if (!matrix || !['a', 'b', 'c', 'd', 'tx', 'ty'].every(key => Number.isFinite(matrix[key]))) {
+      throw new Error(`${label}.bitmapFill requires a finite placement matrix`);
+    }
+    element.assetId = readNonEmptyString(raw.assetId, `${label}.assetId`);
+    element.bitmapFill = { matrix: { ...matrix }, repeat: readBoolean(repeat, label), smoothed: readBoolean(smoothed, label) };
+  }
   if (raw.type === 'bitmap') {
     element.assetId = readNonEmptyString(raw.assetId, `${label}.assetId`);
+    if (raw.smoothed !== undefined) element.smoothed = readBoolean(raw.smoothed, label);
     element.fit = raw.fit ?? 'contain';
     for (const field of ['cropX', 'cropY']) {
       if (raw[field] !== undefined) element[field] = readNumber(raw[field], `${label}.${field}`, 0, 100);
@@ -446,6 +464,7 @@ function serializeTimeline(scene) {
     events: scene.events?.length ? scene.events : undefined,
     scriptEvents: scene.scriptEvents?.length ? structuredClone(scene.scriptEvents) : undefined,
     initScript: scene.initScript,
+    initAt: scene.initAt,
     labels: scene.labels?.length ? scene.labels.map(item => ({ ...item })) : undefined,
     origin: scene.origin ? { ...scene.origin } : undefined,
     button: scene.button || undefined,
@@ -489,7 +508,9 @@ function serializeTimeline(scene) {
       for (const property of Object.keys(appearanceKinds)) {
         if (element[property] !== undefined) copy[property] = structuredClone(element[property]);
       }
+      if (element.bitmapFill) Object.assign(copy, { assetId: element.assetId, bitmapFill: structuredClone(element.bitmapFill) });
       if (element.type === 'bitmap') {
+        if (element.smoothed !== undefined) copy.smoothed = element.smoothed;
         Object.assign(copy, { assetId: element.assetId, fit: element.fit, cropX: element.cropX, cropY: element.cropY });
         if (element.crop) copy.crop = { ...element.crop };
       }
@@ -505,6 +526,11 @@ function serializeTimeline(scene) {
         copy.buttonAction = { ...element.buttonAction };
       }
       if (element.scriptEvents?.length) copy.scriptEvents = structuredClone(element.scriptEvents);
+      if (element.type === 'control') {
+        copy.control = element.control;
+        copy.parameters = structuredClone(element.parameters);
+        if (element.variable) copy.variable = element.variable;
+      }
       if (element.component) copy.component = structuredClone(element.component);
       if (element.depth !== undefined) copy.depth = element.depth;
       if (element.clipDepth !== undefined) copy.clipDepth = element.clipDepth;
@@ -648,7 +674,7 @@ export function parseProjectJson(jsonText) {
     );
     const scene = { id, name, durationFrames, startFrame, loop, layers, elements };
     for (const item of elements) {
-      if (item.type === 'bitmap' && !assets.some(asset => asset.kind === 'image' && asset.id === item.assetId)) {
+      if ((item.type === 'bitmap' || item.bitmapFill) && !assets.some(asset => asset.kind === 'image' && asset.id === item.assetId)) {
         throw new Error(`Missing image for ${item.name}`);
       }
     }
@@ -679,6 +705,13 @@ export function parseProjectJson(jsonText) {
       const scriptEvents = readScriptEvents(rawScene.scriptEvents, 'button', label);
       if (scriptEvents) scene.scriptEvents = scriptEvents;
       if (rawScene.initScript !== undefined) scene.initScript = readNonEmptyString(rawScene.initScript, `${label}.initScript`);
+    }
+    if (rawScene.initAt !== undefined) {
+      const anchor = rawScene.initAt;
+      if (!scene.initScript || !isSymbol || !isPlainObject(anchor)) throw new Error(`${label}.initAt requires a symbol initialization script`);
+      const owner = scenes.find(item => item.id === anchor.scene);
+      if (!owner) throw new Error(`${label}.initAt requires an existing scene`);
+      scene.initAt = { scene: owner.id, frame: readInteger(anchor.frame, `${label}.initAt.frame`, 1, owner.durationFrames) };
     }
     // A display group belongs to one layer and occupies one stacking slot.
     const groupLayers = new Map();

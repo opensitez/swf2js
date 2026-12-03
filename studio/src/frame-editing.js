@@ -71,6 +71,9 @@ export function resizeScene(scene, duration, project) {
   for (const { item } of instanceFrameReferences(project, scene)) {
     if (item.firstFrame > duration) throw new Error(`${item.name} starts at frame ${item.firstFrame}. Change its first frame before shortening the symbol.`);
   }
+  for (const symbol of project?.symbols ?? []) {
+    if (symbol.initAt?.scene === scene.id) symbol.initAt.frame = Math.min(symbol.initAt.frame, duration);
+  }
   scene.durationFrames = duration;
   scene.startFrame = Math.min(scene.startFrame ?? 1, duration);
 }
@@ -99,6 +102,9 @@ export function editSceneFrame(scene, frame, insert, project) {
     }
   }
   for (const { item } of references) item.firstFrame = shift(item.firstFrame);
+  for (const symbol of project?.symbols ?? []) {
+    if (symbol.initAt?.scene === scene.id) symbol.initAt.frame = shift(symbol.initAt.frame);
+  }
   for (const element of scene.elements) {
     const keys = element.keyframes;
     if (!insert) {

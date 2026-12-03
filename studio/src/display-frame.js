@@ -1,7 +1,9 @@
 // Construct one frame of the authored display tree. Canvas strips on either
 // side of native inputs recreate only the active chain of Sprite containers.
-import { maskSources } from './masks.js';
-import { vectorMaskPath } from './vector-geometry.js';
+import { blendModes } from './placement-effects.js';
+import { maskSlots, maskSources } from './masks.js';
+import { transformedVectorPathData, vectorMaskPath } from './vector-geometry.js';
+import { hasVectorFill } from './vector-style.js';
 import { Sprite } from '../swooflib/graphics.js';
 import { ColorTransform, Matrix } from '../swooflib/geom.js';
 import { renderDisplayTree } from '../swooflib/render.js';
@@ -51,7 +53,7 @@ export function buildDisplayFrame({ scene, symbols, playhead, ctx, preview, make
     display.alpha = alpha;
   }
 
-  function container(parent, name, matrix, opacity = 1, colorTransform = null) {
+  function container(parent, name, matrix, opacity = 1, colorTransform = null, pose = {}) {
     let strip, sprite;
     return () => {
       if (strip !== root) {
@@ -60,10 +62,42 @@ export function buildDisplayFrame({ scene, symbols, playhead, ctx, preview, make
         sprite.name = name;
         if (matrix) sprite.transform.matrix = matrix;
         applyColor(sprite, colorTransform, opacity);
+        if (pose.filters) sprite.filters = pose.filters;
+        if (pose.blendMode) sprite.blendMode = blendModes[pose.blendMode];
         parent().addChild(sprite);
       }
       return sprite;
     };
+  }
+
+  // A symbol used as a mask clips by the filled shapes of its current frame; lines do not count,
+  // as in Flash. The clip path is in the definition's space, mapped to the stage by `matrix`.
+  function symbolMaskPath(element, frame, pose, world) {
+    const definition = definitions.get(element.symbolId);
+    if (!definition) return null;
+    const parts = [];
+    const collect = (timeline, childFrame, toSpace, nesting) => {
+      for (const child of orderedSceneElements(timeline, { includeHidden: false, frame: childFrame })) {
+        const childPose = poseAt(child, childFrame);
+        const childMatrix = displayMatrix(childPose).concat(toSpace);
+        if (child.type === 'symbol') {
+          const inner = definitions.get(child.symbolId);
+          if (!inner || nesting > 16) continue;
+          const local = new Matrix(childPose.width / inner.width, 0, 0, childPose.height / inner.height,
+            -childPose.width / 2, -childPose.height / 2).concat(childMatrix);
+          collect(inner, symbolFrame(child, inner, childFrame), local, nesting + 1);
+        } else if (hasVectorFill(child)) {
+          parts.push(transformedVectorPathData(child, childPose, childMatrix));
+        }
+      }
+    };
+    collect(definition, symbolFrame(element, definition, frame), new Matrix(), 0);
+    const data = parts.join(' ');
+    const matrix = new Matrix(pose.width / definition.width, 0, 0, pose.height / definition.height, -pose.width / 2, -pose.height / 2)
+      .concat(displayMatrix(pose)).concat(world);
+    const stagePath = new Path2D();
+    stagePath.addPath(new Path2D(data), { a: matrix.a, b: matrix.b, c: matrix.c, d: matrix.d, e: matrix.tx, f: matrix.ty });
+    return { data, matrix, stagePath };
   }
 
   function drawTimeline(timeline, frame, scope, parent, world, opacity, parentFrame, inheritedClips, exposure = '', repeatOnTick = false, audioActive = true) {
@@ -73,31 +107,46 @@ export function buildDisplayFrame({ scene, symbols, playhead, ctx, preview, make
     const visible = orderedSceneElements(timeline, { includeHidden: false, frame })
       .filter(item => !inPreview || !previewHiddenIds.has(scopedId(scope, item.id)));
     const sources = maskSources(timeline);
+    // Imported masks swapped at their depth (mask slots) clip the targets of the first one.
+    const slots = maskSlots(timeline);
+    for (const members of slots.values()) {
+      for (const member of members) if (hasVectorFill(member) || member.type === 'symbol') sources.add(member.id);
+    }
     const stencils = new Map();
     for (const element of visible) {
       if (!sources.has(element.id)) continue;
       const pose = poseAt(element, frame);
-      const global = displayMatrix(pose).concat(world);
-      stencils.set(element.id, { element, path: vectorMaskPath(element, pose, global) });
+      const path = element.type === 'symbol'
+        ? symbolMaskPath(element, frame, pose, world)
+        : vectorMaskPath(element, pose, displayMatrix(pose).concat(world));
+      if (path) stencils.set(element.id, { element, path });
     }
+    const stencilFor = id => stencils.get(id) ?? slots.get(id)?.map(member => stencils.get(member.id)).find(Boolean);
+    const sourceHidden = id => {
+      const source = timeline.elements.find(element => element.id === id);
+      return timeline.layers?.find(layer => layer.id === source?.layerId)?.visible === false
+        || (inPreview && previewHiddenIds.has(scopedId(scope, id)));
+    };
     const chains = new Map();
     function clipsFor(maskId) {
       if (!maskId) return inheritedClips;
       if (chains.has(maskId)) return chains.get(maskId);
       const clips = [...inheritedClips];
       let id = maskId;
-      while (id && stencils.has(id)) {
-        const stencil = stencils.get(id);
+      let stencil;
+      while (id && (stencil = stencilFor(id))) {
         clips.push(stencil.path);
         id = stencil.element.maskId;
       }
-      // A hidden or blank source anywhere in the chain hides the entire target.
-      const result = id ? null : clips;
+      // A hidden or blank source anywhere in the chain hides the entire target. An imported mask
+      // slot with nothing on stage leaves it unmasked, as in Flash, unless its layer is hidden.
+      const result = id && (!slots.has(id) || sourceHidden(id)) ? null : clips;
       chains.set(maskId, result);
       return result;
     }
     for (const element of visible) {
       const id = scopedId(scope, element.id);
+      if (inPreview && element.type === 'control' && element.parameters?.visible === false) continue;
       const stencil = stencils.get(element.id);
       if (stencil) {
         if (!inPreview && !scope.length && selectedId === element.id) {
@@ -136,7 +185,7 @@ export function buildDisplayFrame({ scene, symbols, playhead, ctx, preview, make
         // Map the definition artboard onto the instance's authored rectangle.
         const local = new Matrix(pose.width / definition.width, 0, 0, pose.height / definition.height,
           -pose.width / 2, -pose.height / 2).concat(matrix);
-        const childMount = container(mount, element.name, local, pose.opacity, pose.colorTransform);
+        const childMount = container(mount, element.name, local, pose.opacity, pose.colorTransform, pose);
         const loops = element.symbolMode ? element.symbolMode === 'loop' : definition.loop;
         const first = element.firstFrame ?? definition.startFrame;
         const running = element.symbolMode !== 'single' && clock?.play !== false;
@@ -148,6 +197,11 @@ export function buildDisplayFrame({ scene, symbols, playhead, ctx, preview, make
         entry.hit = children.length
           ? point => children.some(child => child.hit(point))
           : point => !inPreview && insideBounds(globalPose, point);
+      } else if (inPreview && element.type === 'control') {
+        flush();
+        preview.control(entry, exposure + '/' + symbolPlacementFrame(element, frame));
+        lastInput = id;
+        entry.hit = point => insideBounds(globalPose, point);
       } else if (inPreview && element.inputText) {
         flush();
         preview.input({ id, name: element.name }, globalPose, clips);
@@ -166,6 +220,8 @@ export function buildDisplayFrame({ scene, symbols, playhead, ctx, preview, make
         const display = element.buttonAction
           ? makeButton(art, element, pose, inPreview && pressedButtonId === id, inPreview && hoveredButtonId === id)
           : art;
+        if (pose.filters) display.filters = [...pose.filters, ...(display.filters ?? [])];
+        if (pose.blendMode) display.blendMode = blendModes[pose.blendMode];
         display.name = element.name;
         display.transform.matrix = matrix;
         applyColor(display, pose.colorTransform, !scope.length && editingTextElementId === element.id ? 0 : pose.opacity);
@@ -177,7 +233,7 @@ export function buildDisplayFrame({ scene, symbols, playhead, ctx, preview, make
         entry.hit = point => clips.every(clip => ctx.isPointInPath(clip.stagePath, point.x, point.y)) && hit(point);
       }
       if (inPreview && element.buttonAction) preview.button(entry);
-      if (element.buttonAction || element.inputText) controls.push(entry);
+      if (element.buttonAction || element.inputText || element.type === 'control') controls.push(entry);
       childrenInTimeline.push(entry);
     }
     return childrenInTimeline;

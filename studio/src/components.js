@@ -4,13 +4,8 @@
 // `onClipEvent (construct)` for version 2. That handler is only constant assignments, so Studio keeps
 // it as data (`element.component`) and regenerates the bytecode for Preview.
 
-/** Control kinds, tier 1 first (controls.md). */
-export const CONTROL_KINDS = [
-  'Button', 'CheckBox', 'RadioButton', 'ComboBox', 'List', 'TextInput', 'TextArea', 'NumericStepper', 'Slider',
-  'ScrollBar', 'ScrollPane', 'ProgressBar', 'Label',
-  'DataGrid', 'TileList', 'ColorPicker', 'Window', 'Alert', 'Menu', 'MenuBar', 'Tree', 'Accordion', 'DateChooser',
-  'DateField', 'Loader',
-];
+import { CONTROL_KINDS } from '../../swooflib/control-definitions.js';
+export { CONTROL_KINDS };
 const KIND_SET = new Set(CONTROL_KINDS);
 // Linkage spellings that differ from the kind.
 const ALIASES = {
@@ -43,7 +38,7 @@ export function componentKind(linkage) {
 
 // ---- Bytecode ↔ parameters ----
 
-const OP = { End: 0x00, SetVariable: 0x1d, GetVariable: 0x1c, SetMember: 0x4f, InitArray: 0x42, ConstantPool: 0x88, Push: 0x96 };
+const OP = { End: 0x00, SetVariable: 0x1d, GetVariable: 0x1c, SetMember: 0x4f, InitArray: 0x42, InitObject: 0x43, ConstantPool: 0x88, Push: 0x96 };
 
 function readString(bytes, at) {
   let end = at;
@@ -53,11 +48,13 @@ function readString(bytes, at) {
 }
 
 /** Values one Push action places on the stack, or null for kinds parameters never use. */
+const pushWidths = { 1: 4, 2: 0, 3: 0, 5: 1, 6: 8, 7: 4, 8: 1, 9: 2 };
 function pushValues(bytes, start, end, pool, view) {
   const values = [];
   let at = start;
   while (at < end) {
     const type = bytes[at++];
+    if (at + (pushWidths[type] ?? 0) > end) return null;
     if (type === 0) {
       const text = readString(bytes, at);
       if (!text || text.next > end) return null;
@@ -83,7 +80,7 @@ function pushValues(bytes, start, end, pool, view) {
 const isPrimitive = value => value === null || typeof value === 'string' || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value));
 
 /**
- * Decode a parameter handler: only `name = constant`, `name = []` and `name[i] = constant`.
+ * Decode constant assignments, including nested list and object literals and assignments to array indices.
  * Returns the parameters in assignment order, or null when the handler does anything else.
  */
 export function decodeComponentParameters(bytecode) {
@@ -91,7 +88,8 @@ export function decodeComponentParameters(bytecode) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const parameters = {};
   let pool = [];
-  let stack = [];
+  const stack = [];
+  const isLiteral = item => item && !item.name && (item.composite || isPrimitive(item.value));
   let at = 0;
   let count = 0;
   while (at < bytes.length) {
@@ -105,6 +103,7 @@ export function decodeComponentParameters(bytecode) {
     const end = at + length;
     if (end > bytes.length) return null;
     if (code === OP.ConstantPool) {
+      if (length < 2) return null;
       const size = view.getUint16(at, true);
       let cursor = at + 2;
       pool = [];
@@ -117,27 +116,40 @@ export function decodeComponentParameters(bytecode) {
       const values = pushValues(bytes, at, end, pool, view);
       if (!values) return null;
       stack.push(...values.map(value => ({ value })));
-    } else if (code === OP.InitArray) {
+    } else if (code === OP.InitArray || code === OP.InitObject) {
       const size = stack.pop()?.value;
-      if (!Number.isInteger(size) || size < 0 || size > stack.length) return null;
-      const items = stack.splice(stack.length - size, size).reverse().map(item => item.value);
-      if (!items.every(isPrimitive)) return null;
-      stack.push({ value: items, array: true });
+      const required = code === OP.InitArray ? size : 2 * size;
+      if (!Number.isInteger(size) || size < 0 || size > MAX_ARRAY || required > stack.length) return null;
+      let depth = 1;
+      const items = [];
+      for (let i = 0; i < size; i++) {
+        const item = stack.pop();
+        if (!isLiteral(item)) return null;
+        depth = Math.max(depth, (item.depth ?? 0) + 1);
+        if (depth > 16) return null;
+        if (code === OP.InitObject) {
+          const key = stack.pop()?.value;
+          if (typeof key !== 'string') return null;
+          items.push([key, item.value]);
+        } else items.push(item.value);
+      }
+      stack.push({ value: code === OP.InitArray ? items : Object.fromEntries(items), composite: true, depth });
     } else if (code === OP.GetVariable) {
       const name = stack.pop()?.value;
-      if (!Array.isArray(parameters[name])) return null;
-      stack.push({ value: parameters[name], array: true, name });
+      if (typeof name !== 'string' || !Object.hasOwn(parameters, name) || !Array.isArray(parameters[name])) return null;
+      stack.push({ value: parameters[name], name });
     } else if (code === OP.SetVariable) {
       const item = stack.pop();
       const name = stack.pop()?.value;
-      if (typeof name !== 'string' || !name || !item || (!item.array && !isPrimitive(item.value))) return null;
-      if (!(name in parameters) && ++count > MAX_PARAMETERS) return null;
-      parameters[name] = item.array ? [...item.value] : item.value;
+      if (typeof name !== 'string' || !/^[A-Za-z_$][\w$]{0,127}$/.test(name) || !isLiteral(item)) return null;
+      // A second assignment can trigger a component setter twice, which a parameter map cannot represent.
+      if (Object.hasOwn(parameters, name) || ++count > MAX_PARAMETERS) return null;
+      Object.defineProperty(parameters, name, { value: item.value, writable: true, enumerable: true, configurable: true });
     } else if (code === OP.SetMember) {
       const item = stack.pop();
       const index = stack.pop()?.value;
       const target = stack.pop();
-      if (!target?.array || !target.name || !Number.isInteger(index) || index < 0 || index >= MAX_ARRAY || !isPrimitive(item?.value)) return null;
+      if (!target?.name || !Number.isInteger(index) || index < 0 || index >= MAX_ARRAY || !isLiteral(item)) return null;
       const array = parameters[target.name];
       while (array.length < index) array.push(null);
       array[index] = item.value;
@@ -174,6 +186,24 @@ function pushAction(values) {
   return [OP.Push, body.length & 0xff, body.length >> 8, ...body];
 }
 
+function writeLiteral(out, value) {
+  if (isPrimitive(value)) {
+    out.push(...pushAction([value]));
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (let i = value.length - 1; i >= 0; i--) writeLiteral(out, value[i]);
+    out.push(...pushAction([value.length]), OP.InitArray);
+    return;
+  }
+  const entries = Object.entries(value);
+  for (const [key, item] of entries.reverse()) {
+    out.push(...pushAction([key]));
+    writeLiteral(out, item);
+  }
+  out.push(...pushAction([entries.length]), OP.InitObject);
+}
+
 /** Bytecode that assigns `parameters` in order, as Flash's Component Inspector writes it. */
 export function encodeComponentParameters(parameters) {
   const out = [];
@@ -181,10 +211,14 @@ export function encodeComponentParameters(parameters) {
     if (Array.isArray(value)) {
       out.push(...pushAction([name, 0]), OP.InitArray, OP.SetVariable);
       value.forEach((item, index) => {
-        out.push(...pushAction([name]), OP.GetVariable, ...pushAction([index, item]), OP.SetMember);
+        out.push(...pushAction([name]), OP.GetVariable, ...pushAction([index]));
+        writeLiteral(out, item);
+        out.push(OP.SetMember);
       });
     } else {
-      out.push(...pushAction([name, value]), OP.SetVariable);
+      out.push(...pushAction([name]));
+      writeLiteral(out, value);
+      out.push(OP.SetVariable);
     }
   }
   out.push(OP.End);
@@ -192,6 +226,19 @@ export function encodeComponentParameters(parameters) {
 }
 
 // ---- Project format ----
+
+function readLiteral(value, at, depth = 0) {
+  if (typeof value === 'string' && (value.includes('\0') || new TextEncoder().encode(value).length > 65533)) throw new Error(`${at} is too long or contains a null character`);
+  if (isPrimitive(value)) return value;
+  if (!value || typeof value !== 'object' || depth >= 16) throw new Error(`${at} must contain only constant parameter data`);
+  if (Array.isArray(value)) {
+    if (value.length > MAX_ARRAY) throw new Error(`${at} has too many values`);
+    return value.map(item => readLiteral(item, at, depth + 1));
+  }
+  const entries = Object.entries(value);
+  if (entries.length > MAX_ARRAY) throw new Error(`${at} has too many fields`);
+  return Object.fromEntries(entries.map(([key, item]) => [readLiteral(key, at), readLiteral(item, at, depth + 1)]));
+}
 
 /** Validate `element.component`. */
 export function readComponent(raw, label) {
@@ -207,15 +254,8 @@ export function readComponent(raw, label) {
     const value = parameters[name];
     const at = `${label}.component.parameters.${name}`;
     if (!/^[A-Za-z_$][\w$]{0,127}$/.test(name)) throw new Error(`${at} is not a valid parameter name`);
-    if (Array.isArray(value)) {
-      if (value.length > MAX_ARRAY || !value.every(isPrimitive)) throw new Error(`${at} must be a list of text, numbers or true/false`);
-      result[name] = [...value];
-    } else if (isPrimitive(value)) {
-      if (typeof value === 'string' && value.length > 65535) throw new Error(`${at} is too long`);
-      result[name] = value;
-    } else {
-      throw new Error(`${at} must be text, a number, true/false, empty, or a list`);
-    }
+    const literal = readLiteral(value, at);
+    Object.defineProperty(result, name, { value: literal, writable: true, enumerable: true, configurable: true });
   }
   return { kind: raw.kind, event: raw.event, parameters: result };
 }

@@ -60,6 +60,8 @@ function readKeyframeValue(keyframe, element, field) {
 
 function buildKeyframePose(keyframe, element) {
   const pose = { frame: keyframe.frame };
+  if (keyframe.filters) pose.filters = keyframe.filters;
+  if (keyframe.blendMode) pose.blendMode = keyframe.blendMode;
   if (element.type === 'path') {
     pose.points = keyframe.points ?? element.points;
     const subpaths = keyframe.subpaths ?? element.subpaths;
@@ -120,6 +122,8 @@ export function poseAt(element, frame) {
     const discreteStep = tween === 'hold' ? 0 : rawT;
 
     const pose = { frame };
+    if (from.filters) pose.filters = from.filters;
+    if (from.blendMode) pose.blendMode = from.blendMode;
     if (element.type === 'path') {
       pose.points = from.points ?? element.points;
       const subpaths = from.subpaths ?? element.subpaths;
@@ -372,7 +376,7 @@ export function removeSceneLayer(scene, layerId, disposition = null) {
   const members = scene.elements.filter(element => element.layerId === layerId);
   if (members.length > 0) {
     if (disposition === 'delete') {
-      removeEventTargets(scene, new Set(members.map(item => item.id)), objectAction);
+      removeEventTargets(scene, new Set(members.map(item => item.id)), objectAction, true);
       scene.elements = scene.elements.filter(element => element.layerId !== layerId);
       removeMissingMasks(scene);
     } else if (disposition && typeof disposition.moveToLayerId === 'string') {

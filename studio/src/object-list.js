@@ -34,7 +34,8 @@ export function renderObjects(panel, project, scene, selectedIds, select, locked
       const layer = findElementLayer(scene, element);
       const kind = document.createElement('span');
       kind.className = 'entry-kind';
-      kind.textContent = layer ? `${element.type} · ${layer.name}` : element.type;
+      const type = element.control ?? element.type;
+      kind.textContent = layer ? `${type} · ${layer.name}` : type;
       if (sources.has(element.id)) kind.textContent += ' · Mask';
       if (element.maskId) kind.textContent += ' · Clipped';
       button.append(label, kind);

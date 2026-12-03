@@ -164,10 +164,11 @@ export function createProjectSession({ getDocument, liveAssets, onState = () => 
 
   async function inlineAssets(assets) {
     return Promise.all(assets.map(async asset => {
-      if (asset.data !== undefined) return { id: asset.id, name: asset.name, kind: asset.kind, data: asset.data };
+      const linkage = asset.linkage !== undefined ? { linkage: asset.linkage } : {};
+      if (asset.data !== undefined) return { id: asset.id, name: asset.name, kind: asset.kind, data: asset.data, ...linkage };
       const response = await fetch(`${projectUrl(id)}/assets/${asset.hash}`);
       if (!response.ok) throw new Error(`Could not read ${asset.name} from the server`);
-      return { id: asset.id, name: asset.name, kind: asset.kind, data: await readDataUrl(await response.blob()) };
+      return { id: asset.id, name: asset.name, kind: asset.kind, data: await readDataUrl(await response.blob()), ...linkage };
     }));
   }
 

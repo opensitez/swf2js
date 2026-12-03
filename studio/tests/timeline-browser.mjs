@@ -1,9 +1,12 @@
+import { verifyControls } from './control-interactions.mjs';
 import { verifyTriggers } from './trigger-interactions.mjs';
 import { verifySceneTransitions } from './transition-interactions.mjs';
 import { verifyAccessibility } from './accessibility-interactions.mjs';
 import { verifyMedia } from './media-interactions.mjs';
 import { verifyFrameEvents } from './event-interactions.mjs';
 import { verifyMasks } from './mask-interactions.mjs';
+import { verifyScriptedControls } from './scripted-control-interactions.mjs';
+import { verifyScriptEditing } from './script-interactions.mjs';
 // Run with node studio/tests/timeline-browser.mjs. Set CHROME_BIN for a custom Chromium installation.
 import { verifyAppearance } from './appearance-interactions.mjs';
 import { verifyTheme } from './theme-interactions.mjs';
@@ -421,11 +424,14 @@ try {
   })()`);
   await key('a', 'KeyA', 65);
   assert.deepEqual(await js('window.receivedKeys'), [['keyDown', 65], ['keyUp', 65]]);
+  await verifyControls({ click, change, key, drag, js, exportProject });
   await verifyTriggers({ call, click, change, key, drag, js, exportProject });
   await verifyAppearance({ click, change, js, scrub, pixel, drag, exportProject });
   await verifyMasks({ click, change, js, scrub, pixel, drag, exportProject });
   await verifySceneTransitions({ call, js, click, change, drag, pixel, exportProject });
   await verifyFrameEvents({ click, change, js, scrub, pixel, exportProject });
+  await verifyScriptedControls({ js, click, change, key });
+  await verifyScriptEditing({ click, change, js, exportProject });
   const network = { latency: 0, downloadThroughput: -1, uploadThroughput: -1 };
   await call('Network.emulateNetworkConditions', { ...network, offline: true });
   try {

@@ -256,7 +256,7 @@ export function createTimeline({ timelineRuler: ruler, timelineLanes: lanes, pla
         overview.append(tick);
       }
     }
-    if (scene.events?.length) {
+    if (scene.events?.some(event => !event.source)) {
       const lane = document.createElement('div');
       lane.className = 'timeline-lane event-lane';
       const label = document.createElement('button');

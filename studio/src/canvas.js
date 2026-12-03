@@ -1,6 +1,7 @@
 // Load Swoof's public entry first so its cyclic modules initialize correctly.
 import '../swooflib/flash.js';
 import { Shape, Sprite } from '../swooflib/graphics.js';
+import { Control } from '../swooflib/controls.js';
 import { drawVectorGeometry, regularPolygonPoints } from './vector-geometry.js';
 import { bitmapLayout, decodedAsset } from './media-assets.js';
 import { gradientPlacement, gradientStops, hasVectorFill } from './vector-style.js';
@@ -245,6 +246,10 @@ function makeFilter(effect) {
 }
 
 function makeArtwork(element, pose, assets) {
+  if (element.type === 'control') {
+    const image = name => decodedAsset(assets.find(asset => asset.kind === 'image' && [asset.name, asset.id, asset.linkage].includes(name)));
+    return new Control(element.control, element.parameters, pose.width, pose.height, image);
+  }
   const isText = element.type === 'text';
   const artwork = isText || pose.text ? new Sprite() : new Shape();
   if (element.type === 'bitmap') {
@@ -252,13 +257,17 @@ function makeArtwork(element, pose, assets) {
     if (image) {
       const box = bitmapLayout(pose.width, pose.height, image.naturalWidth, image.naturalHeight, element.fit, element.cropX, element.cropY, element.crop);
       const matrix = new Matrix(box.scaleX, 0, 0, box.scaleY, box.x, box.y);
-      artwork.graphics.beginBitmapFill(image, matrix, false, true);
+      artwork.graphics.beginBitmapFill(image, matrix, false, element.smoothed ?? true);
       artwork.graphics.drawRect(-box.width / 2, -box.height / 2, box.width, box.height);
       artwork.graphics.endFill();
     }
   } else if (!isText) {
     const filled = hasVectorFill(element);
-    if (filled) beginVectorFill(artwork.graphics, pose);
+    if (element.bitmapFill) {
+      const image = decodedAsset(assets.find(item => item.id === element.assetId));
+      const { matrix: m, repeat, smoothed } = element.bitmapFill;
+      if (image) artwork.graphics.beginBitmapFill(image, new Matrix(m.a, m.b, m.c, m.d, m.tx, m.ty), repeat, smoothed);
+    } else if (filled) beginVectorFill(artwork.graphics, pose);
     if (pose.strokeWidth > 0) artwork.graphics.lineStyle(pose.strokeWidth, parseHexColor(pose.stroke));
     drawVectorGeometry(artwork.graphics, element, pose);
     if (filled) artwork.graphics.endFill();
@@ -341,7 +350,7 @@ export function createCanvasRenderer(canvas, surface) {
     ctx.fillStyle = background;
     ctx.fillRect(0, 0, width, height);
 
-    preview.begin(stage);
+    preview.begin(stage, assets);
     frame = buildDisplayFrame({ scene, symbols, playhead, ctx, preview, makeArtwork: (element, pose) => makeArtwork(element, pose, assets), makeButton, clocks,
       inPreview, previewHiddenIds, editingTextElementId, pressedButtonId, hoveredButtonId, selectedId: selection?.id });
     preview.finish(inPreview);

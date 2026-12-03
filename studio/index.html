@@ -58,22 +58,6 @@
             </button>
           </div>
           <div class="tool-group" role="group" aria-label="Drawing tools">
-            <button type="button" class="tool-mode" data-tool="rectangle" aria-label="Rectangle (M)" aria-pressed="false" aria-keyshortcuts="M" title="Draw a rectangle (M)">
-              <span class="rail-glyph glyph-rectangle" aria-hidden="true"></span>
-              <span>Rectangle</span>
-            </button>
-            <button type="button" class="tool-mode" data-tool="ellipse" aria-label="Ellipse (O)" aria-pressed="false" aria-keyshortcuts="O" title="Draw an ellipse (O)">
-              <span class="rail-glyph glyph-ellipse" aria-hidden="true"></span>
-              <span>Ellipse</span>
-            </button>
-            <button type="button" class="tool-mode" data-tool="polygon" aria-label="Polygon (G)" aria-pressed="false" aria-keyshortcuts="G" title="Place polygon points (G)">
-              <span class="rail-glyph glyph-polygon" aria-hidden="true"></span>
-              <span>Polygon</span>
-            </button>
-            <button type="button" class="tool-mode" data-tool="line" aria-label="Line (L)" aria-pressed="false" aria-keyshortcuts="L" title="Draw a line (L)">
-              <span class="rail-glyph glyph-line" aria-hidden="true"></span>
-              <span>Line</span>
-            </button>
             <button type="button" class="tool-mode" data-tool="pen" aria-label="Pen (P)" aria-pressed="false" aria-keyshortcuts="P" title="Draw or edit a Bézier path (P)">
               <span class="rail-glyph glyph-pen" aria-hidden="true"></span>
               <span>Pen</span>
@@ -83,18 +67,29 @@
               <span>Text</span>
             </button>
           </div>
-          <details class="more-tools">
-            <summary class="tool-mode" aria-label="More shape tools" title="More shape tools">
-              <span class="rail-glyph glyph-more" aria-hidden="true">•••</span>
-              <span>More</span>
+          <details class="more-tools control-tools">
+            <summary class="tool-mode" aria-label="Input controls" title="Place a Flash control">
+              <span class="rail-glyph glyph-controls" aria-hidden="true">☑</span>
+              <span>Inputs</span>
             </summary>
-            <div class="more-tools-menu" role="group" aria-label="More shape tools">
+            <div class="more-tools-menu control-tools-menu" role="group" aria-label="Input controls"></div>
+          </details>
+          <details class="more-tools shape-tools">
+            <summary class="tool-mode" aria-label="Shapes" title="Draw a shape">
+              <span class="rail-glyph glyph-polygon" aria-hidden="true"></span>
+              <span>Shapes</span>
+            </summary>
+            <div class="more-tools-menu" role="group" aria-label="Shapes">
+              <button type="button" data-tool="rectangle" aria-keyshortcuts="M" title="Draw a rectangle (M)">Rectangle</button>
               <button type="button" data-tool="roundedRectangle">Rounded rectangle</button>
+              <button type="button" data-tool="ellipse" aria-keyshortcuts="O" title="Draw an ellipse (O)">Ellipse</button>
+              <button type="button" data-tool="polygon" aria-keyshortcuts="G" title="Place polygon points (G)">Polygon</button>
               <button type="button" data-tool="triangle">Triangle</button>
               <button type="button" data-tool="diamond">Diamond</button>
               <button type="button" data-tool="pentagon">Pentagon</button>
               <button type="button" data-tool="hexagon">Hexagon</button>
               <button type="button" data-tool="star">Star</button>
+              <button type="button" data-tool="line" aria-keyshortcuts="L" title="Draw a line (L)">Line</button>
               <button type="button" data-tool="curve">Curve</button>
             </div>
           </details>
@@ -346,6 +341,10 @@
               </label>
             </div>
             <div id="component-settings" class="component-settings" hidden></div>
+            <div id="authored-control-settings" hidden>
+              <label class="field-label">Bound variable<input id="control-variable" class="text-input" type="text"></label>
+              <button id="control-actions" class="small-button" type="button">Control actions…</button>
+            </div>
             <label id="bitmap-settings" class="field-label" hidden>Image fit
               <select class="text-input" id="bitmap-fit">
                 <option value="contain">Fit inside</option>
@@ -659,11 +658,26 @@
         </label>
         <ol id="event-actions"></ol>
         <p id="event-empty" class="project-io-description">No actions for this event.</p>
-        <button type="button" id="event-add" class="small-button">Add action</button>
+        <div class="object-arrange">
+          <button type="button" id="event-add" class="small-button">Add action</button>
+          <button type="button" id="event-add-script" class="small-button">Add script</button>
+        </div>
         <p class="project-io-error" role="alert"></p>
         <div class="project-io-actions">
           <button type="button" id="event-cancel" class="small-button">Cancel</button>
           <button type="submit" id="event-save" class="play-button">Save actions</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="script-editor" class="project-io-dialog" aria-labelledby="script-editor-title">
+      <form class="project-io-card script-editor-card" novalidate>
+        <div class="project-io-header"><h2 id="script-editor-title">Script</h2></div>
+        <p id="script-editor-note" class="project-io-description"></p>
+        <textarea id="script-code" class="text-input script-code" spellcheck="false" autocomplete="off" aria-label="ActionScript" aria-describedby="script-check"></textarea>
+        <p id="script-check" class="script-check" role="status"></p>
+        <div class="project-io-actions">
+          <button type="button" id="script-cancel" class="small-button">Cancel</button>
+          <button type="submit" id="script-done" class="play-button">Done</button>
         </div>
       </form>
     </dialog>
@@ -699,6 +713,7 @@
           <button id="project-io-cancel" class="tool-button" type="button">Cancel</button>
           <button id="project-io-copy" class="tool-button" type="button" hidden>Copy JSON</button>
           <button id="download-project" type="button">Download JSON</button>
+          <button id="download-swf" class="tool-button" type="button" title="Export as a Flash movie (SWF), with its scripts" hidden>Download SWF</button>
           <button id="project-io-submit" class="play-button" type="submit" hidden>Load animation</button>
         </div>
       </form>

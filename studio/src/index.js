@@ -1,3 +1,5 @@
+import { controlDefinitions, CONTROL_KINDS, defaultControlParameters } from '../../swooflib/control-definitions.js';
+import { readControl } from './authored-controls.js';
 import { bindPreviewInteractions } from './preview-interactions.js';
 import { bindingKeys, isKeyTrigger } from './interaction-triggers.js';
 import { createSceneTransition, createTransitionInspector } from './scene-transition.js';
@@ -9,6 +11,7 @@ import { createProjectsUi } from './projects-dialog.js';
 import { createPreviewAudio } from './preview-audio.js';
 import { decodeAsset } from './media-assets.js';
 import { createEventEditor } from './event-editor.js';
+import { createScriptEditor } from './script-editor.js';
 import { createEventDispatcher, objectAction } from './frame-events.js';
 import { maskCandidates } from './masks.js';
 import { createAppearanceInspector } from './appearance-inspector.js';
@@ -55,6 +58,14 @@ import {
   moveElementToLayer,
 } from './model.js';
 
+const controlMenu = document.querySelector('.control-tools-menu');
+for (const kind of CONTROL_KINDS) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.dataset.tool = kind;
+  button.textContent = controlDefinitions[kind].label;
+  controlMenu.append(button);
+}
 const history = createHistory();
 const DEFAULT_DURATION = 120;
 const project = {
@@ -142,7 +153,6 @@ const elements = {
   closePath: document.querySelector('#close-path'),
   finishPath: document.querySelector('#finish-path'),
   editText: document.querySelector('#edit-text'),
-  moreTools: document.querySelector('.more-tools'),
   textEditLayer: document.querySelector('#text-edit-layer'),
   textEditInput: document.querySelector('#text-edit-input'),
   textEditDone: document.querySelector('#text-edit-done'),
@@ -229,7 +239,7 @@ function isInteractivePreview() {
 }
 
 function hasProjectId(id) {
-  return project.assets.some(asset => asset.id === id) || [...project.scenes, ...project.symbols].some(
+  return project.assets.some(asset => asset.id === id) || project.scripts?.some(script => script.id === id) || [...project.scenes, ...project.symbols].some(
     scene =>
       scene.id === id || scene.audioClips?.some(clip => clip.id === id) ||
       scene.layers?.some(layer => layer.id === id) ||
@@ -348,7 +358,7 @@ function showStatus(message, isError = false) {
   }, 2200);
 }
 
-const openEventEditor = createEventEditor({ project, commit: () => renderAll() });
+const openEventEditor = createEventEditor({ project, commit: () => renderAll(), editScript: createScriptEditor({ project }), makeId });
 
 const previewAudio = createPreviewAudio(message => showStatus(message, true));
 const projectSession = createProjectSession({
@@ -497,6 +507,7 @@ function clearPreviewState() {
 // §3). The server builds a movie from the project as it is now, unsaved edits included.
 let swfPlayer = null;
 let previewRequest = 0;
+let previewKeepAlive;
 function usesSwfPlayer() {
   return hasScripts(project);
 }
@@ -535,7 +546,9 @@ async function showSwfPlayer() {
     swfPlayer.className = 'swf-player';
     swfPlayer.title = 'Movie preview with ActionScript';
     swfPlayer.setAttribute('allow', 'autoplay');
-    swfPlayer.addEventListener('load', () => swfPlayer.contentWindow?.focus());
+    swfPlayer.addEventListener('load', () => {
+      if (!swfPlayer.hidden) swfPlayer.contentWindow?.focus();
+    });
     document.querySelector('.stage-workarea').append(swfPlayer);
   }
   swfPlayer.hidden = false;
@@ -543,11 +556,14 @@ async function showSwfPlayer() {
   swfPlayer.addEventListener('load', stopBusy, { once: true });
   setTimeout(stopBusy, 20000);
   swfPlayer.src = url;
+  clearInterval(previewKeepAlive);
+  previewKeepAlive = setInterval(() => fetch(url, { method: 'HEAD' }).catch(() => {}), 5 * 60 * 1000);
   // Parts of the project that do not run in this preview (swipes, nested masks, …).
   showStatus(notes.length ? `Previewing with ActionScript. Not in this preview: ${notes.join('; ')}.` : 'Previewing with ActionScript.');
   return true;
 }
 function hideSwfPlayer() {
+  clearInterval(previewKeepAlive);
   previewRequest++;
   if (!swfPlayer || swfPlayer.hidden) return;
   swfPlayer.hidden = true;
@@ -739,6 +755,15 @@ function createShape(type, geometry = {}) {
     buttonAction: null,
     keyframes: [],
   };
+  if (type === 'control') {
+    element.control = geometry.control;
+    element.parameters = defaultControlParameters(element.control);
+    const prefix = element.control[0].toLowerCase() + element.control.slice(1);
+    let index = 1;
+    while (scene.elements.some(item => item.name === prefix + index)) index++;
+    element.name = prefix + index;
+    if (element.control === 'RadioButton') element.parameters.data = element.name;
+  }
   if (type === 'bitmap') {
     element.assetId = geometry.asset.id;
     element.fit = 'contain';
@@ -1423,8 +1448,13 @@ function renderButtonInspector(element, scene, locked) {
 
 const renderComponent = createComponentInspector(document.querySelector('#component-settings'), (name, value) => {
   const element = selectedElement();
-  if (!element?.component || isInteractivePreview() || isElementLocked(activeScene(), element)) return;
-  element.component.parameters[name] = value;
+  if (!element || isInteractivePreview() || isElementLocked(activeScene(), element)) return;
+  if (element.type === 'control') {
+    try {
+      element.parameters = readControl({ ...element, parameters: { ...element.parameters, [name]: value } }, element.name).parameters;
+    } catch (error) { showStatus(error.message, true); }
+  } else if (element.component) element.component.parameters[name] = value;
+  else return;
   renderAll();
 });
 const renderAppearance = createAppearanceInspector(elements.vectorStyleFields, (property, raw) => {
@@ -1488,7 +1518,7 @@ function renderInspector() {
 
   if (!element) return;
   const pose = poseAt(element, playhead);
-  elements.elementType.textContent = element.type;
+  elements.elementType.textContent = element.type === 'control' ? controlDefinitions[element.control].label : element.type;
   elements.elementLayer.replaceChildren();
   [...orderedSceneLayers(scene)].reverse().forEach(layer => {
     const option = document.createElement('option');
@@ -1523,8 +1553,15 @@ function renderInspector() {
     elements.instanceFirst.placeholder = String(definition.startFrame);
     elements.instanceFirst.max = String(definition.durationFrames);
   }
-  renderComponent(element.type === 'symbol' ? element : null,
-    element.type === 'symbol' ? project.symbols.find(item => item.id === element.symbolId) : null, { locked: elementLocked });
+  const isControl = element.type === 'control';
+  document.querySelector('#authored-control-settings').hidden = !isControl;
+  if (isControl) {
+    document.querySelector('#control-variable').value = element.variable ?? '';
+    document.querySelector('#control-actions').disabled = formLocked || !controlDefinitions[element.control].events.length;
+  }
+  elements.buttonActionFields.closest('details').hidden = isControl;
+  renderComponent(element,
+    element.type === 'symbol' ? project.symbols.find(item => item.id === element.symbolId) : null, { locked: formLocked });
   const bitmap = element.type === 'bitmap';
   document.querySelector('#bitmap-settings').hidden = !bitmap;
   document.querySelector('#bitmap-crop').hidden = !bitmap || element.fit !== 'cover';
@@ -1533,7 +1570,7 @@ function renderInspector() {
     document.querySelector('#bitmap-crop-x').value = element.cropX ?? 50;
     document.querySelector('#bitmap-crop-y').value = element.cropY ?? 50;
   }
-  elements.vectorStyleFields.hidden = bitmap || isText || element.type === 'symbol';
+  elements.vectorStyleFields.hidden = isControl || bitmap || isText || element.type === 'symbol';
   if (!elements.vectorStyleFields.hidden) renderAppearance(element, pose);
   elements.textStyleFields.hidden = element.type === 'symbol' || !isText && !element.buttonAction && !pose.text;
   elements.inputText.closest('label').hidden = !isText;
@@ -1617,7 +1654,9 @@ function renderControls() {
 }
 
 function showToolHint(tool) {
-  if (tool === 'pen') {
+  if (Object.hasOwn(controlDefinitions, tool)) {
+    showStatus(`Click to place a ${controlDefinitions[tool].label.toLowerCase()}, or drag to set its size.`);
+  } else if (tool === 'pen') {
     showStatus(selectedElement()?.type === 'path'
       ? 'Drag anchors or handles to edit this path; click empty stage to draw another.'
       : 'Click to add anchors, drag anchors for curves, then close or finish the path.');
@@ -1884,6 +1923,13 @@ function commitDrawnObject(type, start, end, constrain) {
   const dx = end.x - start.x;
   const dy = end.y - start.y;
   const dragged = Math.hypot(dx, dy) > 4 * stageUnitsPerCssPixel(elements.canvas);
+  if (Object.hasOwn(controlDefinitions, type)) {
+    const { width, height } = controlDefinitions[type];
+    createShape('control', { control: type, x: dragged ? (start.x + end.x) / 2 : start.x,
+      y: dragged ? (start.y + end.y) / 2 : start.y, width: dragged ? Math.max(8, Math.abs(dx)) : width,
+      height: dragged ? Math.max(8, Math.abs(dy)) : height });
+    return;
+  }
   if (type === 'text') {
     const width = dragged ? Math.max(80, Math.abs(dx)) : 280;
     const height = dragged ? Math.max(36, Math.abs(dy)) : 72;
@@ -2088,7 +2134,7 @@ elements.stageMat.addEventListener('pointerdown', event => {
     }
   }
 
-  if (['rectangle', 'roundedRectangle', 'ellipse', 'circle', 'triangle', 'diamond', 'pentagon', 'hexagon', 'star', 'line', 'curve', 'text'].includes(activeTool)) {
+  if (Object.hasOwn(controlDefinitions, activeTool) || ['rectangle', 'roundedRectangle', 'ellipse', 'circle', 'triangle', 'diamond', 'pentagon', 'hexagon', 'star', 'line', 'curve', 'text'].includes(activeTool)) {
     dragState = { mode: 'draw', type: activeTool, start: point, current: point };
     elements.canvas.setPointerCapture(event.pointerId);
     renderCanvas();
@@ -2282,6 +2328,45 @@ function closeProjectIoDialog() {
   elements.projectIoError.textContent = '';
 }
 
+// SWF export (studiospec/file-support.md §7): the server writes the project as Preview builds
+// it, unsaved edits included, and returns the file with its conversion report.
+async function downloadSwf() {
+  const button = document.querySelector('#download-swf');
+  if (button.disabled) return;
+  button.disabled = true;
+  const stop = startBusy('Exporting SWF…');
+  try {
+    const name = projectSession.name || 'movie';
+    const response = await fetch('/api/export/swf', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ project: JSON.parse(serializeProject(project)), projectId: projectSession.served ? projectSession.id : null, name }),
+    });
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(body.error?.message ?? body.message ?? `The server answered ${response.status}`);
+    const bytes = Uint8Array.from(atob(body.swf), char => char.charCodeAt(0));
+    const url = URL.createObjectURL(new Blob([bytes], { type: 'application/x-shockwave-flash' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = body.name;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    showStatus(`Exported ${body.name} (SWF ${body.version})`);
+    if (body.report?.entries?.length) {
+      elements.projectIoDialog.close();
+      projectsUi.showReport(body.report);
+    }
+  } catch (error) {
+    elements.projectIoError.textContent = `Could not export the SWF: ${error.message}`;
+    elements.projectIoError.hidden = false;
+  } finally {
+    stop();
+    button.disabled = false;
+  }
+}
+document.querySelector('#download-swf').addEventListener('click', downloadSwf);
+
 function openProjectIoDialog(mode) {
   if (sceneTransition.active) leavePreview();
   mediaImportVersion++;
@@ -2321,6 +2406,7 @@ function openProjectIoDialog(mode) {
     });
   }
   elements.projectIoCopy.hidden = !isExport;
+  document.querySelector('#download-swf').hidden = !isExport;
   elements.projectIoSubmit.hidden = isExport || isExamples;
   elements.projectIoCancel.hidden = isExport || isExamples;
   elements.projectIoDialog.showModal();
@@ -2371,6 +2457,9 @@ async function importProjectFromDialog(name) {
 
 /** Replace the open document with a validated project whose media is already decoded. */
 function applyProjectDocument(imported) {
+    clearPreviewState();
+    playing = false;
+    schedulePlayback();
     project.assets = imported.assets ?? [];
     project.stage = imported.stage;
     project.scenes = imported.scenes;
@@ -2378,13 +2467,6 @@ function applyProjectDocument(imported) {
     project.scripts = imported.scripts ?? [];
     returnViews = [];
     idSequence = nextIdSequenceForProject(project);
-    previewOrigin = null;
-    eventDispatcher.reset();
-    previewMode = false;
-    hoveredButtonId = null;
-    pressedButtonId = null;
-    previewHiddenIds.clear();
-    symbolClocks.clear();
     selectedSceneId = project.scenes[0].id;
     selectedLayerId = orderedSceneLayers(project.scenes[0]).at(-1)?.id ?? null;
     pendingLayerDeleteId = null;
@@ -2634,11 +2716,33 @@ elements.toolButtons.forEach(button => {
       finishPendingPath(pendingPath.kind === 'polygon');
     }
     activeTool = nextTool;
-    if (elements.moreTools.contains(document.activeElement)) elements.moreTools.querySelector('summary').focus();
-    elements.moreTools.open = false;
+    const menu = button.closest('.more-tools');
+    if (menu) { menu.querySelector('summary').focus(); menu.open = false; }
     showToolHint(activeTool);
     renderAll();
   });
+});
+
+document.querySelector('#control-actions').addEventListener('click', () => {
+  const source = selectedElement();
+  if (source?.type === 'control') openEventEditor(activeScene(), playhead, null, source);
+});
+document.querySelector('#control-variable').addEventListener('change', event => {
+  const source = selectedElement();
+  if (source?.type !== 'control' || isInteractivePreview() || isElementLocked(activeScene(), source)) return;
+  const variable = event.target.value.trim();
+  if (variable) source.variable = variable;
+  else delete source.variable;
+  renderAll();
+});
+document.querySelector('#preview-surface').addEventListener('swoof:control', event => {
+  if (!isInteractivePreview() || sceneTransition.active) return;
+  const { entry, type } = event.detail;
+  const handler = entry.timeline.events?.find(item => item.source === entry.element.id && item.trigger === type);
+  if (!handler) return;
+  for (const action of handler.actions) executeFrameAction(action, entry);
+  renderAll();
+  dispatchFrameEvents();
 });
 
 elements.instanceSettings.addEventListener('change', event => {

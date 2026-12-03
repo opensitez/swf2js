@@ -1,6 +1,7 @@
 // Preview builds a swf2js movie from the Studio project itself (studiospec/actionscript.md §3).
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { inspect } from 'node:util';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -8,7 +9,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parse } from '../swf2js/parser/swf-parser.js';
-import { decode } from '../swf2js/decoder/tag-decoder.js';
+import { encodeSoundStreamSegments } from '../swf2js/emitter/asset-encoder.js';
+import { decode, decodeTag } from '../swf2js/decoder/tag-decoder.js';
 import { buildDisplayList } from '../swf2js/transpiler/timeline/display-list.js';
 import { DiagnosticsCollector } from '../swf2js/util/diagnostics.js';
 import { isEncodablePath } from '../swooflib/path-stream.js';
@@ -188,8 +190,74 @@ describe('Flash games keep their events', { skip: !existsSync(archive) && 'archi
     assert.equal(events(movie.displayList, movie.tags).clipEvents, 1);
     const places = [movie.displayList.frames, ...Object.values(movie.displayList.characters).filter(c => c.type === 'sprite').map(c => c.frames)]
       .flatMap(frames => frames.flatMap(frame => frame.places));
-    assert.ok(places.some(place => place.clipDepth));
+    // Pac-Man's mouth is a mask swapped every frame at the same depth: every swap is still a
+    // mask, as in the SWF (one placement per mask shape there and here).
+    const diagnostics = new DiagnosticsCollector();
+    const { tags, symbolTable } = decode((await parse(new Uint8Array(await readFile(path.join(archive, 'Pacman.swf'))), diagnostics)).doc, diagnostics);
+    const original = buildDisplayList(tags, symbolTable, diagnostics, { swfVersion: 6 });
+    const masks = list => [list.frames, ...Object.values(list.characters).filter(c => c.type === 'sprite').map(c => c.frames)]
+      .flatMap(frames => frames.flatMap(frame => frame.places)).filter(place => place.clipDepth).map(place => place.clipDepth).sort();
+    assert.deepEqual(masks(movie.displayList), masks(original));
     assert.ok(places.some(place => place.colorTransform?.rAdd === 255 && place.colorTransform.rMult === 0));
+  });
+
+  it('Minecraft TD keeps the menu footer crop, placement filters and blend modes after saving', async () => {
+    const file = path.join(archive, 'Minecraft TD.swf');
+    const project = parseProjectJson(serializeProject(await importFile(file)));
+    const { tags, symbolTable, version } = await sourceTags(file);
+    const source = buildDisplayList(tags, symbolTable, new DiagnosticsCollector(), { swfVersion: version });
+    const root = project.scenes[0];
+    const footer = root.elements.find(element => element.name === 'Image 560');
+    assert.deepEqual(footer.crop, { x: 0, y: 419, width: 640, height: 61 });
+    const movie = await buildProjectMovie(project, { readAsset: async asset => ({ bytes: Buffer.alloc(8), mimeType: asset.type, ext: 'bin' }) });
+    const effects = display => [display, ...Object.values(display.characters)].flatMap(timeline =>
+      (timeline.frames ?? []).flatMap(frame => frame.places.filter(place => place.filters?.length || place.blendMode > 1)
+        .map(place => inspect([place.depth, place.filters ?? [], place.blendMode ?? 1], { sorted: true, depth: null }))))
+      .sort();
+    assert.deepEqual(effects(movie.displayList), effects(source));
+    assert.ok(effects(source).length > 300);
+  });
+
+  it('Age of War attaches its MP3 stream to the owning sprite and retains the sample seek map', async () => {
+    const file = path.join(archive, 'Age of War.swf');
+    const { tags } = await sourceTags(file);
+    const original = tags.filter(tag => tag.type === 'Sprite').flatMap(sprite =>
+      encodeSoundStreamSegments(sprite.tags.map(tag => decodeTag(tag, null, new DiagnosticsCollector())))
+        .map(segment => segment.encoded?.streamSync).filter(Boolean));
+    assert.equal(original.length, 1);
+    const project = parseProjectJson(serializeProject(await importFile(file)));
+    const movie = await buildProjectMovie(project, { readAsset: async asset => ({ bytes: Buffer.alloc(8), mimeType: asset.type, ext: 'bin' }) });
+    const streams = movie.assetManifest.filter(asset => asset.stream);
+    assert.equal(streams.length, 1);
+    const [stream] = streams;
+    assert.ok(movie.displayList.characters[stream.spriteStream].hasStream);
+    assert.deepEqual(stream.streamSync, original[0]);
+    assert.equal(stream.streamSync.seekMap.length, 51);
+  });
+
+  it('Pacman keeps its sounds: clips in symbols, linkage names, and Preview plays both', async () => {
+    const stored = new Map();
+    const keep = async (data, info) => { const entry = await storeMedia(data, info); stored.set(entry.hash, data); return entry; };
+    const { project: raw, report } = await convertSwf(new Uint8Array(await readFile(path.join(archive, 'Pacman.swf'))), { name: 'game', storeMedia: keep, idPrefix: 't' });
+    // Flash writes an empty stream header into most sprites: nothing to convert or report.
+    assert.ok(!report.entries.some(entry => /Streaming sound/.test(entry.feature)));
+    const project = parseProjectJson(JSON.stringify(raw));
+    assert.equal(project.assets.filter(asset => asset.kind === 'audio').length, 13);
+    const linkage = project.assets.filter(asset => asset.linkage).map(asset => asset.linkage).sort();
+    assert.deepEqual(linkage, ['BG1', 'BG2', 'BG3', 'BGEyes', 'BGGhost', 'ExLife', 'NewLev']);
+    assert.ok(project.symbols.filter(symbol => symbol.audioClips?.length).length >= 1);
+
+    const readAsset = async asset => ({ bytes: stored.get(asset.hash), ext: asset.name.split('.').pop() || 'mp3', mimeType: asset.type });
+    const movie = await buildProjectMovie(project, { readAsset });
+    const audio = movie.assetManifest.filter(entry => entry.type === 'audio');
+    assert.equal(audio.length, 13);
+    assert.ok(audio.every(entry => entry.sampleRate > 0 && entry.sampleCount > 0 && movie.files.some(file => entry.path === `assets/${file.name}`)));
+    const exported = movie.tags.filter(tag => tag.type === 'ExportAssets').flatMap(tag => tag.assets);
+    for (const name of linkage) assert.ok(audio.some(entry => exported.some(asset => asset.id === entry.id && asset.name === name)), name);
+    // A symbol's clips start (and stop) their sound on that symbol's own frames.
+    const symbolCues = Object.values(movie.displayList.characters).filter(c => c.type === 'sprite')
+      .flatMap(sprite => sprite.frames.flatMap(frame => frame.sounds ?? []));
+    assert.ok(symbolCues.some(cue => audio.some(entry => entry.id === cue.soundId) && cue.soundInfo.loopCount >= 1));
   });
 
   it('Motherload keeps clips scaled to almost nothing visible to its scripts', async () => {
@@ -304,6 +372,35 @@ describe('preview route', () => {
     assert.equal(page.status, 200);
     assert.match(await page.text(), /<canvas|bundle\.js/);
     assert.equal((await fetch(`${base}/api/preview/abcdef/`)).status, 404);
+  });
+
+  it('keeps a preview audio URL readable after a server restart, including byte ranges', async () => {
+    const project = JSON.parse(serializeProject(await importDemo('neon-grid')));
+    const data = Buffer.from('ID3 audio transport test');
+    project.assets = [{ id: 'tone', kind: 'audio', name: 'tone.mp3', data: 'data:audio/mpeg;base64,' + data.toString('base64') }];
+    project.scenes[0].audioClips = [{ id: 'cue', assetId: 'tone', start: 1, end: 1 }];
+    const options = { method: 'POST', body: JSON.stringify({ project }), headers: { 'Content-Type': 'application/json' } };
+    const built = await fetch(base + '/api/preview', options);
+    assert.equal(built.status, 201);
+    const { url } = await built.json();
+    const runtime = await buildProjectMovie(parseProjectJson(JSON.stringify(project)), {
+      readAsset: async () => ({ bytes: data, mimeType: 'audio/mpeg', ext: 'mp3' }),
+    });
+    const soundUrl = url + runtime.assetManifest.find(asset => asset.type === 'audio').path;
+    const getAudio = host => fetch(host + soundUrl, { headers: { Range: 'bytes=1-3' } });
+    assert.equal((await getAudio(base)).status, 206);
+    const restarted = createStudioServer({ projectsDir: dir });
+    restarted.listen(0, '127.0.0.1');
+    await once(restarted, 'listening');
+    try {
+      const response = await getAudio(`http://127.0.0.1:${restarted.address().port}`);
+      assert.equal(response.status, 206);
+      assert.equal(response.headers.get('content-type'), 'audio/mpeg');
+      assert.equal(response.headers.get('content-range'), `bytes 1-3/${data.length}`);
+      assert.deepEqual(Buffer.from(await response.arrayBuffer()), data.subarray(1, 4));
+    } finally {
+      restarted.close();
+    }
   });
 
   it('rejects an invalid project', async () => {

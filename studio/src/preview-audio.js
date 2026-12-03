@@ -1,3 +1,4 @@
+import { resolveStreamAudioTime } from '../swooflib/stream-time.js';
 import { decodedAsset } from './media-assets.js';
 
 // Voices exist only during preview playback. The evaluated frame is the source of time.
@@ -28,7 +29,10 @@ export function createPreviewAudio(report) {
         const asset = assets.find(item => item.id === clip.assetId);
         const buffer = decodedAsset(asset);
         if (!buffer) continue;
-        const elapsed = (entry.frame - clip.start) / fps;
+        const elapsed = clip.streamSync
+          ? resolveStreamAudioTime(clip.streamSync, entry.frame - clip.start, fps)
+          : (entry.frame - clip.start) / fps;
+        if (elapsed == null) continue;
         if (!clip.loop && elapsed >= buffer.duration) continue;
         const key = JSON.stringify([entry.timeline.id, entry.scope, clip.id]);
         active.add(key);

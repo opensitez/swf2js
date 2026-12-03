@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, readFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 
 // Use hit-tested browser clicks here. Hidden controls in closed docks or
@@ -199,6 +199,16 @@ export async function verifyWorkspace({ call, js, click, change, key, drag, expo
     }
   }
   assert.equal(downloaded, exported);
+  // The same dialog exports the project as a SWF, built on the server.
+  await clickVisible('#download-swf');
+  let swf;
+  for (let attempt = 0; attempt < 200 && !swf; attempt++) {
+    const name = (await readdir(folder)).find(entry => entry.endsWith('.swf'));
+    if (name) swf = await readFile(path.join(folder, name)).catch(() => null);
+    if (!swf?.length) { swf = null; await new Promise(resolve => setTimeout(resolve, 30)); }
+  }
+  assert.equal(swf.subarray(0, 3).toString(), 'CWS');
+  assert.match(await js("document.querySelector('#status-message').textContent"), /Exported .*\.swf \(SWF 8\)/);
   await clickVisible('#project-io-close');
   await clickVisible('#import-project');
   const { root } = await call('DOM.getDocument');

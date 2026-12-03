@@ -308,5 +308,6 @@ export function createProjectsUi({ session, app }) {
       reports = [];
       renderReportButton();
     },
+    showReport,
   };
 }

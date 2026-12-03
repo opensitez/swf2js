@@ -1,5 +1,7 @@
 import { evaluateArithmetic } from './arithmetic.js';
 import { matrixComponents } from './model.js';
+import { assetSource } from './media-assets.js';
+import { Control } from '../swooflib/controls.js';
 
 // Keep native text controls alive across frames so focus, selection and IME
 // composition survive playback. Canvas strips above them preserve layer order.
@@ -8,6 +10,9 @@ export function createPreviewSurface(surface) {
   const values = new Map();
   const used = new Set();
   const calculated = new Set();
+  const widgets = new Map();
+  const variables = new Map();
+  let assets = [];
   const svgNS = 'http://www.w3.org/2000/svg';
   const clipLibrary = document.createElementNS(svgNS, 'svg');
   clipLibrary.setAttribute('width', '0');
@@ -25,7 +30,8 @@ export function createPreviewSurface(surface) {
   new ResizeObserver(fit).observe(surface.parentElement);
   document.addEventListener('swoof:stage-fit', fit);
 
-  function begin(stage) {
+  function begin(stage, projectAssets = []) {
+    assets = projectAssets;
     used.clear();
     clipLibrary.replaceChildren();
     if (stage.width !== stageWidth || stage.height !== stageHeight) {
@@ -108,6 +114,62 @@ export function createPreviewSurface(surface) {
     place(node, entry.pose, entry.clips);
   }
 
+  function control(entry, exposure) {
+    const { id, element, timeline, scope, pose, clips } = entry;
+    const key = 'control:' + JSON.stringify([timeline.id, id, exposure]);
+    const groupScope = JSON.stringify([timeline.id, scope]);
+    const binding = element.variable ? JSON.stringify([groupScope, element.variable]) : null;
+    const host = use(key, 'div');
+    let record = widgets.get(key);
+    if (!record) {
+      host.style.position = 'absolute';
+      host.dataset.controlInstance = id;
+      // Native controls own their typing and pointer gestures, including Space/Enter.
+      for (const type of ['pointerdown','pointermove','pointerup','click','keydown','keyup']) {
+        host.addEventListener(type, event => {
+          if (event.key !== 'Escape') event.stopPropagation();
+        });
+      }
+      const control = new Control(element.control, element.parameters, pose.width, pose.height);
+      record = { entry, groupScope, binding, control };
+      widgets.set(key, record);
+      record.widget = control.createWidget({
+        name: element.name, groupScope,
+        resolveContent(name) {
+          const asset = assets.find(item => item.kind === 'image' && [item.name,item.id,item.linkage].includes(name));
+          return asset && assetSource(asset);
+        },
+        onEvent(type, properties) {
+          if (widgets.get(key) !== record) return;
+          if (binding) {
+            const value = record.widget.getValue();
+            variables.set(binding, value);
+            for (const other of widgets.values()) {
+              if (other !== record && other.binding === binding) other.control.setValue(value);
+            }
+          }
+          if (element.control === 'ScrollBar' && type === 'scroll') {
+            const target = [...widgets.values()].find(other => other.groupScope === groupScope && other.entry.element.name === properties.scrollTargetName);
+            const area = target?.widget.node.querySelector('textarea,[aria-multiline="true"],[data-scroll-content]');
+            if (area) area[properties.horizontal ? 'scrollLeft' : 'scrollTop'] = properties.scrollPosition;
+          }
+          if (element.control === 'Loader' && type === 'complete') {
+            for (const other of widgets.values()) {
+              if (other.groupScope === groupScope && other.entry.element.control === 'ProgressBar' &&
+                  other.entry.element.parameters.source === element.name) other.control.setValue(properties.percentLoaded);
+            }
+          }
+          host.dispatchEvent(new CustomEvent('swoof:control', { bubbles: true, detail: { entry: record.entry, type, properties } }));
+        },
+      });
+      host.append(record.widget.node);
+      if (binding && variables.has(binding)) record.control.setValue(variables.get(binding));
+      else if (binding && record.widget.getValue() !== undefined) variables.set(binding, record.widget.getValue());
+    }
+    record.entry = entry;
+    place(host, pose, clips);
+  }
+
   function editInput(action, defaultText) {
     const id = action.target;
     const field = nodes.get(`field:${id}`);
@@ -157,17 +219,30 @@ export function createPreviewSurface(surface) {
   function finish(inPreview) {
     for (const [key, node] of nodes) {
       if (!used.has(key)) {
-        const wasFocused = document.activeElement === node;
+        const wasFocused = node.contains(document.activeElement);
         node.remove();
         if (inPreview && wasFocused) surface.parentElement.querySelector('#stage').focus({ preventScroll: true });
         nodes.delete(key);
+        widgets.delete(key);
       }
+    }
+    // A control that appears later can precede an existing one in the timeline.
+    // Keep native Tab navigation in display order across these exposure changes.
+    let previous = clipLibrary;
+    for (const key of used) {
+      const node = nodes.get(key);
+      if (previous.nextElementSibling !== node) {
+        if (surface.moveBefore) surface.moveBefore(node, previous.nextElementSibling);
+        else surface.insertBefore(node, previous.nextElementSibling);
+      }
+      previous = node;
     }
     if (!inPreview) {
       values.clear();
       calculated.clear();
+      variables.clear();
     }
   }
 
-  return { begin, input, button, canvasAbove, finish, editInput };
+  return { begin, input, button, control, canvasAbove, finish, editInput };
 }

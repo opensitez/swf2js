@@ -43,6 +43,31 @@ export async function verifyProjects({ call, js, click, change, key, dialogs }) 
   const id = list.projects.find(project => project.name === 'Mission Control').id;
   assert.equal((await api(`/api/projects/${id}`)).revision, 1);
 
+  // Opening the next project directly from a running scripted Preview must expose its stage.
+  const scripted = {
+    stage: { width: 200, height: 150, frameRate: 12, background: '#cc3300' },
+    scenes: [{ id: 'scene', name: 'Red stage', durationFrames: 1, elements: [],
+      events: [{ trigger: 'frameEnter', frame: 1, actions: [{ type: 'script', script: 'stop' }] }] }],
+    scripts: [{ id: 'stop', name: 'Stop', language: 'actionscript', swfVersion: 8, code: 'stop();' }],
+  };
+  const red = await js(`fetch('/api/projects', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: ${JSON.stringify(JSON.stringify({ name: 'Scripted stage', project: scripted }))} }).then(r => r.json())`);
+  const open = async projectId => {
+    await click('#projects-button');
+    await until(`!!document.querySelector('[data-open="${projectId}"]')`);
+    await click(`[data-open="${projectId}"]`);
+    await until("!document.querySelector('#projects-dialog').open");
+  };
+  const corner = () => js("Array.from(document.querySelector('#stage').getContext('2d').getImageData(0, 0, 1, 1).data)");
+  const missionCorner = await corner();
+  await open(red.id);
+  assert.deepEqual(await corner(), [204, 51, 0, 255]);
+  await click('#preview-button');
+  await until("!!document.querySelector('#swf-player:not([hidden])')?.contentDocument?.querySelector('canvas')", 'the running scripted Preview');
+  await open(id);
+  assert.equal(await js("document.querySelector('#swf-player').hidden"), true, 'the previous movie no longer covers the editor');
+  assert.deepEqual(await corner(), missionCorner, 'the reopened project appears immediately');
+
   // Editing marks the project unsaved; Ctrl/Cmd+S saves only the changed scene.
   await change('scene-name', 'Launch Pad');
   await until("document.querySelector('#save-project').dataset.dirty === 'true'");

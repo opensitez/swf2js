@@ -25,6 +25,10 @@ export function sendJson(res, status, body, headers = {}) {
 }
 
 export function sendError(res, error) {
+  // A written script that does not compile stops Preview and export, naming the script.
+  if (error?.name === 'ScriptCompileError') {
+    error = new HttpError(422, 'script_error', error.message, { script: error.scriptId, line: error.line, column: error.column });
+  }
   if (!(error instanceof HttpError)) {
     console.error(error);
     error = new HttpError(500, 'internal', 'Internal server error');

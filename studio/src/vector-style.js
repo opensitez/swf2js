@@ -23,7 +23,7 @@ export const appearanceFields = {
 };
 
 export function hasVectorFill(element) {
-  return !['text', 'symbol', 'bitmap', 'line', 'curve'].includes(element.type) &&
+  return !['text', 'symbol', 'bitmap', 'control', 'line', 'curve'].includes(element.type) &&
     (element.type !== 'path' || element.closed);
 }
 
