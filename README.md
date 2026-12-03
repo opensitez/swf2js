@@ -28,6 +28,16 @@ Convert a demo SWF from the source checkout to try the full workflow:
 npm start -- -o out demos/neon-grid.swf
 ```
 
+### Swoof Studio
+
+Swoof Studio, the browser-based animation editor, ships in the same package. Start it without installing anything (the `-p` option names the package that holds the `studio` command):
+
+```bash
+npx -p swf2js studio
+```
+
+From a source checkout, run `npm run studio`. Studio opens at `http://localhost:4810` and keeps projects in `studio-projects/` under the directory you start it from; pass `--projects <dir>` (or set `SWOOF_PROJECTS`) to keep them elsewhere, and `--port <n>` to change the port.
+
 Open `out/neon-grid/index.html` in a browser. Click a square to make your move. The computer takes the next turn.
 
 To convert your own movie from the source checkout, run `npm start -- -o out "path/to/game.swf"` and open `out/game/index.html`. If you omit `-o`, Swoof creates the output folder next to the source SWF.
@@ -94,7 +104,7 @@ npx swf2js [options] <file.swf> [file.swf ...]
 See what's inside the file before transpiling:
 
 ```bash
-node src/cli.js game.swf --inspect
+node swf2js/cli.js game.swf --inspect
 ```
 
 This prints a tree of parsed tags — frames, shapes, sounds, embedded scripts — without generating any output files.
@@ -104,13 +114,13 @@ This prints a tree of parsed tags — frames, shapes, sounds, embedded scripts �
 Print the transpiled ActionScript (AVM1 + AVM2) to your terminal:
 
 ```bash
-node src/cli.js game.swf --actionscript
+node swf2js/cli.js game.swf --actionscript
 ```
 
 Redirect to a file for review:
 
 ```bash
-node src/cli.js game.swf --actionscript > game.js
+node swf2js/cli.js game.swf --actionscript > game.js
 ```
 
 The output is self-contained ES2020 — class definitions, method bodies, and runtime stubs — parsed and validated against `acorn`.
@@ -118,24 +128,41 @@ The output is self-contained ES2020 — class definitions, method bodies, and ru
 ### 3. Convert multiple movies for the browser
 
 ```bash
-node src/cli.js -o out archive/Swf/*.swf
+node swf2js/cli.js -o out archive/Swf/*.swf
 ```
 
 ---
 
 ## Running the Output
 
-Open the generated `index.html` in a browser and keep its companion files and `assets/` directory together. Use `--actionscript` when you want to inspect the compiled script.
+Open the generated `index.html` in a browser and keep the movie folder's files together (and, after a batch conversion, next to the shared `swoof.js`). Use `--actionscript` when you want to inspect the compiled script.
+
+```
+out/
+  swoof.js                 player, shared when one run converts several movies into out/
+  <movie>/index.html
+  <movie>/swoof.js         player, when the movie was converted on its own or with --standalone
+  <movie>/movie-data.js
+  <movie>/bundle.js
+  <movie>/binary-data.js   only when the movie links ByteArray data
+  <movie>/assets/
+```
 
 | File | Contents |
 |---|---|
-| `swoof.js` | Shared player with `__swoof_swflib.mountMovie(...)`, the `swoof.*` API, AVM1 and AVM2 helpers, Canvas rendering, effects, input, and audio. `--swoof split` writes the same modules into `swoof/` instead |
-| `timeline-data.js` | Frames, scene labels, symbols, and geometry. CLI output packs timelines at 8 MiB when packing saves space. |
+| `swoof.js` | The player: `__swoof_swflib.mountMovie(...)`, the `swoof.*` API, AVM1 and AVM2 helpers, Canvas rendering, effects, input, and audio. In the movie folder for a single movie; once in the output folder for a batch |
+| `movie-data.js` | Movie descriptor (stage, assets, symbol classes) plus frames, scene labels, and symbols. Shape geometry is a compact binary path stream. Data from 512 KiB is gzip-packed when that saves at least a quarter |
 | `binary-data.js` | Original linked ByteArray payloads, retained for ActionScript code that reads or changes them |
-| `bundle.js` | One shared-player call with movie metadata, compiled ActionScript, and compact class and namespace metadata |
-| `assets/` | Images, sounds, and compiled embedded movies loaded on demand. Named children use paths such as `assets/preloader/preloader.js`. |
+| `bundle.js` | Compiled ActionScript and the installer only. ActionScript bodies used more than once are emitted once |
+| `assets/` | Images, sounds, fonts, and compiled embedded movies loaded on demand. Named children use paths such as `assets/preloader/preloader.js` |
 
-The player source is the ES modules in `src/runtime/swflib/`. The default output bundles them into one `swoof.js` with no import statements, so a generated folder still opens from disk. `--swoof split` copies those modules into a `swoof/` folder and loads them from `swoof/boot.js`; that form needs a web server. Every conversion using the same transpiler sources emits the same player. Each folder includes a copy for playback. A web server can use one shared copy for its generated pages. Packed timelines use gzip in a classic JavaScript sidecar and open directly from disk in browsers with `DecompressionStream` gzip support. Use `--plain-timeline` for older browsers or to inspect a large timeline as text.
+**Shared or standalone player.** A movie converted on its own is self-contained: its folder holds its own `swoof.js`. When one run converts several movies into the same folder (`swf2js -o out a.swf b.swf`, or a glob), they all load one `../swoof.js`, so the copies cannot drift apart. `--standalone` gives each movie its own copy even in a batch. A later batch run into the folder rewrites the shared `swoof.js` with the current build. Each movie records the player build it was converted with, and logs a console warning if it loads a different one; reconvert it, or convert it on its own (or with `--standalone`) so it keeps its own copy.
+
+**Generated code size.** Output JavaScript is minified with esbuild (names are kept, so stack traces stay readable). The sources in `swf2js/` and `swooflib/` are never changed. `--readable` writes unminified output for debugging.
+
+**Audio.** MP3 sounds are copied as they are. ADPCM sounds stay compressed in `assets/sound_*.js` and are decoded to WAV in the browser while the movie loads (about 4× smaller than WAV). Nellymoser and Speex sounds are re-encoded as MP3 with FFmpeg. `--wav-audio` writes WAV files instead.
+
+The player source is the ES modules in `swooflib/`, which Swoof Studio also serves. The default output bundles them into one `swoof.js` with no import statements, so a generated folder still opens from disk. `--swoof split` copies those modules into a `swoof/` folder and loads them from each movie's `boot.js`; that form needs a web server. Packed movie data opens directly from disk in browsers with `DecompressionStream` support. Use `--plain-timeline` for older browsers or to inspect the data as text.
 
 The shared AVM2 runtime registers classes and methods, initializes activation slots, and caches ordered property keys from each compiled block's namespace table. Compiled AVM1 scripts use shared enumeration and string helpers.
 
@@ -154,7 +181,7 @@ These options are repeatable. Explicit mappings also accept complete HTTP(S) URL
 A source SWF can carry its local mappings in a sibling `<movie>.companions.json` file. The JSON object maps requested SWF URLs to paths inside the source directory. Explicit CLI mappings take precedence. Raze 2 uses this manifest to preserve its offline companion on ordinary rebuilds.
 
 ```sh
-node src/cli.js archive/Swf/raze-2.swf
+node swf2js/cli.js archive/Swf/raze-2.swf
 ```
 
 AS3 `Loader.load` and AVM1 clip loading use these compiled companions, including with `--omit-embedded-swf-bytes`.
@@ -178,7 +205,7 @@ npm run test:integration
 ## Project Layout
 
 ```
-src/
+swf2js/
   cli.js                    # Entry point
   parser/                   # Binary SWF parser (bit-reader, swf-parser)
   decoder/                  # Tag decoder (shapes, fonts, sounds, DoABC, DoAction)
