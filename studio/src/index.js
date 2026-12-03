@@ -2526,6 +2526,8 @@ document.querySelector('#bitmap-fit').addEventListener('change', event => {
   const item = selectedElement();
   if (item?.type !== 'bitmap' || event.target.disabled) return;
   item.fit = event.target.value;
+  // A chosen fit replaces an imported source rectangle (the object then shows the whole image).
+  delete item.crop;
   renderAll();
 });
 document.querySelector('#bitmap-crop').addEventListener('change', event => {

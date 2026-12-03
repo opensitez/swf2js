@@ -11,6 +11,7 @@ import { parse } from '../swf2js/parser/swf-parser.js';
 import { decode } from '../swf2js/decoder/tag-decoder.js';
 import { buildDisplayList } from '../swf2js/transpiler/timeline/display-list.js';
 import { DiagnosticsCollector } from '../swf2js/util/diagnostics.js';
+import { isEncodablePath } from '../swooflib/path-stream.js';
 import { createStudioServer } from './server.js';
 import { convertSwf } from './server/swf-import.js';
 import { buildProjectMovie } from './server/project-movie.js';
@@ -71,6 +72,29 @@ describe('project preview movie', () => {
       const mine = built.get(name);
       assert.ok(Math.abs(mine.tx - matrix.tx) <= 20 && Math.abs(mine.ty - matrix.ty) <= 20, `${name} at ${mine.tx},${mine.ty} not ${matrix.tx},${matrix.ty}`);
     }
+  });
+
+  it('keeps the visible part of partly shown images, in the editor and in Preview', async () => {
+    const project = await importDemo('swoof-intro');
+    const cropped = project.scenes.flatMap(scene => scene.elements).find(element => element.name === 'Image 103' && element.crop);
+    // Shape 103 shows 162.1 × 375 px of a 1536 px tall image scaled to 24.4%, from 44.2 px left of the image's edge.
+    assert.deepEqual([cropped.width, cropped.height], [162.1, 375]);
+    assert.ok(Math.abs(cropped.crop.x - 44.2 / 0.24412612915039061) < 0.01 && cropped.crop.y === 0);
+    assert.ok(Math.abs(cropped.crop.height - 1536) < 0.01);
+    assert.deepEqual(parseProjectJson(serializeProject(project)).scenes[0].elements.find(element => element.id === cropped.id).crop, cropped.crop);
+    // The crop alone places the image, so any bytes stand in for it.
+    const movie = await buildProjectMovie(project, { readAsset: async () => ({ bytes: Buffer.alloc(8), ext: 'png', mimeType: 'image/png' }) });
+    assert.ok(Object.values(movie.displayList.characters).some(character => character.type === 'shape'
+      && character.draws.some(draw => draw.fill?.type === 'bitmap' && Math.abs(draw.fill.matrix.tx - (-162.1 / 2 - cropped.crop.x * 162.1 / cropped.crop.width)) < 0.01)));
+    assert.throws(() => parseProjectJson(JSON.stringify({ ...JSON.parse(serializeProject(project)), scenes: [{ ...project.scenes[0], elements: [{ ...cropped, crop: { x: 0, y: 0, width: 0, height: 1 } }] }] })), /crop\.width/);
+  });
+
+  it('hides objects Flash scales to almost nothing instead of showing a 1% speck', async () => {
+    const project = await importDemo('swoof-intro');
+    const keys = project.scenes.flatMap(scene => scene.elements).flatMap(element => element.keyframes)
+      .filter(key => !key.blank && (key.scaleX === 0.01 || key.scaleY === 0.01));
+    assert.ok(keys.length > 0);
+    assert.ok(keys.every(key => key.opacity === 0));
   });
 
   it('keeps mirrored placements as mirror, not as a rotation', async () => {
@@ -166,6 +190,43 @@ describe('Flash games keep their events', { skip: !existsSync(archive) && 'archi
       .flatMap(frames => frames.flatMap(frame => frame.places));
     assert.ok(places.some(place => place.clipDepth));
     assert.ok(places.some(place => place.colorTransform?.rAdd === 255 && place.colorTransform.rMult === 0));
+  });
+
+  it('Motherload keeps clips scaled to almost nothing visible to its scripts', async () => {
+    const project = await importFile(path.join(archive, 'Motherload.swf'));
+    const tiny = type => [...project.scenes, ...project.symbols].flatMap(timeline => timeline.elements).filter(element => element.type === type)
+      .flatMap(element => element.keyframes).filter(key => !key.blank && (key.scaleX === 0.01 || key.scaleY === 0.01));
+    // A script may grow a clip from scale 0 without touching its opacity; shapes cannot be scripted.
+    assert.ok(tiny('symbol').length > 0 && tiny('symbol').every(key => key.opacity > 0));
+    assert.ok(tiny('path').length > 0 && tiny('path').every(key => key.opacity === 0));
+  });
+
+  it('Pacman shapes come back as whole-twip quadratic curves, as in the SWF', async () => {
+    const project = await importFile(path.join(archive, 'Pacman.swf'));
+    const movie = await buildProjectMovie(project, noAssets);
+    const draws = Object.values(movie.displayList.characters).filter(c => c.type === 'shape').flatMap(c => c.draws);
+    // Whole twips: swf2js stores every shape in its compact geometry encoding.
+    assert.ok(draws.length > 0);
+    assert.ok(draws.every(draw => isEncodablePath(draw.path)));
+    // Imported curves are elevated quadratics: each converts back to one curve, not four, and
+    // straight edges (drawn by Studio as cubics without handles) back to lines.
+    const seen = new Set();
+    let curved = 0;
+    for (const element of [...project.scenes, ...project.symbols].flatMap(timeline => timeline.elements)) {
+      if (element.type !== 'path') continue;
+      for (const key of element.keyframes) {
+        const contours = [key.points ?? element.points, ...(key.subpaths ?? element.subpaths ?? [])].filter(Boolean);
+        const shape = JSON.stringify([contours, key.width ?? element.width, key.height ?? element.height]);
+        if (seen.has(shape)) continue;
+        seen.add(shape);
+        for (const contour of contours) contour.forEach((point, index) => {
+          const next = contour[(index + 1) % contour.length];
+          if (point.handleOut.x || point.handleOut.y || next.handleIn.x || next.handleIn.y) curved++;
+        });
+      }
+    }
+    const curves = draws.flatMap(draw => draw.path).filter(command => command[0] === 'Q').length;
+    assert.ok(curves <= curved * 1.1, `${curves} curves in Preview for ${curved} curved segments`);
   });
 });
 

@@ -143,6 +143,23 @@ function contours(path) {
   return result;
 }
 
+/** The overlap of two boxes, or null when they do not overlap. */
+function intersectBounds(a, b) {
+  const x = Math.max(a.x, b.x), y = Math.max(a.y, b.y);
+  const w = Math.min(a.x + a.w, b.x + b.w) - x, h = Math.min(a.y + a.h, b.y + b.h) - y;
+  return w > 0 && h > 0 ? { x, y, w, h } : null;
+}
+
+/** True for one closed contour of straight edges along the axes (an unrotated rectangle). */
+function isRectangle(shapes) {
+  if (shapes.length !== 1) return false;
+  const points = shapes[0].points;
+  const box = contourBounds(points);
+  const edge = (value, a, b) => Math.abs(value - a) < 0.01 || Math.abs(value - b) < 0.01;
+  return points.length >= 4 && points.every(point => !point.handleIn.x && !point.handleIn.y && !point.handleOut.x && !point.handleOut.y
+    && edge(point.x, box.x, box.x + box.w) && edge(point.y, box.y, box.y + box.h));
+}
+
 function contourBounds(points) {
   let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
   for (const point of points) {
@@ -266,6 +283,12 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
   };
   const header = doc.header;
   const version = header.version;
+  // Whether any ActionScript can run: frame and init scripts (also inside clips), clip events, or
+  // button actions. Scripts can change what the import decides from the timeline alone.
+  const SCRIPT_TAGS = new Set([TAG.DoAction, TAG.DoInitAction, TAG.DoABC, 72]);
+  const hasActionScript = tags.some(tag => SCRIPT_TAGS.has(tag.code) || ['DoAction', 'DoInitAction', 'DoABC'].includes(tag.type)
+    || tag.clipActions?.length || tag.actions?.some?.(entry => entry.bytecode?.length)
+    || (tag.tags ?? []).some(raw => SCRIPT_TAGS.has(raw.code)));
 
   // Scripts are stored once per bytecode and SWF version, and referenced by ID.
   const scripts = [];
@@ -411,8 +434,19 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
         const m = fill.matrix ?? IDENTITY;
         const placed = transformBounds(m, { x: 0, y: 0, w: source.width, h: source.height });
         const region = shapes.reduce((box, shape) => unionBounds(box, contourBounds(shape.points)), null);
-        if (Math.abs(m.b) > 1e-3 || Math.abs(m.c) > 1e-3) report.approximated('Rotated bitmap fills', where);
-        if (region && !contains(region, placed)) report.approximated('Cropped or tiled bitmap fills (shown whole)', where);
+        const rotated = Math.abs(m.b) > 1e-3 || Math.abs(m.c) > 1e-3;
+        if (rotated) report.approximated('Rotated bitmap fills', where);
+        if (region && !contains(region, placed)) {
+          // A rectangle showing part of an unrotated image (a clipped fill larger than the
+          // shape) keeps that part as the bitmap's source rectangle.
+          const visible = !fill.repeat && !rotated && m.a > 0 && m.d > 0 && isRectangle(shapes) && intersectBounds(region, placed);
+          if (visible) {
+            const crop = { x: round((visible.x - m.tx) / m.a, 3), y: round((visible.y - m.ty) / m.d, 3), width: round(visible.w / m.a, 3), height: round(visible.h / m.d, 3) };
+            parts.push({ kind: 'bitmap', box: visible, assetId: source.asset.id, alpha: 1, crop });
+            continue;
+          }
+          report.approximated('Tiled bitmap fills and images in non-rectangular shapes (shown whole)', where);
+        }
         parts.push({ kind: 'bitmap', box: placed, assetId: source.asset.id, alpha: 1 });
         continue;
       }
@@ -673,6 +707,7 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
       if (part.style.gradient) element.gradient = part.style.gradient;
     } else if (part.kind === 'bitmap') {
       Object.assign(element, { type: 'bitmap', assetId: part.assetId, fit: 'stretch' });
+      if (part.crop) element.crop = part.crop;
     } else if (part.kind === 'text') {
       const { inputText, ...text } = part.text;
       Object.assign(element, { type: 'text', ...text });
@@ -718,9 +753,14 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
     const world = apply(m, center.x, center.y);
     const parts = decompose(linear);
     if (Math.abs(parts.skew) > 85) note('Extreme skew (limited to 85°)');
-    if (parts.scaleX < 0.01 || parts.scaleY < 0.01 || parts.scaleX > 100 || parts.scaleY > 100) {
-      note('Scales outside 1%–10000%');
-    }
+    // Below 1% (Flash scales objects from 0 to make them pop in) the object is too small to see,
+    // so it imports as hidden at Studio's smallest scale instead of a visible speck. Not for
+    // clips and text in scripted movies: a script may grow them (`_xscale += 10`) without
+    // touching their opacity, so they stay at 1%.
+    const scriptable = part.kind === 'symbol' || part.kind === 'text' || part.kind === 'button';
+    const vanishing = (parts.scaleX < 0.01 || parts.scaleY < 0.01) && !(scriptable && hasActionScript);
+    if ((parts.scaleX < 0.01 || parts.scaleY < 0.01) && !vanishing) note('Movie clips scaled below 1% in scripted movies (shown at 1%)');
+    if (parts.scaleX > 100 || parts.scaleY > 100) note('Scales above 10000%');
     const x = clamp(round(world.x), -ranges.x, ranges.x), y = clamp(round(world.y), -ranges.y, ranges.y);
     if (x !== round(world.x) || y !== round(world.y)) note('Objects far outside the stage (moved closer)');
     return {
@@ -729,7 +769,7 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
         width: clamp(round(box.w) || 1, 1, 10000), height: clamp(round(box.h) || 1, 1, 10000),
         scaleX: clamp(round(parts.scaleX, 4), 0.01, 100), scaleY: clamp(round(parts.scaleY, 4), 0.01, 100),
         rotation: round(parts.rotation), skew: clamp(round(parts.skew), -85, 85),
-        opacity: clamp(round(alpha * (part.alpha ?? 1), 3), 0, 1),
+        opacity: vanishing ? 0 : clamp(round(alpha * (part.alpha ?? 1), 3), 0, 1),
         ...(mirror ? { mirror: true } : {}),
       },
       points,

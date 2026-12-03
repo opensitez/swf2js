@@ -392,6 +392,15 @@ function normalizeElement(raw, index, stage, durationFrames, layerIds, defaultLa
       if (raw[field] !== undefined) element[field] = readNumber(raw[field], `${label}.${field}`, 0, 100);
     }
     if (!imageFits.includes(element.fit)) throw new Error('Choose a supported image fit');
+    if (raw.crop !== undefined) {
+      if (!isPlainObject(raw.crop)) throw new Error(`${label}.crop must be a rectangle`);
+      element.crop = {
+        x: readNumber(raw.crop.x, `${label}.crop.x`, 0, 100000),
+        y: readNumber(raw.crop.y, `${label}.crop.y`, 0, 100000),
+        width: readNumber(raw.crop.width, `${label}.crop.width`, 0.001, 100000),
+        height: readNumber(raw.crop.height, `${label}.crop.height`, 0.001, 100000),
+      };
+    }
   }
   if (raw.type === 'symbol') {
     element.symbolId = readNonEmptyString(raw.symbolId, `${label}.symbolId`);
@@ -482,6 +491,7 @@ function serializeTimeline(scene) {
       }
       if (element.type === 'bitmap') {
         Object.assign(copy, { assetId: element.assetId, fit: element.fit, cropX: element.cropX, cropY: element.cropY });
+        if (element.crop) copy.crop = { ...element.crop };
       }
       if (element.type === 'symbol') {
         copy.symbolId = element.symbolId;

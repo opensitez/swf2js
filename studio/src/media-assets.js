@@ -51,7 +51,12 @@ export function readClips(raw, timeline, assets) {
 }
 
 // Crop alignment ranges from the first edge (0) to the last edge (100).
-export function bitmapLayout(width, height, sourceWidth, sourceHeight, fit, cropX = 50, cropY = 50) {
+export function bitmapLayout(width, height, sourceWidth, sourceHeight, fit, cropX = 50, cropY = 50, crop = null) {
+  // A source rectangle shows exactly that part of the image, stretched to the box.
+  if (crop) {
+    const scaleX = width / crop.width, scaleY = height / crop.height;
+    return { scaleX, scaleY, x: -width / 2 - crop.x * scaleX, y: -height / 2 - crop.y * scaleY, width, height };
+  }
   let scaleX = width / sourceWidth, scaleY = height / sourceHeight;
   if (fit !== 'stretch') scaleX = scaleY = fit === 'cover' ? Math.max(scaleX, scaleY) : Math.min(scaleX, scaleY);
   const imageWidth = sourceWidth * scaleX, imageHeight = sourceHeight * scaleY;

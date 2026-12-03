@@ -250,7 +250,7 @@ function makeArtwork(element, pose, assets) {
   if (element.type === 'bitmap') {
     const image = decodedAsset(assets.find(item => item.id === element.assetId));
     if (image) {
-      const box = bitmapLayout(pose.width, pose.height, image.naturalWidth, image.naturalHeight, element.fit, element.cropX, element.cropY);
+      const box = bitmapLayout(pose.width, pose.height, image.naturalWidth, image.naturalHeight, element.fit, element.cropX, element.cropY, element.crop);
       const matrix = new Matrix(box.scaleX, 0, 0, box.scaleY, box.x, box.y);
       artwork.graphics.beginBitmapFill(image, matrix, false, true);
       artwork.graphics.drawRect(-box.width / 2, -box.height / 2, box.width, box.height);

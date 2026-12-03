@@ -40,6 +40,9 @@ test('audio clips follow timeline frame edits including deleting the end or the 
 test('bitmap fit and crop preserve proportions and history shares immutable media bytes', () => {
   assert.deepEqual(bitmapLayout(100, 100, 80, 40, 'contain'), { scaleX: 1.25, scaleY: 1.25, x: -50, y: -25, width: 100, height: 50 });
   assert.deepEqual(bitmapLayout(100, 100, 80, 40, 'cover'), { scaleX: 2.5, scaleY: 2.5, x: -100, y: -50, width: 100, height: 100 });
+  // A source rectangle shows exactly that part of the image, stretched to the box.
+  assert.deepEqual(bitmapLayout(100, 50, 400, 300, 'contain', 50, 50, { x: 40, y: 20, width: 200, height: 100 }),
+    { scaleX: 0.5, scaleY: 0.5, x: -70, y: -35, width: 100, height: 50 });
   const history = createHistory();
   history.record({ assets, scenes: [] }, {});
   history.record({ assets, scenes: [{}] }, {});

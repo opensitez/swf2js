@@ -13,6 +13,7 @@ import { TAG } from '../../swf2js/decoder/tag-types.js';
 import { transpileAvm1WithMeta } from '../../swf2js/transpiler/avm1/avm1-transpiler.js';
 import { DiagnosticsCollector } from '../../swf2js/util/diagnostics.js';
 import { drawVectorGeometry } from '../src/vector-geometry.js';
+import { bitmapLayout } from '../src/media-assets.js';
 import { matrixComponents, orderedSceneElements, poseAt, visibleAt } from '../src/model.js';
 import { gradientPlacement, gradientStops, hasVectorFill } from '../src/vector-style.js';
 import { CLIP_EVENT_HANDLERS } from '../../swf2js/runtime/avm1-runtime.js';
@@ -80,12 +81,23 @@ function beginVectorFill(graphics, pose) {
 
 // --- Graphics recording → swf2js draw lists ----------------------------------
 
+// SWF geometry is stored in twips (1/20 px). Draws snapped to whole twips match what Flash
+// itself can express, and swf2js stores them in its compact geometry encoding
+// (swooflib/path-stream.js), which takes only whole-twip coordinates.
+const TWIP = 1 / 20;
+const snap = value => Math.round(value * 20) / 20;
+const snapCommand = command => command.map((value, index) => index === 0 ? value : snap(value));
+
 // Cubic → quadratics. A cubic that is an elevated quadratic (SWF curves imported as cubic
-// handles) becomes that exact quadratic; others are split in four.
+// handles, whose stored handles are rounded) becomes that quadratic when its two control-point
+// estimates agree within a twip; others are split in four.
 function cubicToQuads(x0, y0, c1x, c1y, c2x, c2y, x, y) {
+  // Studio draws every segment as a cubic; one whose control points lie on the line between its
+  // ends (no handles, as on straight edges) is that line.
+  if (onSegment(c1x, c1y, x0, y0, x, y) && onSegment(c2x, c2y, x0, y0, x, y)) return [['L', x, y]];
   const qx1 = (3 * c1x - x0) / 2, qy1 = (3 * c1y - y0) / 2;
   const qx2 = (3 * c2x - x) / 2, qy2 = (3 * c2y - y) / 2;
-  if (Math.abs(qx1 - qx2) < 0.01 && Math.abs(qy1 - qy2) < 0.01) return [['Q', (qx1 + qx2) / 2, (qy1 + qy2) / 2, x, y]];
+  if (Math.abs(qx1 - qx2) <= TWIP && Math.abs(qy1 - qy2) <= TWIP) return [['Q', (qx1 + qx2) / 2, (qy1 + qy2) / 2, x, y]];
   const out = [];
   const point = (t, a, b, c, d) => {
     const u = 1 - t;
@@ -118,6 +130,13 @@ function cubicToQuads(x0, y0, c1x, c1y, c2x, c2y, x, y) {
   return out;
 }
 
+/** True when (px, py) lies within half a twip of the segment (ax, ay)–(bx, by). */
+function onSegment(px, py, ax, ay, bx, by) {
+  const dx = bx - ax, dy = by - ay, length = dx * dx + dy * dy;
+  const t = length ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / length)) : 0;
+  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy)) <= TWIP / 2;
+}
+
 function circlePath(x, y, r) {
   const k = 0.5522847498 * r;
   return [['M', x + r, y],
@@ -133,6 +152,7 @@ function graphicsDraws(commands, bitmapIds) {
   let fill = null, line = null, path = [], x = 0, y = 0, startX = 0, startY = 0, evenOdd = false;
   const flush = () => {
     if (path.length > 1 || path.some(command => command[0] !== 'M')) {
+      path = path.map(snapCommand);
       if (fill) draws.push({ fill: fillFromGraphics(fill, bitmapIds), evenOdd, path });
       if (line && line.width > 0) draws.push({ stroke: { width: line.width, color: line.color, cap: line.cap, join: line.join }, path });
     }
@@ -235,12 +255,6 @@ export function imageSize(data) {
 }
 
 // Same placement as Studio's bitmapLayout for "stretch", "contain", and "cover".
-function bitmapBox(width, height, naturalWidth, naturalHeight, fit) {
-  if (fit === 'stretch' || !naturalWidth || !naturalHeight) return { scaleX: width / (naturalWidth || width), scaleY: height / (naturalHeight || height), width, height };
-  const scale = fit === 'cover' ? Math.max(width / naturalWidth, height / naturalHeight) : Math.min(width / naturalWidth, height / naturalHeight);
-  return { scaleX: scale, scaleY: scale, width: Math.min(width, naturalWidth * scale), height: Math.min(height, naturalHeight * scale) };
-}
-
 // --- Conversion -----------------------------------------------------------------
 
 /**
@@ -305,10 +319,12 @@ export async function buildProjectMovie(project, { readAsset }) {
     if (element.type === 'bitmap') {
       const bitmap = await bitmapFor(element.assetId);
       if (!bitmap) return null;
-      const box = bitmapBox(pose.width, pose.height, bitmap.size.width, bitmap.size.height, element.fit);
-      key = JSON.stringify(['bitmap', element.assetId, element.fit, pose.width, pose.height]);
+      // Same layout as the editor (canvas.js), crop-to-fill alignment and source rectangle included.
+      const box = bitmapLayout(pose.width, pose.height, bitmap.size.width || pose.width, bitmap.size.height || pose.height,
+        element.fit, element.cropX, element.cropY, element.crop);
+      key = JSON.stringify(['bitmap', element.assetId, element.fit, element.cropX, element.cropY, element.crop, pose.width, pose.height]);
       if (looks.has(key)) return looks.get(key);
-      const matrix = new Matrix(box.scaleX, 0, 0, box.scaleY, -box.width / 2, -box.height / 2);
+      const matrix = new Matrix(box.scaleX, 0, 0, box.scaleY, box.x, box.y);
       graphics.beginBitmapFill(bitmap.id, matrix, false, true);
       graphics.drawRect(-box.width / 2, -box.height / 2, box.width, box.height);
       graphics.endFill();
