@@ -5,6 +5,12 @@
 
 import { deflateSync, inflateSync } from 'zlib';
 import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { decodeSwfAdpcmStream, wrapWav } from '../../swooflib/adpcm.js';
+
+export { decodeSwfAdpcmStream, wrapWav };
 
 /**
  * @param {Uint8Array} data
@@ -182,115 +188,6 @@ function crc32(buf) {
     c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
   }
   return (c ^ 0xffffffff) >>> 0;
-}
-
-/**
- * Wrap raw PCM samples in a minimal WAV (RIFF) header.
- * @param {Uint8Array} pcm
- * @param {number} sampleRate
- * @param {boolean} is16bit
- * @param {boolean} isStereo
- * @returns {Uint8Array}
- */
-export function wrapWav(pcm, sampleRate, is16bit, isStereo) {
-  const channels = isStereo ? 2 : 1;
-  const bitsPerSample = is16bit ? 16 : 8;
-  const byteRate = sampleRate * channels * (bitsPerSample / 8);
-  const blockAlign = channels * (bitsPerSample / 8);
-  const dataSize = pcm.length;
-  const padding = dataSize & 1;
-  const out = new Uint8Array(44 + dataSize + padding);
-  const view = new DataView(out.buffer);
-  const writeStr = (offset, s) => {
-    for (let i = 0; i < s.length; i++) out[offset + i] = s.charCodeAt(i);
-  };
-
-  writeStr(0, 'RIFF');
-  view.setUint32(4, 36 + dataSize + padding, true);
-  writeStr(8, 'WAVE');
-  writeStr(12, 'fmt ');
-  view.setUint32(16, 16, true); // PCM chunk size
-  view.setUint16(20, 1, true);  // PCM format
-  view.setUint16(22, channels, true);
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, byteRate, true);
-  view.setUint16(32, blockAlign, true);
-  view.setUint16(34, bitsPerSample, true);
-  writeStr(36, 'data');
-  view.setUint32(40, dataSize, true);
-  out.set(pcm, 44);
-  return out;
-}
-
-const SWF_ADPCM_STEP_TABLE = [7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31,
-  34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143,
-  157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658,
-  724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024,
-  3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
-  15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767];
-const SWF_ADPCM_INDEX_TABLES = [
-  [-1, 2], [-1, -1, 2, 4], [-1, -1, -1, -1, 2, 4, 6, 8],
-  [-1, -1, -1, -1, -1, -1, -1, -1, 1, 2, 4, 6, 8, 10, 13, 16],
-];
-
-/** Decode one ADPCMSOUNDDATA record, optionally stopping at its declared frame count. */
-export function decodeSwfAdpcmStream(data, stereo = false, sampleLimit) {
-  const bytes = data || new Uint8Array(0);
-  const bitLength = bytes.length * 8;
-  let bit = 0;
-  function readBits(width) {
-    let value = 0;
-    for (let i = 0; i < width; i++, bit++) value = (value << 1) | ((bytes[Math.floor(bit / 8)] >> (7 - (bit & 7))) & 1);
-    return value;
-  }
-  if (!bytes.length) return { pcm: new Uint8Array(0), sampleCount: 0 };
-
-  // The code size applies to the entire record, not to individual packets.
-  const codeSize = readBits(2);
-  const codeBits = codeSize + 2;
-  const signMask = 1 << (codeBits - 1);
-  const magnitudeMask = signMask - 1;
-  const indexTable = SWF_ADPCM_INDEX_TABLES[codeSize];
-  const channels = stereo ? 2 : 1;
-  const headerBits = channels * 22;
-  const frameBits = channels * codeBits;
-  const availableFrames = Math.floor((bitLength - bit) / frameBits);
-  const maxFrames = Number.isFinite(sampleLimit)
-    ? Math.min(availableFrames, Math.max(0, Math.trunc(sampleLimit)))
-    : availableFrames;
-  const pcm = new Uint8Array(maxFrames * channels * 2);
-  const view = new DataView(pcm.buffer);
-  const predictors = new Int16Array(channels);
-  const indexes = new Uint8Array(channels);
-  let sampleCount = 0;
-
-  while (sampleCount < maxFrames && bit + headerBits <= bitLength) {
-    for (let channel = 0; channel < channels; channel++) {
-      predictors[channel] = readBits(16);
-      indexes[channel] = readBits(6);
-      view.setInt16((sampleCount * channels + channel) * 2, predictors[channel], true);
-    }
-    sampleCount++;
-
-    for (let frame = 1; frame < 4096 && sampleCount < maxFrames && bit + frameBits <= bitLength; frame++) {
-      for (let channel = 0; channel < channels; channel++) {
-        const code = readBits(codeBits);
-        const magnitude = code & magnitudeMask;
-        const step = SWF_ADPCM_STEP_TABLE[indexes[channel]];
-        let diff = step >> (codeBits - 1);
-        for (let magnitudeBit = 0; magnitudeBit < codeBits - 1; magnitudeBit++) {
-          if (magnitude & (1 << magnitudeBit)) diff += step >> (codeBits - 2 - magnitudeBit);
-        }
-        predictors[channel] = Math.max(-32768, Math.min(32767,
-          predictors[channel] + ((code & signMask) ? -diff : diff)));
-        indexes[channel] = Math.max(0, Math.min(88, indexes[channel] + indexTable[magnitude]));
-        view.setInt16((sampleCount * channels + channel) * 2, predictors[channel], true);
-      }
-      sampleCount++;
-    }
-  }
-  const byteCount = sampleCount * channels * 2;
-  return { pcm: byteCount < pcm.length ? pcm.slice(0, byteCount) : pcm, sampleCount };
 }
 
 /**
@@ -494,6 +391,41 @@ function decodeFlvAudio(packets, codec, sampleRate) {
   return { pcm: decoded.stdout };
 }
 
+/**
+ * Re-encode a WAV decoded from a lossy voice codec (Nellymoser, Speex) as MP3. These codecs
+ * expand about 8× when decoded to PCM; MP3 at this quality is smaller than the source and
+ * above its fidelity. Returns null when FFmpeg is unavailable or fails.
+ * @param {Uint8Array} wav
+ * @returns {Uint8Array|null}
+ */
+export function transcodeWavToMp3(wav) {
+  const result = spawnSync('ffmpeg', ['-nostdin', '-v', 'error', '-f', 'wav', '-i', 'pipe:0',
+    '-c:a', 'libmp3lame', '-q:a', '6', '-f', 'mp3', 'pipe:1'], {
+    input: wav, maxBuffer: wav.length + 1024 * 1024, timeout: 120000,
+  });
+  if (result.error || result.status !== 0 || !result.stdout?.length) return null;
+  return new Uint8Array(result.stdout.buffer, result.stdout.byteOffset, result.stdout.length);
+}
+
+/**
+ * Combine a JPEG and its separate alpha mask (from `encodeBitmap` for JPEG3/4) into one PNG,
+ * for consumers that need a single image file. Uses ffmpeg; returns null when unavailable.
+ */
+export function mergeJpegAlpha(jpeg, alphaPng) {
+  const dir = mkdtempSync(join(tmpdir(), 'swoof-alpha-'));
+  try {
+    writeFileSync(join(dir, 'color.jpg'), jpeg);
+    writeFileSync(join(dir, 'alpha.png'), alphaPng);
+    const result = spawnSync('ffmpeg', ['-nostdin', '-v', 'error', '-i', join(dir, 'color.jpg'), '-i', join(dir, 'alpha.png'),
+      '-filter_complex', '[1:v]alphaextract[a];[0:v][a]alphamerge,format=rgba', '-frames:v', '1', '-f', 'image2', '-c:v', 'png', 'pipe:1'],
+    { maxBuffer: 256 * 1024 * 1024, timeout: 120000 });
+    if (result.error || result.status !== 0 || !result.stdout?.length) return null;
+    return new Uint8Array(result.stdout.buffer, result.stdout.byteOffset, result.stdout.length);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 /** Encode a decoded Sound character to a file-ready buffer. */
 export function encodeSound(sound) {
   const raw = sound.rawData || new Uint8Array(0);
@@ -505,7 +437,7 @@ export function encodeSound(sound) {
     if (!pcm) return { mimeType: 'application/octet-stream', ext: 'bin', data: raw, warning: `Sound ${sound.characterId}: ${warning}` };
     const sampleCount = Number.isFinite(sound.sampleCount)
       ? Math.min(pcm.length / 2, Math.max(0, Math.trunc(sound.sampleCount))) : pcm.length / 2;
-    return { mimeType: 'audio/wav', ext: 'wav', data: wrapWav(pcm.subarray(0, sampleCount * 2), sampleRate, true, false), sampleRate, sampleCount };
+    return { mimeType: 'audio/wav', ext: 'wav', data: wrapWav(pcm.subarray(0, sampleCount * 2), sampleRate, true, false), sampleRate, sampleCount, voiceCodec: true };
   }
 
   if (sound.codecId === 2) {
@@ -518,8 +450,12 @@ export function encodeSound(sound) {
     const stereo = !!sound.isStereo;
     const is16bit = sound.codecId === 1 || !!sound.is16bit;
     let pcm = raw;
+    let adpcm;
     if (sound.codecId === 1) {
       pcm = decodeSwfAdpcmStream(raw, stereo, sound.sampleCount).pcm;
+      // The compressed source, for emitters that let the runtime decode it (see swooflib/adpcm.js).
+      adpcm = { rate: sound.sampleRate || 44100, stereo, blocks: [raw],
+        ...(Number.isFinite(sound.sampleCount) ? { limit: Math.max(0, Math.trunc(sound.sampleCount)) } : {}) };
     } else if (sound.codecId === 3) {
       const bytesPerFrame = (stereo ? 2 : 1) * (is16bit ? 2 : 1);
       const available = Math.floor(raw.length / bytesPerFrame);
@@ -528,7 +464,7 @@ export function encodeSound(sound) {
         : available;
       pcm = raw.subarray(0, frames * bytesPerFrame);
     }
-    return { mimeType: 'audio/wav', ext: 'wav', data: wrapWav(pcm, sound.sampleRate || 44100, is16bit, stereo) };
+    return { mimeType: 'audio/wav', ext: 'wav', data: wrapWav(pcm, sound.sampleRate || 44100, is16bit, stereo), adpcm };
   }
 
   const label = `codec${sound.codecId}`;
@@ -581,7 +517,7 @@ export function encodeSoundStream(tags) {
     }
     const { pcm, warning } = decodeFlvAudio(packets, codec, rate);
     if (!pcm) return { mimeType: 'application/octet-stream', ext: 'bin', data: new Uint8Array(0), warning };
-    return { mimeType: 'audio/wav', ext: 'wav', data: wrapWav(pcm, rate, true, false),
+    return { mimeType: 'audio/wav', ext: 'wav', data: wrapWav(pcm, rate, true, false), voiceCodec: true,
       streamSync: { codec, sampleRate: rate, latencySeek: 0, seekMap } };
   }
   if (codec !== 0 && codec !== 1 && codec !== 2 && codec !== 3) {
@@ -621,6 +557,7 @@ export function encodeSoundStream(tags) {
 
   const channels = head.streamStereo ? 2 : 1;
   const pcmParts = [];
+  const adpcmBlocks = [];
   for (const { tag, frame } of blocks) {
     const raw = tag.rawData || new Uint8Array(0);
     let pcm, sampleCount;
@@ -642,6 +579,7 @@ export function encodeSoundStream(tags) {
     }
     if (sampleCount === 0 && pcmParts.length === 0) continue;
     pcmParts.push(pcm);
+    if (codec === 1) adpcmBlocks.push(raw);
     seekMap.push({ frame, sampleCount, seekSamples: 0, audioSampleStart: sampleCursor });
     sampleCursor += sampleCount;
   }
@@ -655,6 +593,7 @@ export function encodeSoundStream(tags) {
     mimeType: 'audio/wav', ext: 'wav',
     data: wrapWav(pcm, sampleRate, outputIs16Bit, channels === 2),
     streamSync: { codec, sampleRate, latencySeek: 0, seekMap },
+    ...(codec === 1 ? { adpcm: { rate: sampleRate, stereo: channels === 2, blocks: adpcmBlocks } } : {}),
   };
 }
 

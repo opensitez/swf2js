@@ -101,7 +101,7 @@ describe('embedded SWF bundle factories', () => {
       expect(childSource).not.toContain('function MovieDomain(');
       expect(childSource).not.toContain('function bindConstructingDocument(instance)');
       runInContext(sharedRuntime, context);
-      runInContext(readFileSync(bundle.timelineDataPath, 'utf8'), context);
+      runInContext(readFileSync(bundle.movieDataPath, 'utf8'), context);
       if (bundle.binaryDataPath) runInContext(readFileSync(bundle.binaryDataPath, 'utf8'), context);
       const rootJs = readFileSync(bundle.jsPath, 'utf8');
       expect(rootJs).not.toContain(Buffer.from(embeddedSwfs[0].bytes).toString('base64'));

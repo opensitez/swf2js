@@ -84,6 +84,19 @@ export function installMovieRuntime(runtime, global) {
           image.onerror = () => finish(null, false);
           image.src = asset.path;
         }));
+      } else if (asset.type === 'audio' && asset.encoding === 'adpcm') {
+        // ADPCM stays compressed on disk. Decode it to WAV before the first frame so every
+        // audio element and clone sees a playable source.
+        const audio = new global.Audio();
+        audio.preload = 'auto';
+        loaded[asset.id] = audio;
+        visualPromises.push(readClassicAsset(asset.path, '_swoofAudio', 'audio').then(data => {
+          const wav = runtime.decodeAdpcmAudio(data);
+          const url = global.URL.createObjectURL(new global.Blob([wav], { type: 'audio/wav' }));
+          asset.path = url;
+          audio.addEventListener('error', () => { loaded[asset.id] = null; });
+          audio.src = url;
+        }).catch(() => { loaded[asset.id] = null; }));
       } else if (asset.type === 'audio') {
         try {
           const audio = new global.Audio();
@@ -131,10 +144,19 @@ export function installMovieRuntime(runtime, global) {
   }
 
   function mountMovie(movie, installScripts) {
+    // Bundles with a movie-data.js pass null and the data arrives through the global.
+    if (!movie) {
+      movie = global.__swoofMovieData;
+      if (!movie) throw new Error('Missing movie data (movie-data.js)');
+      delete global.__swoofMovieData;
+    }
+    if (movie.player && runtime.playerId && movie.player !== runtime.playerId) {
+      global.console?.warn?.('swoof: this movie was converted by a different swf2js build than the player (swoof.js) it loaded. '
+        + 'Reconvert it, or convert it with --standalone to keep its own player.');
+    }
     const { stageWidth, stageHeight, frameRate, background, assets, symbolClasses, exportAssets } = movie;
-    const data = movie.timelineData || global.__swoofTimelineData;
+    const data = movie.timelineData;
     if (!data) throw new Error('Missing SWF timeline data');
-    if (!movie.timelineData) delete global.__swoofTimelineData;
     const { frameCount, scenes } = data;
     const anchorFrames = new Map();
     for (const [frameIndex, frame] of data.frames.entries()) {

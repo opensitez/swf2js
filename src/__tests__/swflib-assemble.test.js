@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { SWFLIB_BASE_SOURCE } from '../runtime/index.js';
-import { assembleSwflibSource } from '../runtime/swflib/assemble.js';
+import { assembleSwflibSource } from '../runtime/assemble-swooflib.js';
 
 describe('swflib assembly', () => {
   it('bundles the player modules into one classic script', () => {

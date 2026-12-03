@@ -54,6 +54,10 @@ export function transpileActionScript(tags, diagnostics, opts = {}) {
   if (opts.swfVersion > 0) nameSpellings = opts.swfVersion < 7 ? new Map() : null;
   const legacyButtonScripts = new Map();
   let hasButtonActions = false;
+  // Identical script bodies are emitted once (shared runtime only). Authors often paste the
+  // same clip with its onClipEvent code many times; each copy would otherwise be transpiled
+  // into its own function.
+  const bodies = sharedAvm1Runtime ? createBodyRegistry() : null;
 
   let frameIndex = 0;
 
@@ -70,7 +74,7 @@ export function transpileActionScript(tags, diagnostics, opts = {}) {
       tag.clipActions &&
       tag.clipActions.length
     ) {
-      const bound = wrapClipActions(tag, frameIndex, null, diagnostics, sharedAvm1Runtime, nameSpellings, previousTag);
+      const bound = wrapClipActions(tag, frameIndex, null, diagnostics, sharedAvm1Runtime, nameSpellings, previousTag, bodies);
       for (const w of bound) {
         avm1Scripts.push({ frameIndex, jsSource: w });
         jsFragments.push(w);
@@ -107,6 +111,7 @@ export function transpileActionScript(tags, diagnostics, opts = {}) {
       const wrapped = wrapAvm1Script(`frame ${frameIndex} DoAction`, meta.js, {
         frameIndex,
         sharedAvm1Runtime,
+        bodies,
       });
       avm1Scripts.push({ frameIndex, jsSource: wrapped });
       jsFragments.push(wrapped);
@@ -125,6 +130,7 @@ export function transpileActionScript(tags, diagnostics, opts = {}) {
       const wrapped = wrapAvm1Script(`sprite ${tag.spriteId} DoInitAction`, meta.js, {
         frameIndex,
         sharedAvm1Runtime,
+        bodies,
         init: true,
       });
       avm1Scripts.push({ frameIndex, spriteId: tag.spriteId, jsSource: wrapped });
@@ -138,9 +144,10 @@ export function transpileActionScript(tags, diagnostics, opts = {}) {
         } else if (raw.code === TAG.PlaceObject2 || raw.code === TAG.PlaceObject3) {
           // Sprite-internal PlaceObject may carry on(release) handlers.
           try {
-            const placed = decodeTag(raw, decodingContext, diagnostics);
+            // Studio's preview supplies sprite placements already decoded (studio/server/project-movie.js).
+            const placed = raw.decoded ?? decodeTag(raw, decodingContext, diagnostics);
             if (placed && placed.clipActions && placed.clipActions.length) {
-              const bound = wrapClipActions(placed, spriteFrame, tag.characterId, diagnostics, sharedAvm1Runtime, nameSpellings, previousSpriteTag);
+              const bound = wrapClipActions(placed, spriteFrame, tag.characterId, diagnostics, sharedAvm1Runtime, nameSpellings, previousSpriteTag, bodies);
               for (const w of bound) {
                 avm1Scripts.push({ frameIndex: spriteFrame, spriteId: tag.characterId, jsSource: w });
                 jsFragments.push(w);
@@ -166,6 +173,7 @@ export function transpileActionScript(tags, diagnostics, opts = {}) {
               spriteId: tag.characterId,
               frameIndex: spriteFrame,
               sharedAvm1Runtime,
+              bodies,
             }
           );
           avm1Scripts.push({ frameIndex: spriteFrame, spriteId: tag.characterId, jsSource: wrapped });
@@ -184,6 +192,7 @@ export function transpileActionScript(tags, diagnostics, opts = {}) {
           const wrapped = wrapAvm1Script(`sprite ${spriteId} DoInitAction`, meta.js, {
             spriteId,
             sharedAvm1Runtime,
+            bodies,
             init: true,
           });
           avm1Scripts.push({ frameIndex: spriteFrame, spriteId, jsSource: wrapped });
@@ -213,6 +222,11 @@ export function transpileActionScript(tags, diagnostics, opts = {}) {
     }
   }
 
+  if (bodies) {
+    for (let i = 0; i < jsFragments.length; i++) jsFragments[i] = bodies.resolve(jsFragments[i]);
+    for (const script of avm1Scripts) script.jsSource = bodies.resolve(script.jsSource);
+  }
+
   // AVM glue + game scripts only — swflib.js is emitted as a separate file by the bundle emitter
   const headerStubs = [];
   if (avm1Scripts.length > 0 || hasButtonActions) {
@@ -236,6 +250,53 @@ export function transpileActionScript(tags, diagnostics, opts = {}) {
     fullJs,
     legacyButtonScripts,
     needsSwflib: avm1Scripts.length > 0 || hasButtonActions || avm2Blocks.length > 0,
+  };
+}
+
+// Bodies smaller than this are cheaper to repeat than to share.
+const SHARED_BODY_MIN_LENGTH = 256;
+
+/**
+ * Shares transpiled bodies that occur more than once (keyed by their text without the
+ * leading label comment). Use sites get placeholders while scripts are transpiled;
+ * `resolve` then inlines bodies used once, exactly as before, and for repeated bodies
+ * defines one function at the first use and refers to it everywhere else.
+ */
+function createBodyRegistry() {
+  const uses = [];
+  const counts = new Map();
+  return {
+    /**
+     * @param {string} js - transpiled body
+     * @param {'direct'|'wrapped'} mode - `direct` passes the shared function itself;
+     *   `wrapped` gives each registration its own function object that calls it.
+     * @returns {{ definition: string, ref: string }} placeholders for the use site
+     */
+    share(js, mode) {
+      const fn = `function () {\n${indent(js)}\n}`;
+      if (js.length < SHARED_BODY_MIN_LENGTH) return { definition: '', ref: fn };
+      const key = js.replace(/^\s*\/\*[^\n]*\*\/\n/, '');
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+      const index = uses.push({ key, fn, mode }) - 1;
+      return { definition: `\u0000D${index}\u0000`, ref: `\u0000U${index}\u0000` };
+    },
+    /** Replace placeholders in emitted fragments. */
+    resolve(text) {
+      return text.replace(/\u0000([DU])(\d+)\u0000/g, (_, kind, index) => this.expand(kind, Number(index)));
+    },
+    names: new Map(),
+    expand(kind, index) {
+      const use = uses[index];
+      if (counts.get(use.key) === 1) return kind === 'D' ? '' : use.fn;
+      let name = this.names.get(use.key);
+      if (!name) {
+        name = `_avm1Body${this.names.size}`;
+        this.names.set(use.key, name);
+        use.defines = true;
+      }
+      if (kind === 'D') return use.defines ? `var ${name} = ${use.fn};\n` : '';
+      return use.mode === 'direct' ? name : `function () { return ${name}.apply(this, arguments); }`;
+    },
   };
 }
 
@@ -278,22 +339,27 @@ function linkedActionSource(bytecode, previousTag, bodyOffset = 0, bodyLength = 
  * @returns {string}
  */
 function wrapAvm1Script(label, body, opts = {}) {
-  const { frameIndex = 0, spriteId = null, init = false, sharedAvm1Runtime, clipRegistration, placementDepth } = opts;
+  const { frameIndex = 0, spriteId = null, init = false, sharedAvm1Runtime, clipRegistration, placementDepth, bodies } = opts;
   const parameters = clipRegistration ? 'initializeOnly, cloneSource, clone' : '';
-  const bodyFunction = `function (${parameters}) {\n${indent(body)}\n}`;
+  let bodyFunction = `function (${parameters}) {\n${indent(body)}\n}`;
+  let definition = '';
+  if (bodies && sharedAvm1Runtime && !clipRegistration) {
+    // Each registration keeps its own function object; only the body is shared.
+    ({ definition, ref: bodyFunction } = bodies.share(body, 'wrapped'));
+  }
   const fn = clipRegistration
     ? `_avm1MarkClipRegistration(${bodyFunction}, ${clipRegistration}, ${placementDepth})`
     : bodyFunction;
 
   if (init && spriteId == null) {
-    return `/* ${label} */\ntimeline.registerRootInitializer(${frameIndex}, ${fn});`;
+    return `/* ${label} */\n${definition}timeline.registerRootInitializer(${frameIndex}, ${fn});`;
   }
 
   if (sharedAvm1Runtime) {
     const registration = init
       ? `_avm1InitScript(${spriteId}, ${fn});`
       : `_avm1FrameScript(${spriteId}, ${frameIndex}, ${fn});`;
-    return `/* ${label} */\n${registration}`;
+    return `/* ${label} */\n${definition}${registration}`;
   }
 
   // Sprite-internal initializers still use their symbol's init clip.
@@ -334,7 +400,7 @@ function indent(src) {
  * @param {object} [previousTag]
  * @returns {string[]}
  */
-function wrapClipActions(place, frameIndex, hostSpriteId, diagnostics, sharedAvm1Runtime, nameSpellings, previousTag) {
+function wrapClipActions(place, frameIndex, hostSpriteId, diagnostics, sharedAvm1Runtime, nameSpellings, previousTag, bodies) {
   const name = String(place.name || '');
   const depth = Number.isInteger(place.depth) ? place.depth : null;
   if ((!name && depth == null) || !place.clipActions?.length) return [];
@@ -364,10 +430,11 @@ function wrapClipActions(place, frameIndex, hostSpriteId, diagnostics, sharedAvm
     const label = `clip ${name || `depth ${depth}`} ${handlers.join('+')} @${frameIndex}`;
     const keyCode = ca.keyCode != null ? (ca.keyCode | 0) : 0;
     if (sharedAvm1Runtime) {
-      const fn = `function () {\n${indent(meta.js)}\n}`;
+      // The runtime wraps the action per placement, so placements can share one body.
+      const { definition, ref } = bodies ? bodies.share(meta.js, 'direct') : { definition: '', ref: `function () {\n${indent(meta.js)}\n}` };
       out.push(
-        `/* ${label} */\n` +
-        `_avm1ClipAction(${hostSpriteId}, ${frameIndex}, ${nameLit}, ${charId}, ${ca.eventFlags | 0}, ${keyCode}, ${i}, ${fn}, ${depth});`
+        `/* ${label} */\n${definition}` +
+        `_avm1ClipAction(${hostSpriteId}, ${frameIndex}, ${nameLit}, ${charId}, ${ca.eventFlags | 0}, ${keyCode}, ${i}, ${ref}, ${depth});`
       );
       continue;
     }

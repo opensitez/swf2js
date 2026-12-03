@@ -14,7 +14,7 @@
 
 import { AbcReader } from './abc-reader.js';
 import { DiagnosticsCollector } from '../../util/diagnostics.js';
-import { hasSwoofBuiltin } from '../../runtime/swflib/flash.js';
+import { hasSwoofBuiltin } from '../../../swooflib/flash.js';
 import { structureCfg } from '../cfg-structurer.js';
 
 // Multiname kinds that pop runtime components from the operand stack

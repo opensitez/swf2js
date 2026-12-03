@@ -77,7 +77,7 @@ describe('Loader.unloadAndStop timer ownership', () => {
       };
       sandbox.window = sandbox;
       context = createContext(sandbox);
-      for (const path of [bundle.swflibPath, bundle.timelineDataPath, bundle.binaryDataPath, bundle.jsPath]) {
+      for (const path of [bundle.swflibPath, bundle.movieDataPath, bundle.binaryDataPath, bundle.jsPath]) {
         runInContext(readFileSync(path, 'utf8'), context);
       }
       const { builtins, packages } = sandbox.__swoof_swflib;

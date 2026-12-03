@@ -96,7 +96,7 @@ it('drives out of the Mario Kart Flash Championship menus and steers with held k
         return () => ((seed = Math.imul(1664525, seed) + 1013904223) >>> 0) / 0x100000000;
       })();
     `, realm);
-    for (const path of [bundle.swflibPath, bundle.timelineDataPath, bundle.binaryDataPath, bundle.jsPath]) {
+    for (const path of [bundle.swflibPath, bundle.movieDataPath, bundle.binaryDataPath, bundle.jsPath]) {
       if (path) runInContext(readFileSync(path, 'utf8'), realm, { filename: path });
     }
     for (const onLoad of windowListeners.load || []) onLoad();

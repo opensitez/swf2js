@@ -88,6 +88,12 @@ export function transpileAvm1WithMeta(bytecode, diagnostics, opts = {}) {
   };
 }
 
+// Values whose evaluation has no effects and does not depend on when it happens.
+const PUSH_LITERAL = /^(?:-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?|"(?:[^"\\]|\\.)*"|true|false|null|undefined|NaN|Infinity|-Infinity)$/;
+function isPushLiteral(value) {
+  return typeof value === 'string' && PUSH_LITERAL.test(value);
+}
+
 class Avm1Context {
   /**
    * @param {Uint8Array} bytecode
@@ -1542,6 +1548,8 @@ class Avm1Context {
   /** @returns {string} */
   _pop() {
     if (this._dynamicStack) {
+      const folded = this._foldLiteralPush();
+      if (folded !== null) return folded;
       const local = `_avm1Pop${this._dynamicPopCount++}`;
       this.lines.push(`var ${local} = _avm1Stack.pop();`);
       const known = this.stack.values.pop();
@@ -1621,13 +1629,56 @@ class Avm1Context {
     this.stack.push(`(${left} ${op} ${right})`);
   }
 
+  /**
+   * Runtime-stack pushes that are still the last emitted statement. Consecutive pushes share
+   * one `_avm1Stack.push(a, b, …)` call, and a pop that directly follows a literal push takes
+   * the literal instead of emitting both operations. `line` is the exact text last emitted,
+   * so any other statement, label, or block boundary in between disables both shortcuts.
+   * @returns {{ lines: string[], index: number, line: string, args: string[] }|null}
+   */
+  _openPushRun() {
+    const run = this._pushRun;
+    if (!run || run.lines !== this.lines || run.index !== this.lines.length - 1 || this.lines[run.index] !== run.line) return null;
+    return run;
+  }
+
+  _emitRuntimePush(value) {
+    const run = this._openPushRun();
+    if (run) {
+      run.args.push(value);
+      run.line = `_avm1Stack.push(${run.args.join(', ')});`;
+      this.lines[run.index] = run.line;
+      return;
+    }
+    const line = `_avm1Stack.push(${value});`;
+    this.lines.push(line);
+    this._pushRun = { lines: this.lines, index: this.lines.length - 1, line, args: [value] };
+  }
+
+  /** @returns {string|null} the literal popped without emitting code, or null */
+  _foldLiteralPush() {
+    const run = this._openPushRun();
+    const known = this.stack.values[this.stack.values.length - 1];
+    if (!run || run.args[run.args.length - 1] !== known || !isPushLiteral(known)) return null;
+    this.stack.values.pop();
+    run.args.pop();
+    if (run.args.length) {
+      run.line = `_avm1Stack.push(${run.args.join(', ')});`;
+      this.lines[run.index] = run.line;
+    } else {
+      this.lines.pop();
+      this._pushRun = null;
+    }
+    return known;
+  }
+
   _createRuntimeStack() {
     const context = this;
     return {
       values: [],
       get length() { return this.values.length; },
       push(value) {
-        if (value !== '__ENUM_TOP__') context.lines.push(`_avm1Stack.push(${value});`);
+        if (value !== '__ENUM_TOP__') context._emitRuntimePush(value);
         this.values.push(value);
         return this.values.length;
       },

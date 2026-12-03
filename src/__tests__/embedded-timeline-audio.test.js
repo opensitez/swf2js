@@ -93,7 +93,7 @@ describe('embedded timeline audio', () => {
       };
       sandbox.window = sandbox;
       context = createContext(sandbox);
-      for (const path of [bundle.swflibPath, bundle.timelineDataPath, bundle.binaryDataPath, bundle.jsPath]) {
+      for (const path of [bundle.swflibPath, bundle.movieDataPath, bundle.binaryDataPath, bundle.jsPath]) {
         runInContext(readFileSync(path, 'utf8'), context);
       }
       await Promise.resolve();

@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -63,7 +63,9 @@ function mountExport(bundle, omit, globals = {}, failedScript) {
   };
   sandbox.window = sandbox;
   const context = createContext(sandbox);
-  for (const file of ['swoof.js', 'timeline-data.js', ...(!omit ? ['binary-data.js'] : []), 'bundle.js']) {
+  // A single converted movie keeps swoof.js in its folder; batch runs share one beside it.
+  const player = existsSync(join(bundle, 'swoof.js')) ? 'swoof.js' : '../swoof.js';
+  for (const file of [player, 'movie-data.js', ...(!omit ? ['binary-data.js'] : []), 'bundle.js']) {
     runInContext(readFileSync(join(bundle, file), 'utf8'), context);
   }
   return { context, requests, href, sandbox, outlinedRects, rotations };

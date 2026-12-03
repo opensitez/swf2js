@@ -3,10 +3,11 @@
  * The browser file has no import statements.
  */
 import esbuild from 'esbuild';
-import { dirname } from 'path';
+import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 
-const dir = dirname(fileURLToPath(import.meta.url));
+// The runtime modules live in swooflib/ at the repository root, shared with Studio.
+const dir = join(dirname(fileURLToPath(import.meta.url)), '../../swooflib');
 
 export const SWFLIB_ENTRY = 'builtins.js';
 
@@ -23,7 +24,7 @@ export function assembleSwflibSource() {
     banner: {
       js: `/**
  * swoof swflib — shared SWF player.
- * Built from the ES modules in src/runtime/swflib.
+ * Built from the ES modules in swooflib/.
  * Loaded before bundle.js:
  *   <script src="swoof.js"></script>
  *   <script src="bundle.js"></script>

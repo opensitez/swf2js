@@ -58,7 +58,7 @@ it.each([
     };
     sandbox.window = sandbox;
     const realm = createContext(sandbox);
-    for (const path of [bundle.swflibPath, bundle.timelineDataPath, bundle.jsPath]) {
+    for (const path of [bundle.swflibPath, bundle.movieDataPath, bundle.jsPath]) {
       runInContext(readFileSync(path, 'utf8'), realm, { filename: path });
     }
     for (const fn of windowListeners.load ?? []) fn();

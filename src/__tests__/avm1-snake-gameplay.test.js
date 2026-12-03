@@ -59,7 +59,7 @@ it('paints and steers the original Snake using visible clones with numeric targe
     sandbox.window = sandbox;
     const realm = createContext(sandbox);
     runInContext('Math.random = () => 0.5;', realm);
-    for (const path of [bundle.swflibPath, bundle.timelineDataPath, bundle.jsPath]) {
+    for (const path of [bundle.swflibPath, bundle.movieDataPath, bundle.jsPath]) {
       runInContext(readFileSync(path, 'utf8'), realm, { filename: path });
     }
     await new Promise(resolve => setImmediate(resolve));

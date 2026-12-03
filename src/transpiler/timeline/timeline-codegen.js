@@ -1,4 +1,5 @@
-import { defineTextAdvancePixels, fontOutlineScale } from '../../runtime/swflib/glyph-metrics.js';
+import { defineTextAdvancePixels, fontOutlineScale } from '../../../swooflib/glyph-metrics.js';
+import { isEncodablePath, PathWriter } from '../../../swooflib/path-stream.js';
 
 /**
  * @fileoverview Emit browser timeline + display-list runtime JS.
@@ -963,12 +964,43 @@ export function serializeTimelineData(displayList, opts) {
     }
   }
   const scenes = displayList.scenes || [{ name: 'Scene 1', offset: 0, numFrames: frameCount }];
+  const geometry = opts.geometry ? encodeShapeGeometry(runtimeCharacters) : null;
   return {
     frames: JSON.stringify(frames, stripStreamDecodeData),
     characters: JSON.stringify(runtimeCharacters, stripStreamDecodeData),
     frameCount,
     scenes: JSON.stringify(scenes),
+    geometry: geometry ? JSON.stringify(geometry.map(piece => Buffer.from(piece).toString('base64'))) : null,
+    geometryPieces: geometry,
   };
+}
+
+// Raw bytes per geometry piece. Each piece becomes one base64 string in the timeline data.
+const GEOMETRY_PIECE_BYTES = 4 * 1024 * 1024;
+
+/**
+ * Replace shape paths with references into compact geometry pieces (see
+ * swooflib/path-stream.js). Morph shapes and paths with sub-twip coordinates stay as JSON.
+ * Replaces entries of `characters` with copies; the display list is not modified.
+ * @returns {Uint8Array[]|null} raw geometry pieces, or null when nothing was encoded
+ */
+function encodeShapeGeometry(characters) {
+  const writer = new PathWriter();
+  const pieces = [];
+  const flush = () => {
+    if (writer.length) pieces.push(writer.take());
+  };
+  for (const [id, info] of Object.entries(characters)) {
+    if (info?.type !== 'shape' || info.morph || !Array.isArray(info.draws) || !info.draws.length) continue;
+    if (!info.draws.every(draw => isEncodablePath(draw?.path))) continue;
+    if (writer.length >= GEOMETRY_PIECE_BYTES) flush();
+    characters[id] = {
+      ...info,
+      draws: info.draws.map(({ path, ...draw }) => ({ ...draw, p: [pieces.length, writer.path(path)] })),
+    };
+  }
+  flush();
+  return pieces.length ? pieces : null;
 }
 
 export function generateTimelineEngine(displayList, opts) {
@@ -976,7 +1008,7 @@ export function generateTimelineEngine(displayList, opts) {
   const buttonActionsLit = emitButtonActionTable(displayList.characters || {});
   if (opts.sharedFactory) {
     const movieData = data
-      ? `{ frames: ${data.frames}, characters: ${data.characters}, frameCount: ${data.frameCount}, scenes: ${data.scenes} }`
+      ? `{ frames: ${data.frames}, characters: ${data.characters}, frameCount: ${data.frameCount}, scenes: ${data.scenes}${data.geometry ? `, geometry: ${data.geometry}` : ''} }`
       : 'TIMELINE_DATA';
     const bridge = timelineBridgeSource(['bindConstructingDocument', 'resolveLinkedClass']);
     return `var { ${timelineFactoryBindings} } = __swoof_swflib.createTimelineEngine(
@@ -1025,6 +1057,8 @@ export function timelineEngineFactorySource() {
   return `(function (helpers) {
   return function createTimelineEngine(data, config, bridge, BUTTON_ACTIONS) {
     'use strict';
+    // Encoded shape geometry decodes lazily, the first time each path is read.
+    if (data.geometry) bridge.runtime.hydrateTimelineGeometry(data);
     var FRAMES = data.frames, CHARACTERS = data.characters, FRAME_COUNT = data.frameCount, SCENES = data.scenes;
     var EMBEDDED_TIMELINE = config.embedded, FRAME_RATE = config.frameRate, STAGE_WIDTH = config.stageWidth;
     var STAGE_HEIGHT = config.stageHeight, BACKGROUND = config.background, ASSETS = config.assets;
@@ -6348,6 +6382,7 @@ function timelineEngineBody(bridge) {
 
   var timeline = {
     scenes: SCENES,
+    frameCount: FRAME_COUNT,
     registerRootInitializer: function (frame, script) {
       (rootInitializers[frame] || (rootInitializers[frame] = [])).push(script);
     },
@@ -6530,7 +6565,10 @@ function timelineEngineBody(bridge) {
       }
       // 1) Advance main scene timeline only while playing
       if (this.playing) {
-        if (this.frame < FRAME_COUNT - 1) landRootFrame(this.frame + 1, null, false);
+        if (this.frame < FRAME_COUNT - 1) {
+          landRootFrame(this.frame + 1, null, false);
+          if (this.loop && this.frame === FRAME_COUNT - 1) this.setPlayback(true);
+        }
         else if (!this.loop) this.setPlayback(false);
         else if (FRAME_COUNT > 1) landRootFrame(0, null, false);
       }

@@ -3,7 +3,7 @@
  */
 
 import { createAvm2Runtime } from './avm2-runtime.js';
-import { assembleSwflibSource } from './swflib/assemble.js';
+import { assembleSwflibSource } from './assemble-swooflib.js';
 
 /** Shared SWF player API shim (geom, display, events, media, ui). */
 export const SWFLIB_BASE_SOURCE = assembleSwflibSource().trim();

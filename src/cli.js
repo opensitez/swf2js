@@ -37,7 +37,10 @@ const opts = {
   warnUnknown: false,
   inspect: false,       // --inspect: pretty-print parse output instead of transpiling
   swoof: 'file',
+  standalone: false,    // --standalone copies the player into each movie folder even in batch runs
   timelineDataMode: 'auto',
+  minify: true,         // --readable keeps generated JavaScript unminified
+  compactAudio: true,   // --wav-audio writes ADPCM sounds as WAV files
   omitEmbeddedSwfBytes: false,
   companionSwfUrls: [],
   blankCompanionSwfUrls: [],
@@ -67,6 +70,12 @@ for (let i = 0; i < args.length; i++) {
     opts.timelineDataMode = 'packed';
   } else if (args[i] === '--plain-timeline') {
     opts.timelineDataMode = 'plain';
+  } else if (args[i] === '--standalone') {
+    opts.standalone = true;
+  } else if (args[i] === '--readable') {
+    opts.minify = false;
+  } else if (args[i] === '--wav-audio') {
+    opts.compactAudio = false;
   } else if (args[i] === '--omit-embedded-swf-bytes') {
     opts.omitEmbeddedSwfBytes = true;
   } else if (args[i] === '--companion-swf') {
@@ -100,6 +109,18 @@ if (inputFiles.length === 0) {
 }
 
 const logger = new Logger({ verbose: opts.verbose, warnUnknown: opts.warnUnknown });
+
+// Default: bundle folder next to the SWF. -o overrides the parent directory.
+const outputParent = filePath => opts.outputDir != null ? opts.outputDir : dirname(resolve(filePath));
+
+// A movie converted on its own keeps its player in its folder. When one run converts several
+// movies into the same folder, they share one swoof.js there so the copies cannot drift.
+const moviesPerParent = new Map();
+for (const filePath of inputFiles) {
+  const parent = resolve(outputParent(filePath));
+  moviesPerParent.set(parent, (moviesPerParent.get(parent) ?? 0) + 1);
+}
+const sharesPlayer = filePath => !opts.standalone && moviesPerParent.get(resolve(outputParent(filePath))) > 1;
 
 // --- Process each file ---
 let anyFailed = false;
@@ -153,10 +174,7 @@ for (const filePath of inputFiles) {
       continue;
     }
 
-    // Default: bundle folder next to the SWF. -o overrides the parent directory.
-    const outParent = opts.outputDir != null
-      ? opts.outputDir
-      : dirname(resolve(filePath));
+    const outParent = outputParent(filePath);
 
     const embeddedSwfs = await precompileEmbeddedSwfs(symbolTable, diag);
     const companionSwfs = await precompileCompanionSwfs(filePath, opts.companionSwfUrls, diag,
@@ -175,7 +193,7 @@ for (const filePath of inputFiles) {
       outParent,
       diag,
       { usedNames: usedBundleNames, externalTimelineData: true, timelineDataMode: opts.timelineDataMode,
-        omitEmbeddedSwfBytes: opts.omitEmbeddedSwfBytes, swoof: opts.swoof }
+        omitEmbeddedSwfBytes: opts.omitEmbeddedSwfBytes, swoof: opts.swoof, sharedPlayer: sharesPlayer(filePath), minify: opts.minify, compactAudio: opts.compactAudio }
     );
     flushDiags();
 
@@ -248,17 +266,23 @@ Usage:
   swf2js [options] <file.swf> [file.swf ...]
   swf2js [options] <glob>            e.g. archive/Swf/*.swf
 
-By default each SWF writes a folder next to that file (same directory):
-  swf2js demos/neon-grid.swf → demos/neon-grid/index.html + swoof.js + bundle.js + assets/
-  swf2js archive/Swf/*.swf   → archive/Swf/<name>/ for each match
+By default each SWF writes a folder next to that file (same directory). A single movie keeps
+the player (swoof.js) in its own folder. When one run converts several movies into the same
+folder, they share one swoof.js written beside the movie folders:
+  swf2js demos/neon-grid.swf → demos/neon-grid/{index.html, swoof.js, movie-data.js, bundle.js, assets/}
+  swf2js archive/Swf/*.swf   → archive/Swf/swoof.js + archive/Swf/<name>/ for each match
 
 Options:
   --output-dir, -o <path>   Parent directory for output folders (default: beside each SWF)
   --swoof file|split        Player as one swoof.js (default) or modules in swoof/
+  --standalone              Copy the player into each movie folder even when converting
+                            several movies into one folder
   --inspect                 Pretty-print parse output instead of emitting
   --actionscript            Print transpiled ActionScript JS to stdout
-  --pack-timeline           Pack timeline data even for small movies (default: auto at 8 MiB)
-  --plain-timeline          Write readable timeline data for inspection or older browsers
+  --pack-timeline           Pack movie data even for small movies (default: auto from 512 KiB)
+  --plain-timeline          Write readable movie data for inspection or older browsers
+  --readable                Keep generated JavaScript unminified, for debugging
+  --wav-audio               Write ADPCM sounds as WAV files instead of decoding them at load
   --omit-embedded-swf-bytes Keep compiled child movies and omit their original ByteArray data
   --companion-swf <path>    Explicitly compile a package-relative SWF (repeatable)
   --companion-swf <url>=<file>

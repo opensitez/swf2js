@@ -63,7 +63,7 @@ it('keeps the authored Pacman gameplay loop running and uses the original maze c
     sandbox.window = sandbox;
     const realm = createContext(sandbox);
     runInContext('Math.random = () => 0.5;', realm);
-    for (const path of [bundle.swflibPath, bundle.timelineDataPath, bundle.jsPath]) {
+    for (const path of [bundle.swflibPath, bundle.movieDataPath, bundle.jsPath]) {
       runInContext(readFileSync(path, 'utf8'), realm, { filename: path });
     }
     for (const onLoad of listeners.load || []) onLoad();

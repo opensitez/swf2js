@@ -58,7 +58,7 @@ it('starts QWOP from empty Stage space and advances physics with keyboard input'
     };
     sandbox.window = sandbox;
     const realm = createContext(sandbox);
-    for (const path of [bundle.swflibPath, bundle.timelineDataPath, bundle.jsPath]) {
+    for (const path of [bundle.swflibPath, bundle.movieDataPath, bundle.jsPath]) {
       runInContext(readFileSync(path, 'utf8'), realm, { filename: path });
     }
     await new Promise(resolve => setImmediate(resolve));

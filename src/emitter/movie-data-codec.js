@@ -1,12 +1,20 @@
-import { gzipSync } from 'node:zlib';
+import { deflateRawSync, gzipSync } from 'node:zlib';
 
-const PACK_THRESHOLD_BYTES = 8 * 1024 * 1024;
+// Auto mode packs data from this size when packing saves at least a quarter of it.
+const PACK_THRESHOLD_BYTES = 512 * 1024;
+const PACK_MIN_SAVING = 0.25;
 
+// movie-data.js holds everything about a movie except code: the stage settings, asset
+// list, symbol classes, and the timeline (frames, characters, scenes, shape geometry).
+// bundle.js holds only transpiled code and mounts the movie from this data.
+//
 // A classic script can be loaded relative to index.html under file://. Only
 // the already-read bytes go through the browser decompressor.
-export function openPackedTimeline(payload) {
+// `geometry` holds deflated shape geometry pieces (see swooflib/path-stream.js); they are
+// decompressed here so the runtime receives raw bytes.
+export function openPackedMovieData(payload, geometry) {
   function fail(error) {
-    console.error('swoof: packed timeline', error);
+    console.error('swoof: packed movie data', error);
     function showError() {
       var message = document.createElement('p');
       message.setAttribute('role', 'alert');
@@ -18,40 +26,65 @@ export function openPackedTimeline(payload) {
   }
 
   if (typeof DecompressionStream !== 'function') {
-    fail(new Error('This browser cannot decode packed SWF timelines. Regenerate this bundle with --plain-timeline.'));
+    fail(new Error('This browser cannot decode packed movie data. Regenerate this bundle with --plain-timeline.'));
     return;
   }
 
-  Promise.resolve().then(function () {
-    var raw = atob(payload);
+  function bytesOf(base64) {
+    if (typeof Uint8Array.fromBase64 === 'function') return Uint8Array.fromBase64(base64);
+    var raw = atob(base64);
     var bytes = new Uint8Array(raw.length);
     for (var i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-    var gzip = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
-    return new Response(gzip).text();
-  }).then(function (json) {
-    globalThis.__swoofTimelineData = JSON.parse(json);
+    return bytes;
+  }
+  function inflate(base64, format) {
+    return new Response(new Blob([bytesOf(base64)]).stream().pipeThrough(new DecompressionStream(format)));
+  }
+
+  Promise.all([
+    inflate(payload, 'gzip').text(),
+    Promise.all((geometry || []).map(function (piece) {
+      return inflate(piece, 'deflate-raw').arrayBuffer().then(function (buffer) { return new Uint8Array(buffer); });
+    })),
+  ]).then(function (results) {
+    var data = JSON.parse(results[0]);
+    if (results[1].length) data.timelineData.geometry = results[1];
+    globalThis.__swoofMovieData = data;
     var script = document.createElement('script');
     script.src = 'bundle.js';
-    script.onerror = function () { fail(new Error('Unable to load bundle.js after decoding the SWF timeline.')); };
+    script.onerror = function () { fail(new Error('Unable to load bundle.js after decoding the movie data.')); };
     document.head.appendChild(script);
   }).catch(fail);
 }
 
-export function encodeTimelineDataScript(data, mode = 'plain') {
-  const json = `{
+/**
+ * @param {object} movie - descriptor: stage settings, assets, symbol classes, exports
+ * @param {object} data - serialized timeline (see serializeTimelineData)
+ * @param {'plain'|'auto'|'packed'} mode
+ */
+export function encodeMovieDataScript(movie, data, mode = 'plain') {
+  const descriptor = JSON.stringify(movie, null, 2).slice(0, -2);
+  const timeline = `
+  "timelineData": {
   "frames": ${data.frames},
   "characters": ${data.characters},
   "frameCount": ${data.frameCount},
-  "scenes": ${data.scenes}
-}`;
-  const raw = `globalThis.__swoofTimelineData = ${json};\n`;
+  "scenes": ${data.scenes}`;
+  // Plain data carries geometry as uncompressed base64 pieces.
+  const raw = `globalThis.__swoofMovieData = ${descriptor},${timeline}${data.geometry ? `,
+  "geometry": ${data.geometry}` : ''}
+  }
+};\n`;
   if (mode === 'plain' || (mode === 'auto' && Buffer.byteLength(raw) < PACK_THRESHOLD_BYTES)) {
     return { source: raw, packed: false };
   }
 
-  const payload = gzipSync(json).toString('base64');
-  const source = `globalThis.__swoof_swflib.openPackedTimeline(${JSON.stringify(payload)});\n`;
-  if (mode === 'auto' && Buffer.byteLength(source) >= Buffer.byteLength(raw)) {
+  // Packed data deflates each geometry piece on its own, which compresses far better
+  // than gzipping base64 text, and keeps every string under the piece size.
+  const payload = gzipSync(`${descriptor},${timeline}\n}\n}`).toString('base64');
+  const geometry = (data.geometryPieces || []).map(piece => deflateRawSync(piece).toString('base64'));
+  const source = `globalThis.__swoof_swflib.openPackedMovieData(${JSON.stringify(payload)}${geometry.length ? `, [\n${geometry.map(piece => JSON.stringify(piece)).join(',\n')}\n]` : ''});\n`;
+  if (mode === 'auto' && Buffer.byteLength(source) > Buffer.byteLength(raw) * (1 - PACK_MIN_SAVING)) {
     return { source: raw, packed: false };
   }
   return { source, packed: true };

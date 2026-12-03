@@ -52,7 +52,7 @@ async function mountRootMovie(version, tags, actionScript, extraSymbols = []) {
     const realm = createContext(sandbox);
     runInContext(readFileSync(bundle.swflibPath, 'utf8'), realm);
     const rawClass = sandbox.TextField;
-    runInContext(readFileSync(bundle.timelineDataPath, 'utf8'), realm);
+    runInContext(readFileSync(bundle.movieDataPath, 'utf8'), realm);
     runInContext(readFileSync(bundle.jsPath, 'utf8'), realm);
     await new Promise(resolve => setImmediate(resolve));
     outlines.length = device.length = clips.length = devicePositions.length = 0;

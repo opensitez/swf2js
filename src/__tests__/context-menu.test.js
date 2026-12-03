@@ -64,8 +64,16 @@ describe('Flash context menus', () => {
     expect(menu().children.map(element => element.textContent)).toEqual(['Instructions', undefined, 'Play', '✓  Loop', 'Rewind']);
     menu().children[2].dispatch('click');
     expect(timeline.playing).toBe(true);
+
+    timeline.playing = false;
+    timeline.loop = false;
+    timeline.frame = 2;
+    timeline.frameCount = 3;
+    timeline.gotoAndPlay = frame => { timeline.frame = frame - 1; timeline.playing = true; };
     open(20, 20);
-    expect(menu().children[2].attributes['aria-checked']).toBe('true');
+    menu().children[3].dispatch('click');
+    expect(timeline).toMatchObject({ loop: true, frame: 0, playing: true });
+
     commands.hideBuiltInItems();
     open(20, 20);
     expect(menu().children.map(element => element.textContent)).toEqual(['Instructions']);

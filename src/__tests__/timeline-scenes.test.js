@@ -47,6 +47,31 @@ function makeTimeline(fixtureFrames = frames, characters = {}, fixtureScript = '
 }
 
 describe('root timeline scenes', () => {
+  it('keeps looping when a stop action runs on the final root frame', () => {
+    const { main, timeline } = makeTimeline([{}, {}]);
+    main.addFrameScript(1, function () { this.stop(); });
+    timeline.enter();
+
+    timeline.tick();
+    expect(timeline.frame).toBe(1);
+    expect(timeline.playing).toBe(true);
+
+    timeline.tick();
+    expect(timeline.frame).toBe(0);
+    expect(timeline.playing).toBe(true);
+  });
+
+  it('stops at the final root frame when looping is disabled', () => {
+    const { main, timeline } = makeTimeline([{}, {}]);
+    main.addFrameScript(1, function () { this.stop(); });
+    timeline.loop = false;
+    timeline.enter();
+
+    timeline.tick();
+    expect(timeline.frame).toBe(1);
+    expect(timeline.playing).toBe(false);
+  });
+
   it('uses live Stage frame rates while keeping catch-up paints bounded', () => {
     const { timeline, main } = makeTimeline([{ places: [] }], {}, `
       main.animationFrames = [];

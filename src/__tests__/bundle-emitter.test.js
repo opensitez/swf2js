@@ -183,13 +183,13 @@ describe('bundle-emitter', () => {
     context.window = context;
     const html = readFileSync(bundle.htmlPath, 'utf8');
     const generated = readFileSync(bundle.jsPath, 'utf8');
-    expect(html.indexOf('timeline-data.js')).toBeLessThan(html.indexOf('bundle.js'));
+    expect(html.indexOf('movie-data.js')).toBeLessThan(html.indexOf('bundle.js'));
     expect(generated).toContain('__swoof_swflib.mountMovie(');
     expect(generated).not.toContain('function loadMovieAssets(');
     expect(generated).not.toContain('function renderDisplayList(');
     expect(generated).not.toContain('function hitTestButtonGeometry(');
     runInNewContext(readFileSync(bundle.swflibPath, 'utf8'), context);
-    runInNewContext(readFileSync(bundle.timelineDataPath, 'utf8'), context);
+    runInNewContext(readFileSync(bundle.movieDataPath, 'utf8'), context);
     runInNewContext(generated, context);
     load();
     await Promise.resolve();
@@ -354,7 +354,41 @@ describe('bundle-emitter', () => {
     expect(html).not.toContain('src="bundle.js"');
     const boot = readFileSync(split.swflibPath, 'utf8');
     expect(boot).toContain("import './builtins.js'");
-    expect(boot).toContain("await import(\"../timeline-data.js\")");
+    expect(boot).toContain("await import(\"../movie-data.js\")");
     expect(boot).toContain("await import(\"../bundle.js\")");
+  });
+
+  it('shares one player beside the movie folders unless standalone', () => {
+    const input = {
+      header: { frameSize: { xMin: 0, xMax: 400, yMin: 0, yMax: 300 }, frameRate: 12, frameCount: 1, version: 9, fileLength: 20 },
+      tags: [{ type: 'ShowFrame' }],
+      symbolTable: new SymbolTable(),
+      actionScript: { needsSwflib: false, fullJs: '', avm1Scripts: [], avm2Blocks: [] },
+    };
+    const diag = new DiagnosticsCollector();
+    const parent = join(tmp, 'shared-player');
+    const standalone = emit(input, 'one.swf', parent, diag, { externalTimelineData: true });
+    expect(existsSync(join(standalone.bundleDir, 'swoof.js'))).toBe(true);
+
+    // Reconverting with a shared player removes the movie's own copy.
+    const a = emit(input, 'one.swf', parent, diag, { externalTimelineData: true, sharedPlayer: true });
+    const b = emit(input, 'two.swf', parent, diag, { externalTimelineData: true, sharedPlayer: true });
+    expect(a.swflibPath).toBe(join(parent, 'swoof.js'));
+    expect(b.swflibPath).toBe(a.swflibPath);
+    expect(existsSync(join(a.bundleDir, 'swoof.js'))).toBe(false);
+    expect(readFileSync(a.htmlPath, 'utf8')).toContain('src="../swoof.js"');
+    const player = readFileSync(a.swflibPath, 'utf8');
+    const movieData = readFileSync(a.movieDataPath, 'utf8');
+    const id = /playerId = "([0-9a-f]+)"/.exec(player)[1];
+    expect(movieData).toMatch(new RegExp(`"player": ?"${id}"`));
+
+    const split = emit(input, 'three.swf', parent, diag, { externalTimelineData: true, sharedPlayer: true, swoof: 'split' });
+    expect(split.swflibPath).toBe(join(split.bundleDir, 'boot.js'));
+    expect(existsSync(join(parent, 'swoof', 'builtins.js'))).toBe(true);
+    expect(existsSync(join(split.bundleDir, 'swoof'))).toBe(false);
+    expect(readFileSync(split.htmlPath, 'utf8')).toContain('type="module" src="boot.js"');
+    const boot = readFileSync(split.swflibPath, 'utf8');
+    expect(boot).toContain("import '../swoof/builtins.js'");
+    expect(boot).toContain('await import("./movie-data.js")');
   });
 });

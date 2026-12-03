@@ -7,9 +7,10 @@ import { cpSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'fs';
 import { basename, dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { createHash } from 'node:crypto';
-import { encodeBitmap, encodeSound, encodeSoundStreamSegments } from './asset-encoder.js';
+import esbuild from 'esbuild';
+import { encodeBitmap, encodeSound, encodeSoundStreamSegments, transcodeWavToMp3 } from './asset-encoder.js';
 import { encodeBrowserFont } from './font-encoder.js';
-import { encodeTimelineDataScript, openPackedTimeline } from './timeline-data-codec.js';
+import { encodeMovieDataScript, openPackedMovieData } from './movie-data-codec.js';
 import { companionSwfKey, embeddedSwfFactorySource } from './embedded-swf.js';
 import { AVM1_RUNTIME_BOOTSTRAP, AVM1_RUNTIME_FACTORY_SOURCE, AVM1_RUNTIME_STUB, SWFLIB_SOURCE } from '../runtime/index.js';
 import { AVM2_RUNTIME_BOOTSTRAP, AVM2_RUNTIME_STUB, createAvm2Runtime } from '../runtime/avm2-runtime.js';
@@ -77,8 +78,8 @@ export function backgroundFromTags(tags) {
  * @param {string} swfPath
  * @param {string} outputDir - parent directory (bundle goes in a basename subfolder)
  * @param {DiagnosticsCollector} diagnostics
- * @param {{ usedNames?: Set<string>, externalTimelineData?: boolean, timelineDataMode?: 'plain'|'auto'|'packed', omitEmbeddedSwfBytes?: boolean }} [opts]
- * @returns {{ bundleDir: string, assetCount: number, htmlPath: string, jsPath: string, swflibPath: string, timelineDataPath: string|null, binaryDataPath: string|null, packedTimelineData: boolean }}
+ * @param {{ usedNames?: Set<string>, externalTimelineData?: boolean, timelineDataMode?: 'plain'|'auto'|'packed', omitEmbeddedSwfBytes?: boolean, minify?: boolean, compactAudio?: boolean }} [opts]
+ * @returns {{ bundleDir: string, assetCount: number, htmlPath: string, jsPath: string, swflibPath: string, movieDataPath: string|null, binaryDataPath: string|null, packedTimelineData: boolean }}
  */
 export function emit(input, swfPath, outputDir, diagnostics, opts = {}) {
   const { header, tags, symbolTable, actionScript } = input;
@@ -88,15 +89,18 @@ export function emit(input, swfPath, outputDir, diagnostics, opts = {}) {
   // Fresh assets folder each emit so deleted characters do not linger
   rmSync(join(bundleDir, 'assets'), { recursive: true, force: true });
   const assetsDir = join(bundleDir, 'assets');
+  mkdirSync(assetsDir, { recursive: true });
   const stageW = Math.max(1, Math.round((header.frameSize.xMax - header.frameSize.xMin) / 20));
   const stageH = Math.max(1, Math.round((header.frameSize.yMax - header.frameSize.yMin) / 20));
   const frameRate = header.frameRate || 24;
   const frameCount = header.frameCount || 1;
 
-  const displayList = buildDisplayList(tags, symbolTable, diagnostics, {
+  // Swoof Studio's preview passes a display list built from a project, with its assets
+  // already written (studio/server/project-movie.js); SWF input is converted here.
+  const displayList = input.displayList ?? buildDisplayList(tags, symbolTable, diagnostics, {
     sharedAvm1Runtime: true, swfVersion: header.version, legacyButtonScripts: actionScript.legacyButtonScripts,
   });
-  const assetManifest = writeMovieAssets(tags, symbolTable, displayList, assetsDir, 'assets', diagnostics);
+  const assetManifest = input.assetManifest ?? writeMovieAssets(tags, symbolTable, displayList, assetsDir, 'assets', diagnostics, !!opts.compactAudio);
   const symbolClasses = buildSymbolClasses(tags);
   const binaryPayloads = [];
   const binaryIndices = new Map();
@@ -111,11 +115,10 @@ export function emit(input, swfPath, outputDir, diagnostics, opts = {}) {
   const exportAssets = buildExportAssets(tags);
   const externalTimelineData = !!opts.externalTimelineData;
   const childMovies = emitEmbeddedMovies([...(input.embeddedSwfs || []), ...(input.companionSwfs || [])],
-    symbolClasses, assetsDir, 'assets', diagnostics, indexBinaryPayload);
+    symbolClasses, assetsDir, 'assets', diagnostics, indexBinaryPayload, { minify: !!opts.minify, compactAudio: !!opts.compactAudio });
   bindImportedSounds(tags, symbolTable, symbolClasses, assetManifest, displayList, childMovies.companionSounds);
   const retainFontLayout = !!(actionScript.needsSwflib || actionScript.avm2Blocks?.length);
-  const timelineData = serializeTimelineData(displayList, { frameCount, retainFontLayout });
-  const timelineDataScript = externalTimelineData ? encodeTimelineDataScript(timelineData, opts.timelineDataMode) : null;
+  const timelineData = serializeTimelineData(displayList, { frameCount, retainFontLayout, geometry: opts.compactGeometry !== false });
   if (opts.omitEmbeddedSwfBytes) {
     for (const [index] of childMovies.registrations) {
       if (index !== null) binaryPayloads[index] = null;
@@ -124,41 +127,41 @@ export function emit(input, swfPath, outputDir, diagnostics, opts = {}) {
   }
   const externalBinaryData = externalTimelineData && binaryPayloads.length > 0;
 
+  const movie = movieDescriptor({
+    stageW, stageH, frameRate, swfVersion: header.version, swfBytesTotal: header.fileLength, backgroundColor,
+    assetManifest, symbolClasses, linkedBinaryData, binaryPayloads, embeddedRegistrations: childMovies.registrations,
+    externalBinaryData, exportAssets,
+  });
+  // CLI bundles keep all movie data in movie-data.js; bundle.js then holds only code.
+  const timelineDataScript = externalTimelineData ? encodeMovieDataScript(movie, timelineData, opts.timelineDataMode) : null;
+
   const title = basename(swfPath).replace(/\.swf$/i, '');
   const swoof = opts.swoof === 'split' ? 'split' : 'file';
+  // A shared player lives once in the output folder, beside the movie folders, so every movie
+  // converted there runs the same copy. Standalone movies carry their own copy.
+  const sharedPlayer = !!opts.sharedPlayer;
   const html = buildHtml({ title, stageW, stageH, backgroundColor, externalTimelineData, externalBinaryData,
-    packedTimelineData: !!timelineDataScript?.packed, swoof });
+    packedTimelineData: !!timelineDataScript?.packed, swoof, sharedPlayer });
   const bundleJs = buildBundleJs({
-    stageW,
-    stageH,
-    frameRate,
+    movie,
     swfVersion: header.version,
-    swfBytesTotal: header.fileLength,
-    backgroundColor,
-    assetManifest,
     actionScriptJs: bundledActionScript(actionScript),
     timelineData,
     buttonActions: emitButtonActionTable(displayList.characters),
-    symbolClasses,
-    linkedBinaryData,
-    binaryPayloads,
-    embeddedRegistrations: childMovies.registrations,
     externalTimelineData,
-    externalBinaryData,
-    exportAssets,
   });
 
   const htmlPath = join(bundleDir, 'index.html');
   const jsPath = join(bundleDir, 'bundle.js');
-  const timelineDataPath = externalTimelineData ? join(bundleDir, 'timeline-data.js') : null;
+  const movieDataPath = externalTimelineData ? join(bundleDir, 'movie-data.js') : null;
   const binaryDataPath = externalBinaryData ? join(bundleDir, 'binary-data.js') : null;
   writeFileSync(htmlPath, html, 'utf8');
-  writeFileSync(jsPath, bundleJs, 'utf8');
+  writeFileSync(jsPath, finish(bundleJs, !!opts.minify), 'utf8');
   rmSync(join(bundleDir, 'swflib.js'), { force: true });
   const swflibPath = swoof === 'split'
-    ? writeSplitPlayer(bundleDir, { externalTimelineData, externalBinaryData, packedTimelineData: !!timelineDataScript?.packed })
-    : writeBundledPlayer(bundleDir);
-  if (timelineDataPath) writeFileSync(timelineDataPath, timelineDataScript.source, 'utf8');
+    ? writeSplitPlayer(bundleDir, { externalTimelineData, externalBinaryData, packedTimelineData: !!timelineDataScript?.packed }, sharedPlayer)
+    : writeBundledPlayer(bundleDir, !!opts.minify, sharedPlayer);
+  if (movieDataPath) writeFileSync(movieDataPath, timelineDataScript.source, 'utf8');
 
   if (binaryDataPath) {
     writeFileSync(binaryDataPath, `globalThis.__swoofBinaryData = ${JSON.stringify(binaryPayloads)};\n`, 'utf8');
@@ -172,13 +175,13 @@ export function emit(input, swfPath, outputDir, diagnostics, opts = {}) {
     htmlPath,
     jsPath,
     swflibPath,
-    timelineDataPath,
+    movieDataPath,
     binaryDataPath,
     packedTimelineData: !!timelineDataScript?.packed,
   };
 }
 
-const playerModuleDir = join(dirname(fileURLToPath(import.meta.url)), '../runtime/swflib');
+const playerModuleDir = join(dirname(fileURLToPath(import.meta.url)), '../../swooflib');
 
 function playerBindings(includeAvm2) {
   const avm2 = includeAvm2
@@ -188,7 +191,7 @@ function playerBindings(includeAvm2) {
 globalThis.__swoof_swflib.timelineHelpers = ${timelineHelpersSource()};
 globalThis.__swoof_swflib.createTimelineEngine = ${timelineEngineFactorySource()};
 globalThis.__swoof_swflib.createEmbeddedMovieRuntime = ${createEmbeddedMovieRuntime.toString()};
-globalThis.__swoof_swflib.openPackedTimeline = ${openPackedTimeline.toString()};
+globalThis.__swoof_swflib.openPackedMovieData = ${openPackedMovieData.toString()};
 (${installMovieRuntime.toString()})(globalThis.__swoof_swflib, globalThis);
 `;
 }
@@ -197,30 +200,53 @@ function sharedPlayerSource() {
   return `${SWFLIB_SOURCE}\n${playerBindings(false)}`;
 }
 
-function writeBundledPlayer(bundleDir) {
-  rmSync(join(bundleDir, 'swoof'), { recursive: true, force: true });
-  const path = join(bundleDir, 'swoof.js');
-  writeFileSync(path, sharedPlayerSource(), 'utf8');
+/**
+ * Identifies the player build. swoof.js records it and every movie descriptor carries it, so a
+ * movie warns when the shared player beside it comes from a different swf2js build.
+ */
+export const PLAYER_ID = createHash('sha256').update(sharedPlayerSource()).update(playerBindings(true)).digest('hex').slice(0, 16);
+const playerStamp = `globalThis.__swoof_swflib.playerId = ${JSON.stringify(PLAYER_ID)};\n`;
+
+// The minified player is the same for every movie, so it is built once per process.
+let minifiedPlayer = null;
+
+function writeBundledPlayer(bundleDir, minify = false, shared = false) {
+  const playerDir = shared ? dirname(bundleDir) : bundleDir;
+  removePlayerCopies(bundleDir, shared ? ['swoof.js', 'swoof', 'boot.js'] : ['swoof', 'boot.js']);
+  const path = join(playerDir, 'swoof.js');
+  const source = minify ? (minifiedPlayer ??= minifyScript(sharedPlayerSource())) : sharedPlayerSource();
+  writeFileSync(path, source + playerStamp, 'utf8');
   return path;
 }
 
-function writeSplitPlayer(bundleDir, movie) {
-  rmSync(join(bundleDir, 'swoof.js'), { force: true });
-  const outDir = join(bundleDir, 'swoof');
+/**
+ * Write the player as ES modules. Standalone: `swoof/` modules plus `swoof/boot.js` in the movie
+ * folder. Shared: `swoof/` modules beside the movie folders and the movie's own `boot.js`.
+ */
+function writeSplitPlayer(bundleDir, movie, shared = false) {
+  const outDir = join(shared ? dirname(bundleDir) : bundleDir, 'swoof');
+  removePlayerCopies(bundleDir, shared ? ['swoof.js', 'swoof', 'boot.js'] : ['swoof.js', 'boot.js']);
   rmSync(outDir, { recursive: true, force: true });
   mkdirSync(outDir, { recursive: true });
   for (const name of readdirSync(playerModuleDir)) {
     if (!name.endsWith('.js') || name === 'assemble.js') continue;
     cpSync(join(playerModuleDir, name), join(outDir, name));
   }
+  const movieDir = shared ? './' : '../';
   const loads = [];
-  if (movie.externalBinaryData) loads.push('../binary-data.js');
-  if (movie.externalTimelineData) loads.push('../timeline-data.js');
-  if (!movie.packedTimelineData) loads.push('../bundle.js');
-  const boot = `import './builtins.js';\n${playerBindings(true)}${loads.map(path => `await import(${JSON.stringify(path)});`).join('\n')}\n`;
-  const path = join(outDir, 'boot.js');
+  if (movie.externalBinaryData) loads.push(movieDir + 'binary-data.js');
+  if (movie.externalTimelineData) loads.push(movieDir + 'movie-data.js');
+  if (!movie.packedTimelineData) loads.push(movieDir + 'bundle.js');
+  const builtins = shared ? '../swoof/builtins.js' : './builtins.js';
+  const boot = `import '${builtins}';\n${playerBindings(true)}${playerStamp}${loads.map(path => `await import(${JSON.stringify(path)});`).join('\n')}\n`;
+  const path = join(shared ? bundleDir : outDir, 'boot.js');
   writeFileSync(path, boot, 'utf8');
   return path;
+}
+
+/** Remove player files a previous conversion left in the movie folder. */
+function removePlayerCopies(bundleDir, names) {
+  for (const name of names) rmSync(join(bundleDir, name), { recursive: true, force: true });
 }
 
 function bundledActionScript(actionScript) {
@@ -283,7 +309,21 @@ function bindImportedSounds(tags, symbolTable, symbolClasses, assetManifest, dis
   for (const character of Object.values(displayList.characters)) bindFrameSounds(character.frames);
 }
 
-function emitEmbeddedMovies(movies, parentSymbolClasses, parentAssetsDir, parentAssetPrefix, diagnostics, indexBinaryPayload) {
+/**
+ * Minify generated JavaScript. Locals are renamed and whitespace removed; `keepNames` keeps
+ * every function and class `.name`, which Flash APIs such as getQualifiedClassName observe.
+ * esbuild leaves scopes that use `eval` or `with` unrenamed.
+ */
+export function minifyScript(source) {
+  return esbuild.transformSync(source, {
+    minify: true, keepNames: true, target: 'es2020', legalComments: 'none', charset: 'utf8',
+  }).code;
+}
+
+const finish = (source, minify) => (minify ? minifyScript(source) : source);
+
+function emitEmbeddedMovies(movies, parentSymbolClasses, parentAssetsDir, parentAssetPrefix, diagnostics, indexBinaryPayload, output = {}) {
+  const { minify = false, compactAudio = false } = output;
   const registrations = [];
   const companionSounds = new Map();
   const usedFolders = new Set();
@@ -303,7 +343,7 @@ function emitEmbeddedMovies(movies, parentSymbolClasses, parentAssetsDir, parent
     const script = `${assetPrefix}/${fileName}`;
     if (movie.factorySource != null) {
       mkdirSync(assetsDir, { recursive: true });
-      writeFileSync(join(assetsDir, fileName), movie.factorySource, 'utf8');
+      writeFileSync(join(assetsDir, fileName), finish(movie.factorySource, minify), 'utf8');
       registrations.push([null, script, 0, 0, movie.companionUrl]);
       continue;
     }
@@ -315,7 +355,7 @@ function emitEmbeddedMovies(movies, parentSymbolClasses, parentAssetsDir, parent
     const displayList = buildDisplayList(tags, symbolTable, diagnostics, {
       sharedAvm1Runtime: true, swfVersion: header.version, legacyButtonScripts: actionScript.legacyButtonScripts,
     });
-    const assetManifest = writeMovieAssets(tags, symbolTable, displayList, assetsDir, assetPrefix, diagnostics);
+    const assetManifest = writeMovieAssets(tags, symbolTable, displayList, assetsDir, assetPrefix, diagnostics, compactAudio);
     assetCount += assetManifest.filter(asset => asset.path).length;
     const symbolClasses = buildSymbolClasses(tags);
     const exportAssets = buildExportAssets(tags);
@@ -327,7 +367,7 @@ function emitEmbeddedMovies(movies, parentSymbolClasses, parentAssetsDir, parent
       }
       companionSounds.set(movie.companionUrl, sounds);
     }
-    const children = emitEmbeddedMovies(movie.embeddedSwfs, symbolClasses, assetsDir, assetPrefix, diagnostics, indexBinaryPayload);
+    const children = emitEmbeddedMovies(movie.embeddedSwfs, symbolClasses, assetsDir, assetPrefix, diagnostics, indexBinaryPayload, output);
     assetCount += children.assetCount;
     registrations.push(...children.registrations);
     const factory = embeddedSwfFactorySource({
@@ -336,10 +376,10 @@ function emitEmbeddedMovies(movies, parentSymbolClasses, parentAssetsDir, parent
       sourceBytes: header.fileLength || movie.bytes?.length || 0,
       linkedBinaryData: linkedBinaryDataFor(symbolClasses, symbolTable, indexBinaryPayload),
       exportAssets,
-      timelineJs: generateTimelineEngine(displayList, { frameRate, frameCount, stageW, stageH, embedded: true, sharedFactory: true }),
+      timelineJs: generateTimelineEngine(displayList, { frameRate, frameCount, stageW, stageH, embedded: true, sharedFactory: true, geometry: true }),
       actionScriptJs: bundledActionScript(actionScript),
     });
-    writeFileSync(join(assetsDir, fileName), `document.currentScript._swoofMovieFactory = ${factory};\n`, 'utf8');
+    writeFileSync(join(assetsDir, fileName), finish(`document.currentScript._swoofMovieFactory = ${factory};\n`, minify), 'utf8');
     const registration = [
       movie.bytes ? indexBinaryPayload(Buffer.from(movie.bytes).toString('base64')) : null,
       script, movie.bytes?.length ?? 0, header.version,
@@ -350,7 +390,34 @@ function emitEmbeddedMovies(movies, parentSymbolClasses, parentAssetsDir, parent
   return { registrations, assetCount, companionSounds };
 }
 
-function writeMovieAssets(tags, symbolTable, displayList, assetsDir, assetPrefix, diagnostics) {
+/**
+ * Write an encoded sound. With `compactAudio`, ADPCM sounds stay compressed in a classic
+ * script (about 4× smaller than WAV) that the runtime decodes while loading, and sounds from
+ * lossy voice codecs are re-encoded as MP3 (about 8× smaller than WAV).
+ * @returns {{ fileName: string, encoding?: string, mimeType?: string }}
+ */
+function writeSoundFile(assetsDir, baseName, encoded, compactAudio) {
+  if (compactAudio && encoded.voiceCodec) {
+    const mp3 = transcodeWavToMp3(encoded.data);
+    if (mp3) {
+      const fileName = `${baseName}.mp3`;
+      writeFileSync(join(assetsDir, fileName), mp3);
+      return { fileName, mimeType: 'audio/mpeg' };
+    }
+  }
+  if (compactAudio && encoded.adpcm) {
+    const { blocks, ...settings } = encoded.adpcm;
+    const audio = { ...settings, blocks: blocks.map(block => Buffer.from(block).toString('base64')) };
+    const fileName = `${baseName}.js`;
+    writeFileSync(join(assetsDir, fileName), `document.currentScript._swoofAudio = ${JSON.stringify(audio)};\n`, 'utf8');
+    return { fileName, encoding: 'adpcm' };
+  }
+  const fileName = `${baseName}.${encoded.ext}`;
+  writeFileSync(join(assetsDir, fileName), encoded.data);
+  return { fileName };
+}
+
+function writeMovieAssets(tags, symbolTable, displayList, assetsDir, assetPrefix, diagnostics, compactAudio = false) {
   mkdirSync(assetsDir, { recursive: true });
   const jpegTablesTag = tags.find(t => t.type === 'JPEGTables');
   const jpegTables = jpegTablesTag ? jpegTablesTag.data : null;
@@ -403,14 +470,14 @@ function writeMovieAssets(tags, symbolTable, displayList, assetsDir, assetPrefix
         if (encoded.warning) {
           diagnostics.warn(encoded.warning, 'emit', { characterId: id, codecId: char.codecId });
         }
-        const fileName = `sound_${id}.${encoded.ext}`;
+        const { fileName, encoding, mimeType } = writeSoundFile(assetsDir, `sound_${id}`, encoded, compactAudio);
         const relPath = `${assetPrefix}/${fileName}`;
-        writeFileSync(join(assetsDir, fileName), encoded.data);
         assetManifest.push({
           id,
           type: 'audio',
-          mimeType: encoded.mimeType,
+          mimeType: mimeType ?? encoded.mimeType,
           path: relPath,
+          ...(encoding ? { encoding } : {}),
           sampleRate: encoded.sampleRate ?? (char.sampleRate || 44100),
           sampleCount: encoded.sampleCount ?? (char.sampleCount || 0),
         });
@@ -457,11 +524,11 @@ function writeMovieAssets(tags, symbolTable, displayList, assetsDir, assetPrefix
       if (encoded.warning) diagnostics.warn(encoded.warning, 'emit', spriteId == null
         ? undefined : { characterId: spriteId, stream: true });
       if (!encoded.data.length) continue;
-      const fileName = `${prefix}${index ? '_' + index : ''}.${encoded.ext}`;
-      writeFileSync(join(assetsDir, fileName), encoded.data);
+      const { fileName, encoding, mimeType } = writeSoundFile(assetsDir, `${prefix}${index ? '_' + index : ''}`, encoded, compactAudio);
       assetManifest.push({
         id: index ? nextSegmentId-- : baseId,
-        type: 'audio', mimeType: encoded.mimeType, path: `${assetPrefix}/${fileName}`,
+        type: 'audio', mimeType: mimeType ?? encoded.mimeType, path: `${assetPrefix}/${fileName}`,
+        ...(encoding ? { encoding } : {}),
         stream: true, ...(spriteId == null ? {} : { spriteStream: spriteId }),
         streamSync: encoded.streamSync,
         ...(segments.length > 1 ? { streamStart: start, streamEnd: end } : {}),
@@ -489,12 +556,12 @@ function writeMovieAssets(tags, symbolTable, displayList, assetsDir, assetPrefix
  */
 function buildHtml(opts) {
   const { title, stageW, stageH, backgroundColor,
-    externalTimelineData, externalBinaryData, packedTimelineData, swoof } = opts;
+    externalTimelineData, externalBinaryData, packedTimelineData, swoof, sharedPlayer } = opts;
   const scriptFiles = swoof === 'split'
-    ? [{ src: 'swoof/boot.js', module: true }]
-    : ['swoof.js',
+    ? [{ src: sharedPlayer ? 'boot.js' : 'swoof/boot.js', module: true }]
+    : [sharedPlayer ? '../swoof.js' : 'swoof.js',
       ...(externalBinaryData ? ['binary-data.js'] : []),
-      ...(externalTimelineData ? ['timeline-data.js'] : []),
+      ...(externalTimelineData ? ['movie-data.js'] : []),
       ...(packedTimelineData ? [] : ['bundle.js'])].map(src => ({ src, module: false }));
   const scripts = scriptFiles.map(file => `  <script${file.module ? ' type="module"' : ''} src="${file.src}"></script>`).join('\n');
   return `<!DOCTYPE html>
@@ -586,30 +653,36 @@ ${scripts}
  * @param {object} opts
  * @returns {string}
  */
-function buildBundleJs(opts) {
+function movieDescriptor(opts) {
   const {
-    stageW, stageH, frameRate, swfVersion, swfBytesTotal, backgroundColor,
-    assetManifest, actionScriptJs, timelineData, buttonActions,
+    stageW, stageH, frameRate, swfVersion, swfBytesTotal, backgroundColor, assetManifest,
     symbolClasses = [], linkedBinaryData = [], binaryPayloads = [], embeddedRegistrations = [],
-    externalTimelineData = false, externalBinaryData = false, exportAssets = [],
+    externalBinaryData = false, exportAssets = [],
   } = opts;
-  const movie = {
+  return {
     stageWidth: stageW, stageHeight: stageH, frameRate, background: backgroundColor,
     swfVersion: swfVersion || 0, swfBytesTotal: swfBytesTotal || 0,
     assets: assetManifest, symbolClasses, exportAssets, linkedBinaryData,
     embeddedMovies: embeddedRegistrations,
     binaryPayloads: externalBinaryData ? null : binaryPayloads,
+    player: PLAYER_ID,
   };
+}
+
+function buildBundleJs(opts) {
+  const { movie, swfVersion, actionScriptJs, timelineData, buttonActions, externalTimelineData = false } = opts;
   const data = externalTimelineData ? 'null' :
-    `{ frames: ${timelineData.frames}, characters: ${timelineData.characters}, frameCount: ${timelineData.frameCount}, scenes: ${timelineData.scenes} }`;
+    `{ frames: ${timelineData.frames}, characters: ${timelineData.characters}, frameCount: ${timelineData.frameCount}, scenes: ${timelineData.scenes}${timelineData.geometry ? `, geometry: ${timelineData.geometry}` : ''} }`;
   const bindings = `${timelineFactoryBindings}, root, loaded, ctx, canvas,
     bindConstructingDocument, resolveLinkedClass, STAGE_WIDTH, STAGE_HEIGHT, FRAME_RATE, BACKGROUND,
     ASSETS, SYMBOL_CLASSES, EXPORT_ASSETS`;
-  return `/* swoof generated movie */
-globalThis.__swoof_swflib.mountMovie({
+  // With external data, mountMovie reads the descriptor and timeline from movie-data.js.
+  const mounted = externalTimelineData ? 'null' : `{
   ...${JSON.stringify(movie, null, 2)},
   timelineData: ${data},
-}, function (connect) {
+}`;
+  return `/* swoof generated movie */
+globalThis.__swoof_swflib.mountMovie(${mounted}, function (connect) {
   'use strict';
   var { ${bindings} } = connect({
     ${timelineBridgeSource()},
