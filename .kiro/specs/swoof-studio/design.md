@@ -6,6 +6,8 @@ Swoof Studio is a Flash/Animate-style web animation editor that runs as a local 
 
 The editor authors `.swoof` JSON project files. These files encode stage settings, multi-scene timelines, nested symbol libraries, vector/bitmap/text display objects, motion tweens, interactive buttons, and frame labels in a single UTF-8 document. Rendering for both the authoring canvas and Preview Mode is provided by **swooflib** — the existing Flash-compatible Canvas 2D runtime in the same repository.
 
+swoof-studio lives alongside swf2js (the SWF transpiler CLI in `src/`) and swooflib (the Flash-compatible browser runtime in `swooflib/`). The editor never builds the display tree directly — it always goes through the adapter in `canvas.js`, which is the only browser module that imports swooflib.
+
 ### Design Principles
 
 - **Plain JS throughout.** No TypeScript, no bundler, no compilation phase. This keeps onboarding cost near zero and matches the existing swf2js codebase convention.
@@ -22,7 +24,7 @@ The editor authors `.swoof` JSON project files. These files encode stage setting
 
 ```
 ┌─────────────────────────────────────────────────────────┐
-│  Browser tab  (http://localhost:4820)                   │
+│  Browser tab  (http://localhost:4810)                   │
 │                                                         │
 │  index.js ──► model.js          pure document state     │
 │            ──► canvas.js         swooflib render adapter │
@@ -33,16 +35,25 @@ The editor authors `.swoof` JSON project files. These files encode stage setting
 │            ──► preview.js        Preview Mode routing    │
 │            ──► history.js        undo/redo               │
 │            ──► project-io.js     serialize/parse         │
+│            ──► audio.js          Web Audio preview sync  │
+│            ──► masks.js          mask relationship model │
+│            ──► scene-transition.js  transition preview   │
+│            ──► interaction-triggers.js  trigger model    │
+│            ──► frame-events.js   frame event dispatcher  │
+│            ──► arithmetic.js     calculator evaluation   │
+│            ──► numeric-fields.js inspector field helpers │
+│            ──► scripts.js        AVM1 script store       │
 └─────────────────────────────────────────────────────────┘
             HTTP (fetch / multipart)
 ┌─────────────────────────────────────────────────────────┐
-│  Node.js  studio/server.js  (port 4820)                 │
+│  Node.js  studio/server.js  (port 4810)                 │
 │                                                         │
 │  server/routes.js       route table                     │
 │  server/projects.js     .swoof CRUD                     │
 │  server/assets.js       binary upload + hash            │
 │  server/swf-import.js   swf2js parser → .swoof          │
 │  server/export.js       .swoof → HTML bundle / ZIP      │
+│  server/swf-export.js   studio project → SWF export     │
 └─────────────────────────────────────────────────────────┘
 ```
 
@@ -71,19 +82,36 @@ Entry point. Creates a `node:http` server, reads `SWOOF_PROJECTS_DIR` from the e
 #### `studio/server/routes.js`
 Pure routing table. Matches method + path pattern, delegates to the appropriate handler, and writes the HTTP response. No business logic.
 
-| Method | Path | Handler |
-|--------|------|---------|
-| GET | `/api/projects` | `projects.list` |
-| POST | `/api/projects` | `projects.create` |
-| GET | `/api/projects/:name` | `projects.read` |
-| PUT | `/api/projects/:name` | `projects.update` |
-| DELETE | `/api/projects/:name` | `projects.delete` |
-| POST | `/api/assets` | `assets.upload` |
-| POST | `/api/swf-import` | `swfImport.handle` |
-| POST | `/api/export/html` | `exportHandler.html` |
-| POST | `/api/export/zip` | `exportHandler.zip` |
+### Server API
 
-All routes respond with `Content-Type: application/json` unless streaming a binary (ZIP, HTML bundle). Error shapes: `{ error: string, details?: string }`.
+All routes are under `/api/` and exchange JSON, except raw uploads and media downloads. Errors use `{ error: { code, message } }` with matching HTTP status.
+
+| Route | Method | Purpose |
+|---|---|---|
+| `/api/projects` | GET | List projects: `{ id, name, revision, modified, bytes }[]` |
+| `/api/projects` | POST | Create project from `{ name, project? }`. Returns `{ id, revision }` |
+| `/api/projects/:id` | GET | Return assembled document, revision, part hashes, pending journal entries |
+| `/api/projects/:id` | PUT | Save. `If-Match: "<revision>"` required. Body: `{ project, parts }`. 409 on stale revision |
+| `/api/projects/:id` | DELETE | Delete project (confirmation required in editor) |
+| `/api/projects/:id/journal` | POST | Append one entry `{ base, seq, ops }`. 409 on sequence mismatch |
+| `/api/projects/:id/journal` | DELETE | Discard pending journal entries |
+| `/api/projects/:id/assets` | POST | Upload one file as raw request body; `X-File-Name` header carries the URI-encoded filename. Returns asset entry |
+| `/api/projects/:id/assets/:hash` | GET | Serve immutable asset bytes with `Cache-Control: immutable` |
+| `/api/swf/convert` | POST | Upload SWF as raw body. Returns `{ project, report }` |
+| `/api/projects/:id/export/swf` | POST | Export saved revision as SWF. `?bundle=1` also runs swf2js and returns ZIP |
+
+**Server error handling:**
+
+| Condition | HTTP status |
+|---|---|
+| Stale revision on PUT | 409 with current revision |
+| Asset upload > 50 MB | 413 |
+| SWF > 100 MB or > 256 MB decompressed | 413 with clear message |
+| Path traversal attempt | 400 |
+| Unknown `/api/` route | 404 |
+| Malformed JSON body | 400 with validation description |
+| Project not found | 404 |
+| Filesystem error on write | 500 |
 
 #### `studio/server/projects.js`
 CRUD for `.swoof` files in the Projects Dir.
@@ -146,6 +174,10 @@ For **HTML Bundle**: passes the project through `src/emitter/bundle-emitter.js` 
 
 For **ZIP Archive**: uses the Node.js `node:zlib` / `node:stream` pipeline or a pure-JS zip writer (no native addon) to package the `.swoof` file and all referenced Asset files.
 
+#### `studio/server/swf-export.js`
+
+Handles the studio project → SwfBuilder calls for SWF export. Translates a `SwoofProject` document back into the SWF tag stream, delegating shape, bitmap, text, and symbol encoding to the appropriate SwfBuilder APIs.
+
 ---
 
 ### Browser-Side Modules
@@ -159,6 +191,40 @@ The application controller. Owns the single mutable `state` object (see Data Mod
 - Schedules `canvas.js` re-renders after mutations
 - Runs the auto-save timer (60-second debounce from last edit)
 - Arbitrates between Edit Mode and Preview Mode — in Preview Mode all tool input is suppressed and pointer events are forwarded to `preview.js`
+
+#### `studio/src/audio.js`
+
+Manages Web Audio `AudioContext` voices during Preview Mode. For each `AudioClip` on the active scene or symbol timeline, it computes the frame-to-sample offset and schedules `AudioBufferSourceNode.start()` at the correct position when the Playhead enters the clip's frame span. When the Playhead leaves the span, the user pauses, or the editor is hidden, it calls `AudioBufferSourceNode.stop()`. Authoring scrubs trigger no audio. A failed audio decode logs a warning and leaves the project unchanged.
+
+#### `studio/src/masks.js`
+
+Stores `maskId` assignments and validates that mask chains contain no cycles. The rendering adapter in `display-frame.js` applies each mask by calling `swooflib.DisplayObject.mask = maskSource` on the target, using the mask source's evaluated geometry at the current frame. A hidden or blank mask source hides all its targets. Deleting a mask source clears all `maskId` references to it.
+
+#### `studio/src/scene-transition.js`
+
+Manages in-progress transitions. On a scene navigation action, it captures the outgoing stage as an offscreen canvas snapshot, begins revealing the destination from its configured start frame, and advances the transition by whole project frames per animation tick using the configured easing. The destination's events, audio, playhead, and input become active when the transition finishes. Stop or Exit Preview cancels any active transition immediately.
+
+#### `studio/src/interaction-triggers.js`
+
+Extended interaction trigger model (swipe, keyDown/keyUp, touchTap). Extends the basic click interaction with additional trigger types for richer button behaviors.
+
+#### `studio/src/frame-events.js`
+
+Maintains a dispatcher that the preview controller calls on each frame entry. It executes `FrameAction` entries in declared order, applying play/stop/goto/show/hide/toggle actions to the preview session's state. A `gotoFrame` or `gotoScene` action finishes the current action list immediately and enters the destination. Circular jump detection: after 100 iterations the preview halts and reports the loop location. Authoring scrubs never trigger frame events.
+
+#### `studio/src/arithmetic.js`
+
+Calculator evaluation for numeric inspector fields. Allows users to enter expressions like "120 + 40" or "width / 2" in numeric fields.
+
+#### `studio/src/numeric-fields.js`
+
+Inspector field validation and coercion helpers. Ensures numeric inputs are valid, coerces values to appropriate ranges, and handles special cases like percentages and negative values.
+
+#### `studio/src/scripts.js`
+
+AVM1 script store: bytecode (base64) + readable JS + attachment points. When the SWF import pipeline encounters an AVM1 block that is not a constant stop/play/goto, `swf-import.js` stores the original bytecode (base64) and SWF version in the project's `scripts` table, keyed by a content hash so identical bytecode is stored once. It calls `src/transpiler/avm1/avm1-transpiler.js` only to produce a readable JavaScript rendering for display. The editor shows script actions read-only in an Actions panel.
+
+When a project contains Script entries, Preview uses a server endpoint that compiles the project through the full swf2js transpile+emit pipeline into a temporary folder and serves it in an iframe. This path runs the same AVM1/AVM2 runtime as a published bundle, so scripted behavior in preview exactly matches the final exported output.
 
 #### `studio/src/model.js`
 
@@ -382,6 +448,7 @@ Manages zoom level, pan offset, keyboard shortcut dispatch, and the stage viewpo
  * @property {Asset[]} assets
  * @property {Symbol[]} symbols
  * @property {Scene[]} scenes
+ * @property {Record<string, StoredScript>} [scripts]  optional AVM1/AVM2 script table
  */
 
 /**
@@ -422,6 +489,9 @@ Manages zoom level, pan offset, keyboard shortcut dispatch, and the stage viewpo
  * @property {boolean} loop
  * @property {Layer[]} layers
  * @property {Element[]} elements
+ * @property {AudioClip[]} [audioClips]
+ * @property {FrameEvent[]} [events]
+ * @property {Transition} [transition]  entry transition for this scene
  */
 
 /**
@@ -445,6 +515,8 @@ Manages zoom level, pan offset, keyboard shortcut dispatch, and the stage viewpo
  * @property {PathCommand[]} [path]
  * @property {TextSpec} [text]
  * @property {ButtonSpec} [button]
+ * @property {string} [maskId]        ID of the mask source element, if this element is masked
+ * @property {ButtonAction[]} [interactions]  extended interaction triggers
  */
 
 /**
@@ -511,9 +583,8 @@ Manages zoom level, pan offset, keyboard shortcut dispatch, and the stage viewpo
 
 /**
  * @typedef {Object} ButtonAction
- * @property {'gotoScene'|'gotoFrame'|'play'|'stop'|'openURL'} type
- * @property {string} [target]   scene name, URL, etc.
- * @property {number} [frame]    for gotoFrame
+ * @property {InteractionTrigger} trigger
+ * @property {FrameAction} action
  */
 
 /**
@@ -526,6 +597,51 @@ Manages zoom level, pan offset, keyboard shortcut dispatch, and the stage viewpo
  * @property {number} greenOffset
  * @property {number} blueOffset
  * @property {number} alphaOffset
+ */
+
+/**
+ * @typedef {Object} AudioClip
+ * @property {string} assetId
+ * @property {number} startFrame   - 1-based, inclusive
+ * @property {number} endFrame     - 1-based, inclusive
+ * @property {boolean} loop
+ */
+
+/**
+ * @typedef {Object} FrameEvent
+ * @property {"timelineStart"|"frameEnter"} trigger
+ * @property {number} [frame]       - 1-based; only for frameEnter
+ * @property {FrameAction[]} actions
+ */
+
+/**
+ * @typedef {Object} FrameAction
+ * @property {"play"|"stop"|"gotoFrame"|"gotoScene"|"show"|"hide"|"toggleVisibility"|"script"} type
+ * @property {string|number} [target]
+ * @property {boolean} [play]
+ */
+
+/**
+ * @typedef {Object} Transition
+ * @property {"cut"|"crossfade"|"wipe"} type
+ * @property {number} durationFrames   - 1–600
+ * @property {"linear"|"easeIn"|"easeOut"|"easeInOut"} easing
+ */
+
+/**
+ * @typedef {Object} InteractionTrigger
+ * @property {"click"|"touchTap"|"swipe"|"keyDown"|"keyUp"} type
+ * @property {"up"|"down"|"left"|"right"} [direction]
+ * @property {string} [key]
+ */
+
+/**
+ * @typedef {Object} StoredScript
+ * @property {string} id
+ * @property {"avm1"} language
+ * @property {number} swfVersion
+ * @property {string} bytecode     - base64-encoded AVM1 bytecode
+ * @property {string} source       - readable JS produced by the swf2js transpiler (display only)
  */
 ```
 
@@ -577,6 +693,29 @@ Manages zoom level, pan offset, keyboard shortcut dispatch, and the stage viewpo
  * @property {string} reason
  */
 ```
+
+### Project folder storage
+
+The Server stores each project as a folder rather than a single file, so a save writes only what changed and atomic rename keeps `project.json` consistent:
+
+```
+<Projects_Dir>/
+  <projectId>/
+    project.json              — commit point: stage, name, revision, part hashes, asset entries
+    scenes/<id>.<hash>.json   — one scene: layers, elements, keyframes, events, audio clips
+    symbols/<id>.<hash>.json  — one symbol definition
+    assets/<sha256>.<ext>     — immutable media bytes
+    journal.ndjson            — JSON Patch entries since the last explicit save
+```
+
+**Atomic save sequence:**
+1. Write each changed part to a temp file; rename into place with its content-hash filename.
+2. Write `project.json` through a temp file and `rename` — this is the commit point.
+3. Truncate `journal.ndjson`; delete part files no longer referenced.
+
+A crash before step 2 leaves the previous `project.json` intact. The editor identifies changed parts by comparing each scene/symbol's serialized hash with hashes returned by the last load or save.
+
+**Journal:** The editor computes a JSON Patch between the last journaled snapshot and the current undo-history state, appends it to `journal.ndjson` at most once every 2 seconds and before page unload. On open, if journal entries exist for the current revision, the editor offers Recover or Discard. Replay applies the patches onto the saved document and validates with the project schema.
 
 ---
 
@@ -662,6 +801,28 @@ x = kfA.x + t * (kfB.x - kfA.x)
 rotation = kfA.rotation + t * shortestAngle(kfA.rotation, kfB.rotation)
 ```
 
+### Audio (preview only)
+
+`audio.js` manages Web Audio `AudioContext` voices during Preview Mode. For each `AudioClip` on the active scene or symbol timeline, it computes the frame-to-sample offset and schedules `AudioBufferSourceNode.start()` at the correct position when the Playhead enters the clip's frame span. When the Playhead leaves the span, the user pauses, or the editor is hidden, it calls `AudioBufferSourceNode.stop()`. Authoring scrubs trigger no audio. A failed audio decode logs a warning and leaves the project unchanged.
+
+### Masks
+
+`masks.js` stores `maskId` assignments and validates that mask chains contain no cycles. The rendering adapter in `display-frame.js` applies each mask by calling `swooflib.DisplayObject.mask = maskSource` on the target, using the mask source's evaluated geometry at the current frame. A hidden or blank mask source hides all its targets. Deleting a mask source clears all `maskId` references to it.
+
+### Scene transitions (preview only)
+
+`scene-transition.js` manages in-progress transitions. On a scene navigation action, it captures the outgoing stage as an offscreen canvas snapshot, begins revealing the destination from its configured start frame, and advances the transition by whole project frames per animation tick using the configured easing. The destination's events, audio, playhead, and input become active when the transition finishes. Stop or Exit Preview cancels any active transition immediately.
+
+### Frame events (preview only)
+
+`frame-events.js` maintains a dispatcher that the preview controller calls on each frame entry. It executes `FrameAction` entries in declared order, applying play/stop/goto/show/hide/toggle actions to the preview session's state. A `gotoFrame` or `gotoScene` action finishes the current action list immediately and enters the destination. Circular jump detection: after 100 iterations the preview halts and reports the loop location. Authoring scrubs never trigger frame events.
+
+### ActionScript scripts
+
+When the SWF import pipeline encounters an AVM1 block that is not a constant stop/play/goto, `swf-import.js` stores the original bytecode (base64) and SWF version in the project's `scripts` table, keyed by a content hash so identical bytecode is stored once. It calls `src/transpiler/avm1/avm1-transpiler.js` only to produce a readable JavaScript rendering for display. The editor shows script actions read-only in an Actions panel.
+
+When a project contains Script entries, Preview uses a server endpoint that compiles the project through the full swf2js transpile+emit pipeline into a temporary folder and serves it in an iframe. This path runs the same AVM1/AVM2 runtime as a published bundle, so scripted behavior in preview exactly matches the final exported output.
+
 ---
 
 ## Correctness Properties
@@ -715,6 +876,20 @@ rotation = kfA.rotation + t * shortestAngle(kfA.rotation, kfB.rotation)
 *For any* project that passes `validateProject`, the JSON string produced by `serializeProject` and then written and read back by the server's `projects.read` handler must also pass `validateProject`.
 
 **Validates: Requirements 1.9, 1.10, 11.8**
+
+### Property 9: Frame event idempotence
+
+*For any* scene and frame N, executing the Frame_Events attached to frame N a second time (e.g. on a loop re-entry) SHALL produce the same observable side effects as the first entry.
+
+**Validates: Requirements 4.11**
+
+---
+
+### Property 10: Mask chain consistency
+
+*For any* mask chain A → B → C (A masks B, B masks C), hiding element A in the document model SHALL cause both B and C to be hidden in the rendered output, regardless of the order in which the adapter processes the chain.
+
+**Validates: Requirements 3.15**
 
 ---
 
@@ -796,6 +971,31 @@ Unit tests cover pure functions in the browser-side modules by importing them di
 - Import report lists unsupported tags with correct tag type and frame number
 - Corrupt SWF bytes cause `importSwf` to throw rather than return a partial project
 
+**`audio.js`**
+- Audio_Clip frame-to-sample offset computation
+- Silence on pause/hide — `AudioBufferSourceNode.stop()` is called when the playhead leaves the clip span
+- No audio triggered during authoring scrubs
+
+**`masks.js`**
+- Chain validation rejects cycles (A masks B, B masks A)
+- Cycle detection works for chains of length 3 or more
+- Deleting a mask source clears all `maskId` references to it in the project
+
+**`scene-transition.js`**
+- Timing math: frame count per animation tick matches configured easing
+- Easing calculations for linear, easeIn, easeOut, easeInOut
+- Cancellation on new navigation discards the in-progress transition immediately
+
+**`frame-events.js`**
+- Dispatch order: actions execute in declared order within each `FrameEvent`
+- `gotoFrame`/`gotoScene` exits the current action list immediately on encounter
+- Circular-jump detection halts preview and reports loop location after 100 iterations
+
+**`scripts.js`**
+- Bytecode deduplication: uploading identical bytecode twice produces one `scripts` table entry
+- Attachment-point storage associates script IDs with correct frame/element
+- Schema validation rejects entries with missing `bytecode` or `language` fields
+
 ### Integration Tests (Node.js, Vitest)
 
 Integration tests start the actual HTTP server against a temp Projects Dir.
@@ -808,6 +1008,10 @@ Integration tests start the actual HTTP server against a temp Projects Dir.
 - `POST /api/swf-import` with a minimal SWF returns a project with `format === 'swoof'`
 - `POST /api/export/zip` returns a valid ZIP with the `.swoof` file inside
 - 404 on unknown project name, 400 on malformed JSON body, 400 on schema-invalid project
+- Journal append/replay: append 10 entries, crash-simulate (kill server), reopen, verify recovery
+- Revision conflict: simulate two concurrent editors, verify 409 on the second save
+- Asset deduplication: upload identical bytes twice, verify one file on disk
+- SWF conversion size limit: submit a padded SWF above 100 MB, verify 413
 
 ### Browser Tests (Playwright)
 
@@ -837,3 +1041,5 @@ Property tests run a minimum of 100 iterations per property.
 - **Property 6** — Generate a synthetic SWF tag stream with known placed character IDs. Assert the union of imported element IDs and report character IDs equals the input set.
 - **Property 7** — Generate random project + frame N. Assert `evaluateFrame` from the scrub path and from a simulated preview tick return deep-equal poses.
 - **Property 8** — Generate random valid project. Assert `serializeProject` produces JSON that passes `validateProject` when parsed.
+- **Property 9** — Generate random scene + frame N with attached Frame_Events. Execute the frame events twice. Assert both executions produce the same observable side effects.
+- **Property 10** — Generate random mask chains of varying depth. Assert hiding the root mask source causes all dependent elements to be absent from the rendered output, regardless of adapter processing order.

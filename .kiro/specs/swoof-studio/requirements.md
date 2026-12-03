@@ -2,7 +2,7 @@
 
 ## Introduction
 
-Swoof Studio is a Flash/Animate-style web animation editor delivered as a local Node.js server (`npm run swoof-studio` or `npx swoof-studio`). It opens in a browser at `http://localhost:4820`. The editor authors `.swoof` JSON project files containing stages, multi-scene timelines, named layers, nested symbol libraries, vector/bitmap/text objects, tweens, and interactive buttons. Rendering is handled by swooflib, the existing Flash-compatible Canvas 2D runtime in the same repository. The editor requires no build step and uses plain ES modules in the browser alongside a Node.js HTTP server.
+Swoof Studio is a Flash/Animate-style web animation editor delivered as a local Node.js server (`npm run swoof-studio` or `npx swoof-studio`). It opens in a browser at `http://localhost:4810`. The editor authors `.swoof` JSON project files containing stages, multi-scene timelines, named layers, nested symbol libraries, vector/bitmap/text objects, tweens, and interactive buttons. swoof-studio lives alongside swf2js (the SWF transpiler CLI in `src/`) and swooflib (the Flash-compatible browser runtime in `swooflib/`). The editor uses swooflib for all rendering — it constructs swooflib display objects from the document model at each frame and calls `renderDisplayTree()`. The native project format is `.swoof` JSON. The server stores projects as folders with hashed parts for atomic saves and incremental updates. Rendering is handled by swooflib, the existing Flash-compatible Canvas 2D runtime in the same repository. The editor requires no build step and uses plain ES modules in the browser alongside a Node.js HTTP server.
 
 ## Glossary
 
@@ -27,8 +27,8 @@ Swoof Studio is a Flash/Animate-style web animation editor delivered as a local 
 - **SimpleButton**: An interactive button with Up, Over, Down, and Hit states, backed by swooflib `SimpleButton`.
 - **Button_Action**: A declarative event handler on a SimpleButton (go to scene, go to frame, play, stop, open URL).
 - **SWF**: A binary Adobe Flash file; source format for the import pipeline.
-- **Asset**: Any external file (PNG, JPEG, GIF, SWF) uploaded to the Server and stored alongside a Project.
-- **Projects_Dir**: The configurable filesystem directory where the Server stores Project and Asset files.
+- **Asset**: Any external file (PNG, JPEG, GIF, WAV, MP3, Ogg, FLAC, M4A, or SWF) uploaded to the Server and stored alongside a Project.
+- **Projects_Dir**: The configurable filesystem directory where the Server stores project folders (default `./studio-projects`, override via `SWOOF_PROJECTS_DIR` or `--projects`).
 - **Preview_Mode**: An in-editor playback mode that runs swooflib rendering and enables button interactions.
 - **Scrubbing**: Manual dragging of the playhead through Timeline frames.
 - **Frame_Label**: A named bookmark attached to a specific frame in a Timeline.
@@ -39,6 +39,14 @@ Swoof Studio is a Flash/Animate-style web animation editor delivered as a local 
 - **swf2js**: The SWF parser and decoder in the sibling `src/` directory used for SWF import.
 - **swooflib**: The Flash-compatible browser runtime in the sibling `swooflib/` directory used for Preview_Mode rendering.
 - **HTML_Bundle**: A self-contained HTML/JS export produced by the swf2js transpile pipeline.
+- **Journal**: An append-only NDJSON file of JSON Patch entries recording edits since the last explicit save, enabling recovery after a crash or closed tab.
+- **Import_Report**: A structured listing of SWF features that were approximated (converted with visible differences) or dropped (not converted) during import.
+- **Frame_Event**: A typed action (play, stop, goto frame, goto scene, show/hide element, run script) attached to a frame entry or timeline start.
+- **Interaction_Trigger**: The input event that activates a button — click/tap (default), touch tap, directional swipe, key press, or key release.
+- **Mask**: A closed vector element used as a clipping region for one or more other elements; several targets can share one source, and mask chains intersect.
+- **Audio_Clip**: A placed reference to an audio Asset on a timeline, with configurable start frame, end frame, and loop setting.
+- **Script**: A stored ActionScript bytecode block imported from a SWF, kept at its original attachment point (frame, button, clip event) with a readable JavaScript rendering for display.
+- **Transition**: A visual effect (cut, crossfade, or wipe) applied when navigating from one Scene to another in Preview_Mode.
 
 ---
 
@@ -60,6 +68,12 @@ Swoof Studio is a Flash/Animate-style web animation editor delivered as a local 
 8. WHEN the user loads a Project, THE Server SHALL read the named `.swoof` file from the Projects_Dir and return its JSON to the Editor.
 9. THE Studio SHALL auto-save the active Project to the Server at most every 60 seconds while the Editor is open and the Project has unsaved changes.
 10. IF the Server cannot write the auto-save file due to a filesystem error, THEN THE Studio SHALL display an error notification and retain the pending changes in memory.
+11. THE Studio SHALL store the Project as a folder containing `project.json` (the commit point listing part hashes), one JSON file per Scene (`scenes/<id>.<hash>.json`), one JSON file per Symbol (`symbols/<id>.<hash>.json`), and asset files (`assets/<sha256>.<ext>`).
+12. WHEN the user saves a Project, THE Server SHALL write only the Scenes and Symbols that changed since the previous save (identified by content hash) and write `project.json` last via a temp-file rename, so a crash leaves the previous revision intact.
+13. WHEN saving a Project, IF the client's revision does not match the server's current revision, THE Server SHALL return HTTP 409 (conflict) rather than overwriting newer work.
+14. THE Studio SHALL support undo and redo for all authoring operations, up to 64 history entries, each restoring the Scene, active Layer, selection, and Playhead position alongside the document state.
+15. THE Studio SHALL record edits progressively as a Journal on the Server, appending a JSON Patch entry at most once every 2 seconds and before the page unloads.
+16. WHEN the Editor opens a Project that has Journal entries newer than its last save, THE Studio SHALL offer to recover those entries or discard them before the Project becomes editable.
 
 ---
 
@@ -70,7 +84,7 @@ Swoof Studio is a Flash/Animate-style web animation editor delivered as a local 
 #### Acceptance Criteria
 
 1. THE Editor SHALL render the Stage as a Canvas element sized to the Project's width and height, centered in the stage view.
-2. WHEN the user zooms the stage view, THE Editor SHALL scale the Canvas element and its overlays between 10% and 3200% of the nominal Stage size.
+2. WHEN the user zooms the stage view, THE Editor SHALL scale the Canvas element and its overlays between 10% and 800% of the nominal Stage size.
 3. WHEN the user pans the stage view, THE Editor SHALL translate the Canvas element within the stage viewport.
 4. THE Editor SHALL display horizontal and vertical rulers alongside the stage view, calibrated in Stage pixels at the current zoom level.
 5. WHERE the grid is enabled, THE Editor SHALL render a pixel grid overlay on the stage view at the configured grid spacing.
@@ -79,6 +93,7 @@ Swoof Studio is a Flash/Animate-style web animation editor delivered as a local 
 8. THE Editor SHALL support multi-select via rubber-band drag and shift-click, displaying a combined bounding box with Transform handles.
 9. THE Editor SHALL provide alignment commands (align left, right, top, bottom, center horizontal, center vertical, distribute horizontally, distribute vertically) that operate on the current selection.
 10. THE Stage SHALL display the background color defined in the Project's Stage settings.
+11. THE Editor SHALL provide a compact panel drawer for narrow viewports so that the Properties, Objects, and Library panels remain accessible without obscuring the stage view.
 
 ---
 
@@ -98,6 +113,11 @@ Swoof Studio is a Flash/Animate-style web animation editor delivered as a local 
 8. THE Editor SHALL support linear and radial Gradient fills on Shapes, with configurable color stops and angles.
 9. THE Editor SHALL allow the user to group two or more selected Display_Objects into a single composite object that can be moved, scaled, rotated, and placed in a Symbol as a unit.
 10. WHEN the user ungroups a grouped object, THE Editor SHALL restore each constituent Display_Object as an independent Display_Object in the same Layer.
+11. THE Editor SHALL provide a Polygon/Star tool that creates closed shapes with a configurable number of sides or points; less-used vector presets SHALL be grouped in a More menu.
+12. WHEN the user applies a linear or radial Gradient, THE Editor SHALL allow configuring a two-color gradient with an angle (linear) or focal point (radial).
+13. WHEN a Gradient or effect (blur, glow, drop shadow) is defined on both endpoint Keyframes of a Tween and the types match, THE Editor SHALL interpolate the gradient colors and effect parameters over the Tween span.
+14. THE Editor SHALL support per-element effects: one BlurFilter, GlowFilter, or DropShadowFilter per Display_Object.
+15. THE Editor SHALL allow any selected closed vector element to be used as a Mask for one or more other elements. A Mask uses its evaluated fill geometry and transform each frame; a hidden or blank Mask source hides its targets. Multiple targets may share one Mask source; Mask chains intersect.
 
 ---
 
@@ -117,10 +137,29 @@ Swoof Studio is a Flash/Animate-style web animation editor delivered as a local 
 8. WHEN the user drags the Playhead, THE Editor SHALL update the Stage to display the state of all Display_Objects at the frame under the Playhead (Scrubbing).
 9. THE Editor SHALL provide Play, Pause, and Stop controls that drive playback through the Timeline at the Project's configured frame rate.
 10. THE Editor SHALL provide a Loop toggle; WHILE Loop is enabled, THE Editor SHALL return the Playhead to frame 1 upon reaching the last frame during playback.
+11. THE Editor SHALL support Frame_Events attached to specific frame entries or to timeline start: play, stop, goto frame, goto scene, show element, hide element, toggle visibility, and run script.
+12. WHEN the user inserts or removes a frame, THE Editor SHALL shift all later Keyframes and Frame_Event frame numbers together so the relative spacing of keys is preserved.
+13. THE Editor SHALL represent object presence visually: filled spans show when the Display_Object is present; hollow keyframe markers begin blank spans.
+14. THE Editor SHALL support Frame_Labels attached to frames as named navigation targets; Frame_Labels SHALL shift with frame insertion/removal.
 
 ---
 
-### Requirement 5: Symbol Library
+### Requirement 5: Animation and Tweens
+
+**User Story:** As an animator, I want keyframe-based animation with style tweens and multiple easing options, so that I can create smooth motion and visual transitions.
+
+#### Acceptance Criteria
+
+1. WHEN the user creates a Motion Tween between two Keyframes, THE Editor SHALL interpolate position, dimensions, scale, rotation, skew, and opacity over the frames between them.
+2. THE Editor SHALL support easing options for Tweens: linear, ease-in, ease-out, ease-in-out, and hold (discrete).
+3. WHEN both endpoint Keyframes define a matching style property (fill color, stroke color, gradient colors, effect parameters), THE Editor SHALL interpolate that property over the Tween span using the Tween's easing.
+4. WHEN the fill type or effect type differs between endpoint Keyframes, THE Editor SHALL apply a hold/discrete change at the destination Keyframe rather than interpolating incompatible types.
+5. FOR ALL frames during Scrubbing, THE Editor SHALL evaluate the same interpolated pose as playback evaluates at that frame (deterministic evaluation property).
+6. Editing a Keyframe SHALL NOT change the stored values of any other Keyframe on that Layer (keyframe isolation property).
+
+---
+
+### Requirement 6: Symbol Library
 
 **User Story:** As an animator, I want a symbol library of reusable MovieClip symbols, so that I can place instances and edit nested animations without duplicating artwork.
 
@@ -134,10 +173,12 @@ Swoof Studio is a Flash/Animate-style web animation editor delivered as a local 
 6. WHEN the user modifies a Symbol's artwork, THE Editor SHALL update all Instances of that Symbol in all Scenes and parent Symbols.
 7. THE Editor SHALL display the Symbol_Library as a panel listing Symbol names with thumbnail previews.
 8. WHEN the user deletes a Symbol from the Symbol_Library, THE Editor SHALL warn the user if one or more Instances of that Symbol exist in the Project before removing it.
+9. EACH Instance SHALL support independent playback modes: inherit the Symbol's default playback, loop continuously, play once and hold the final frame, or hold a single specified frame.
+10. AN Instance's clock SHALL follow the parent Playhead from its placement frame; reappearance after a Blank_Keyframe span SHALL start a new exposure from the Symbol's start frame.
 
 ---
 
-### Requirement 6: Text and Fonts
+### Requirement 7: Text and Fonts
 
 **User Story:** As a designer, I want to add and style text on the Stage, so that I can include labels, captions, and dynamic content in animations.
 
@@ -151,7 +192,7 @@ Swoof Studio is a Flash/Animate-style web animation editor delivered as a local 
 
 ---
 
-### Requirement 7: Bitmap Assets
+### Requirement 8: Bitmap Assets
 
 **User Story:** As a designer, I want to import and place raster images on the Stage, so that I can include photographs and pre-rendered artwork in animations.
 
@@ -165,23 +206,41 @@ Swoof Studio is a Flash/Animate-style web animation editor delivered as a local 
 
 ---
 
-### Requirement 8: Interactive Buttons
+### Requirement 9: Audio Assets
 
-**User Story:** As an interactive content author, I want to convert objects to SimpleButton symbols with multi-state artwork and declarative actions, so that I can build interactive navigation without writing code.
+**User Story:** As an animator, I want to place audio clips on the timeline and hear them during preview, so that I can synchronize sound with visual animation.
+
+#### Acceptance Criteria
+
+1. WHEN the user uploads a WAV, MP3, Ogg, FLAC, or M4A file, THE Server SHALL store the file as an Asset and register it in the Project.
+2. THE Editor SHALL allow the user to place an Audio_Clip on a Scene or Symbol timeline from the Asset library, at the current Playhead position.
+3. EACH Audio_Clip SHALL have a configurable start frame, end frame, and loop toggle.
+4. WHILE Preview_Mode is active and the Playhead is within an Audio_Clip's frame span, THE Studio SHALL play the audio asset from the offset corresponding to the Playhead position.
+5. WHEN the Playhead leaves an Audio_Clip's frame span, the user pauses Preview_Mode, or the Editor is hidden, THE Studio SHALL silence that Audio_Clip's output.
+6. Authoring Scrubbing SHALL be silent; Audio_Clip playback SHALL begin only during active Preview_Mode playback.
+7. IF an audio Asset fails to decode, THE Studio SHALL display an error notification and leave the Project unchanged.
+
+---
+
+### Requirement 10: Interactive Buttons and Input
+
+**User Story:** As an interactive content author, I want buttons with multiple interaction triggers and declarative actions, so that I can build navigable, interactive content without writing code.
 
 #### Acceptance Criteria
 
 1. THE Editor SHALL allow the user to convert any selected Display_Object or group to a SimpleButton Symbol, naming it and adding it to the Symbol_Library.
-2. THE SimpleButton Symbol SHALL have four named state Layers within its Symbol timeline: Up, Over, Down, and Hit.
-3. THE Editor SHALL allow the user to place and edit distinct Display_Objects in each of the four state Layers of a SimpleButton Symbol.
-4. THE Editor SHALL allow the user to assign one or more Button_Actions to a SimpleButton Instance, stored as an array of action descriptors in the Project JSON.
-5. THE Editor SHALL support the following Button_Action types: go to scene by name, go to frame by number, play, stop, and open URL.
-6. WHILE Preview_Mode is active, THE Studio SHALL execute the configured Button_Actions when the user clicks a SimpleButton Instance on the Stage.
-7. WHILE Preview_Mode is active, THE Studio SHALL transition the SimpleButton Instance between Up, Over, and Down state artwork in response to mouse enter, mouse leave, and mouse down events.
+2. THE SimpleButton Symbol SHALL have four named state Layers: Up, Over, Down, and Hit.
+3. THE Editor SHALL support the following Interaction_Triggers on a button: click/tap (default), touch tap, directional swipe (minimum 28 screen pixels in the configured direction), key press, and key release.
+4. THE Editor SHALL support the following Button_Action types on each trigger: go to scene by name, go to frame by number, play, stop, show element, hide element, toggle element visibility, and open URL.
+5. WHEN Preview_Mode is active, THE Studio SHALL route pointer, touch, and keyboard events to authored buttons and execute their configured Button_Actions.
+6. IN Preview_Mode, Tab navigation SHALL reach visible buttons and native text fields in document order; Enter or Space SHALL activate the focused button.
+7. MULTIPLE simultaneous touch points SHALL each have independent capture and cancellation state.
+8. A button with an invalid or missing action target SHALL display a validation warning in the editor and SHALL NOT cause an unhandled error in Preview_Mode.
+9. WHEN Preview_Mode is active, THE Studio SHALL transition the SimpleButton Instance between Up, Over, and Down state artwork in response to pointer enter, pointer leave, and pointer down events.
 
 ---
 
-### Requirement 9: Preview and Playback
+### Requirement 11: Preview and Playback
 
 **User Story:** As an animator, I want to preview my animation in the editor using the swooflib runtime, so that I can verify the final output without leaving the editor.
 
@@ -193,10 +252,13 @@ Swoof Studio is a Flash/Animate-style web animation editor delivered as a local 
 4. WHEN the user exits Preview_Mode, THE Studio SHALL restore the authoring view, leaving all Project data unchanged.
 5. WHEN the user scrubs the Playhead while NOT in Preview_Mode, THE Editor SHALL render the Stage at the target frame deterministically, without executing any Button_Actions.
 6. THE Studio SHALL complete each Preview_Mode frame render within 100 ms on a Stage up to 1920 × 1080 pixels.
+7. THE Studio SHALL support Scene Transitions: cut (default), crossfade, or wipe right, with configurable duration in frames (1–600) and easing (linear, ease-in, ease-out, ease-in-out). THE transition SHALL freeze the outgoing Scene, reveal the destination at its configured start frame, and unblock input only when the transition completes.
+8. WHEN a Scene navigation action fires during an active Transition, THE Studio SHALL cancel the current Transition and begin the new navigation immediately.
+9. WHEN the user exits Preview_Mode, THE Studio SHALL restore the authoring Scene, selection, and Playhead position, discarding all preview-session state (visibility overrides, field values, transition state).
 
 ---
 
-### Requirement 10: SWF Import
+### Requirement 12: SWF Import
 
 **User Story:** As a designer, I want to import an existing SWF file into the editor, so that I can migrate Flash content to the swoof format and continue editing it.
 
@@ -205,31 +267,39 @@ Swoof Studio is a Flash/Animate-style web animation editor delivered as a local 
 1. WHEN the user uploads a `.swf` file through the Editor, THE Server SHALL pass the file data to the swf2js `src/parser` and `src/decoder` modules to extract the SWF payload.
 2. THE Server SHALL map SWF timeline frames, shapes, bitmaps, text fields, and symbol definitions to their equivalent Project JSON structures.
 3. WHEN SWF import completes, THE Server SHALL return the populated Project JSON to the Editor and open it as a new Project.
-4. IF a SWF tag or feature cannot be mapped to a supported Project JSON structure, THEN THE Server SHALL record a human-readable description of the skipped item in an import report.
-5. WHEN SWF import completes, THE Editor SHALL display the import report, listing each approximated or dropped item by SWF tag type and frame number.
-6. THE Server SHALL complete SWF import for files up to 50 MB within 30 seconds.
+4. THE Server SHALL map SWF features to Project JSON as follows: root timeline frames → Scene keyframes; DefineSprite → Symbol definition; solid fills and strokes → Shape fill/stroke; two-stop gradients → Gradient fill; bitmaps → Bitmap Assets; DefineEditText → TextField; DefineButton Up state → SimpleButton; DefineSound + StartSound → Audio_Clip; clipDepth masks → Mask references; blur/glow/drop-shadow filters → element effects; constant AVM1 stop/play/goto actions → Frame_Events; all other AVM1 bytecode → Script entries preserved at their attachment point with a readable JavaScript rendering.
+5. IF a SWF tag or feature cannot be mapped, THE Server SHALL record it in the Import_Report with its feature name, occurrence count, and severity (approximated or dropped).
+6. THE Editor SHALL display the Import_Report after import and keep it available until the Project is closed.
+7. THE Server SHALL complete SWF import for files up to 100 MB (256 MB decompressed) within 30 seconds; files exceeding these limits SHALL be rejected with HTTP 413 and a clear message.
+8. WHEN the user triggers Import SWF into library, THE Server SHALL add the converted Symbols and Assets to the current Project's Symbol_Library without replacing the existing Scenes.
 
 ---
 
-### Requirement 11: Local Server
+### Requirement 13: Local Server
 
 **User Story:** As a developer, I want to start the editor with a single npm command and access it in my browser, so that I can use the tool without a build step or external service.
 
 #### Acceptance Criteria
 
-1. THE Server SHALL start with the command `npm run swoof-studio` or `npx swoof-studio` and listen on TCP port 4820.
+1. THE Server SHALL start with the command `npm run swoof-studio` or `npx swoof-studio` and listen on TCP port 4810.
 2. THE Server SHALL serve the Editor's HTML, CSS, and ES-module JavaScript files as static assets from the `studio/` directory.
-3. THE Server SHALL expose a REST API for project CRUD operations: list projects, create project, read project by name, update project by name, and delete project by name.
+3. THE Server SHALL expose a REST API for project CRUD operations: list projects, create project, read project by ID, update project by ID (with If-Match revision check), and delete project by ID.
 4. THE Server SHALL expose a REST endpoint that accepts a multipart file upload and stores the file as an Asset in the Projects_Dir.
-5. THE Server SHALL expose a REST endpoint that accepts a `.swf` file upload and returns the parsed Project JSON as the response body.
-6. THE Server SHALL read the Projects_Dir path from an environment variable `SWOOF_PROJECTS_DIR`, defaulting to `./projects` relative to the working directory if the variable is not set.
+5. THE Server SHALL expose `POST /api/swf/open` to accept a `.swf` file upload and return a new Project created from the converted SWF. THE Server SHALL expose `POST /api/projects/:id/swf` to import a SWF file's symbol library into an existing Project without replacing its Scenes.
+6. THE Server SHALL read the Projects_Dir path from an environment variable `SWOOF_PROJECTS_DIR` or a `--projects` command-line flag, defaulting to `./studio-projects` relative to the working directory if neither is set.
 7. IF a REST API request references a project name that does not exist in the Projects_Dir, THEN THE Server SHALL respond with HTTP 404 and a JSON error body.
 8. IF a REST API request body is malformed JSON or contains an invalid `.swoof` structure, THEN THE Server SHALL respond with HTTP 400 and a JSON error body describing the validation failure.
 9. THE Server SHALL log each incoming HTTP request to stdout with the method, URL path, and response status code.
+10. THE Server SHALL accept media uploads (images and audio) as raw request bodies with one file per request; accepted types are PNG, JPEG, GIF, WebP, AVIF, BMP, WAV, MP3, Ogg, FLAC, and M4A, identified by magic bytes.
+11. THE Server SHALL store each uploaded Asset once per project identified by content hash (SHA-256); uploading identical bytes SHALL reuse the existing Asset file.
+12. THE Server SHALL enforce a 50 MB per-media-file limit and reject uploads exceeding this with HTTP 413.
+13. THE Server SHALL expose `GET /api/projects/:id/assets/:hash` to serve immutable Asset files with appropriate cache headers.
+14. THE Server SHALL block path traversal in all filesystem operations and hide test files and server source from static serving.
+15. THE Server SHALL expose `POST /api/preview` to accept a Project JSON body, compile it into a temporary HTML bundle via the swf2js transpile pipeline, and return a `{ url, notes }` response. THE Server SHALL expose `GET /api/preview/:token/` to serve the compiled preview bundle so the Editor can display it in an iframe.
 
 ---
 
-### Requirement 12: Export
+### Requirement 14: Export
 
 **User Story:** As a designer, I want to export my animation as a self-contained HTML bundle or as a downloadable project archive, so that I can deploy it to the web or share it with colleagues.
 
@@ -240,3 +310,5 @@ Swoof Studio is a Flash/Animate-style web animation editor delivered as a local 
 3. WHEN the user triggers ZIP Archive export, THE Server SHALL package the Project's `.swoof` file and all of its referenced Asset files into a single ZIP archive and return it to the browser as a download.
 4. IF the HTML Bundle export fails due to a transpile error, THEN THE Server SHALL return HTTP 500 with a JSON body containing the error message.
 5. THE Server SHALL complete ZIP Archive export for projects with up to 100 MB of total Asset data within 15 seconds.
+6. WHEN exporting as an HTML Bundle, THE Studio SHALL use swf2js's existing transpile and emit pipeline so the published movie uses the same swooflib runtime as transpiled SWF movies.
+7. The Export SHALL produce an Import_Report-equivalent listing features approximated or dropped during the export mapping, using the same format as the SWF Import_Report.
