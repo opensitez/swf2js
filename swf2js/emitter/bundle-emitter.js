@@ -78,7 +78,7 @@ export function backgroundFromTags(tags) {
  * @param {string} swfPath
  * @param {string} outputDir - parent directory (bundle goes in a basename subfolder)
  * @param {DiagnosticsCollector} diagnostics
- * @param {{ usedNames?: Set<string>, externalTimelineData?: boolean, timelineDataMode?: 'plain'|'auto'|'packed', omitEmbeddedSwfBytes?: boolean, minify?: boolean, compactAudio?: boolean }} [opts]
+ * @param {{ usedNames?: Set<string>, externalTimelineData?: boolean, timelineDataMode?: 'plain'|'auto'|'packed', omitEmbeddedSwfBytes?: boolean, minify?: boolean, compactAudio?: boolean, beforePlayerScripts?: string[] }} [opts]
  * @returns {{ bundleDir: string, assetCount: number, htmlPath: string, jsPath: string, swflibPath: string, movieDataPath: string|null, binaryDataPath: string|null, packedTimelineData: boolean }}
  */
 export function emit(input, swfPath, outputDir, diagnostics, opts = {}) {
@@ -141,7 +141,7 @@ export function emit(input, swfPath, outputDir, diagnostics, opts = {}) {
   // converted there runs the same copy. Standalone movies carry their own copy.
   const sharedPlayer = !!opts.sharedPlayer;
   const html = buildHtml({ title, stageW, stageH, backgroundColor, externalTimelineData, externalBinaryData,
-    packedTimelineData: !!timelineDataScript?.packed, swoof, sharedPlayer });
+    packedTimelineData: !!timelineDataScript?.packed, swoof, sharedPlayer, beforePlayerScripts: opts.beforePlayerScripts });
   const bundleJs = buildBundleJs({
     movie,
     swfVersion: header.version,
@@ -551,7 +551,7 @@ function writeMovieAssets(tags, symbolTable, displayList, assetsDir, assetPrefix
 }
 
 /**
- * @param {{ title: string, stageW: number, stageH: number, backgroundColor: string, swoof?: 'file'|'split', externalTimelineData?: boolean, externalBinaryData?: boolean, packedTimelineData?: boolean }} opts
+ * @param {{ title: string, stageW: number, stageH: number, backgroundColor: string, swoof?: 'file'|'split', externalTimelineData?: boolean, externalBinaryData?: boolean, packedTimelineData?: boolean, beforePlayerScripts?: string[] }} opts
  * @returns {string}
  */
 function buildHtml(opts) {
@@ -563,7 +563,8 @@ function buildHtml(opts) {
       ...(externalBinaryData ? ['binary-data.js'] : []),
       ...(externalTimelineData ? ['movie-data.js'] : []),
       ...(packedTimelineData ? [] : ['bundle.js'])].map(src => ({ src, module: false }));
-  const scripts = scriptFiles.map(file => `  <script${file.module ? ' type="module"' : ''} src="${file.src}"></script>`).join('\n');
+  scriptFiles.unshift(...(opts.beforePlayerScripts ?? []).map(src => ({ src })));
+  const scripts = scriptFiles.map(file => `  <script${file.module ? ' type="module"' : ''} src="${escapeHtml(file.src)}"></script>`).join('\n');
   return `<!DOCTYPE html>
 <html lang="en">
 <head>

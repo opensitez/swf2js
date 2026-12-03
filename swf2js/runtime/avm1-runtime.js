@@ -658,6 +658,16 @@ Avm1MovieClip.prototype.hitTest = function (a, b, c) {
   return _hitTestImpl(this, a, b, c);
 };
 Avm1MovieClip.prototype.getBounds = _mcGetBounds;
+// Built-in clip members are not listed by for…in in Flash, which lists child clips and script
+// variables only (Pacman hides its ghosts with \`for (g in Ghost) Ghost[g]._visible = false\`).
+// The names are kept on the prototype (\`_swoofNativeKeys\`) when the first clip is made, once the
+// prototype is complete, so for…in can read them from the clip whichever runtime copy enumerates it.
+function _avm1RecordNativeClipKeys(raw) {
+  if (Object.prototype.hasOwnProperty.call(Avm1MovieClip.prototype, '_swoofNativeKeys')) return;
+  var keys = new Set(Object.getOwnPropertyNames(raw).concat(Object.getOwnPropertyNames(Avm1MovieClip.prototype)));
+  for (var key in Avm1MovieClip.prototype) keys.add(key);
+  Object.defineProperty(Avm1MovieClip.prototype, '_swoofNativeKeys', { value: keys });
+}
 
 var _linkageByName = Object.create(null); // symbolName → constructor or characterId
 var _linkageById = Object.create(null);   // characterId → constructor
@@ -1378,10 +1388,17 @@ function _avm1Enumerate(object, stack) {
   stack.push(null);
   var clip = _avm1MovieClips.has(object);
   var drawingSize = _avm1HasDrawingSize(_avm1ClipRaw.get(object));
+  var raw = clip ? _avm1ClipRaw.get(object) : null;
+  var natives = clip ? object._swoofNativeKeys : null;
   for (var key in (object || {})) {
     if (clip && key === 'x' && !(_avm1ScriptX in object)) continue;
     if (clip && key === 'y' && !(_avm1ScriptY in object)) continue;
     if (drawingSize && (key === 'width' || key === 'height') && !(_avm1DisplayMemberSlot(key) in object)) continue;
+    if (clip && key !== 'x' && key !== 'y' && !(drawingSize && (key === 'width' || key === 'height'))) {
+      if (key.startsWith('_swoof')) continue;
+      if (key === 'name') { if (raw && avm1NameMember in raw) stack.push(key); continue; }
+      if (natives && natives.has(key)) continue;
+    }
     stack.push(key);
   }
   return stack;
@@ -3928,6 +3945,7 @@ function createMovieClip(name) {
   Object.defineProperties(raw, avm1MouseProperties);
   Object.defineProperty(raw, 'useHandCursor', avm1HandCursorProperty);
   Object.defineProperty(raw, '_target', avm1TargetProperty);
+  _avm1RecordNativeClipKeys(raw);
   var knownNames = _legacyAvm1Names && new Map(Object.getOwnPropertyNames(raw).map(function (key) {
     return [key.toLowerCase(), key];
   }));

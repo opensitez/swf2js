@@ -1342,3 +1342,23 @@ it('propagates an explicit return from within a with body', () => {
   expect(movie.FRAME_SCRIPTS[0][0].call(movie.root)).toBe(42);
   expect('fellThrough' in movie.root).toBe(false);
 });
+
+it('lists only child clips and script variables when for…in enumerates a MovieClip', () => {
+  // Pacman hides its ghosts with `for (g in Ghost) Ghost[g]._visible = false`; listing the
+  // runtime's own members there hid the clip's internal child list, so the ghosts never came back.
+  const body = [...withPush([4, 0], withNumber(1)), ...withGet('keys'), ...withPush(withString('push')), 0x52, 0x17];
+  const test = [0x87, 1, 0, 0, ...withPush([2]), 0x49];
+  const jumpBack = -(test.length + 5 + body.length + 5);
+  const movie = compileWithFrame([
+    ...withGet('holder'), 0x55, // Enumerate2
+    ...test, 0x9d, 2, 0, body.length + 5, 0, // If the key is null, leave the loop
+    ...body, 0x99, 2, 0, jumpBack & 0xff, (jumpBack >> 8) & 0xff,
+  ]);
+  const { root } = movie;
+  root.holder = root.createEmptyMovieClip('holder', 1);
+  root.holder.createEmptyMovieClip('ghost', 1);
+  root.holder.score = 3;
+  root.keys = [];
+  movie.FRAME_SCRIPTS[0][0].call(root);
+  expect([...root.keys].sort()).toEqual(['ghost', 'score']);
+});

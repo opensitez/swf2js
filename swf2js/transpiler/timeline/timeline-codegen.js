@@ -1,3 +1,5 @@
+import { resolveStreamAudioTime } from '../../../swooflib/stream-time.js';
+export { resolveStreamAudioTime };
 import { defineTextAdvancePixels, fontOutlineScale } from '../../../swooflib/glyph-metrics.js';
 import { isEncodablePath, PathWriter } from '../../../swooflib/path-stream.js';
 
@@ -725,28 +727,6 @@ export function collectActiveSpriteStreams(characters, rootDisplayList, spritePl
   return active;
 }
 
-/** Convert a SWF stream frame to media time, or null before its first block. */
-export function resolveStreamAudioTime(streamSync, frame, frameRate) {
-  var rate = streamSync && streamSync.sampleRate || 44100;
-  var fps = Math.max(1, frameRate || 30);
-  var targetFrame = Math.max(0, frame | 0);
-  var blocks = streamSync && streamSync.seekMap || [];
-  if (!blocks.length) return targetFrame / fps;
-  if (targetFrame < (blocks[0].frame | 0)) return null;
-  var lo = 0, hi = blocks.length;
-  while (lo + 1 < hi) {
-    var mid = lo + ((hi - lo) >> 1);
-    if ((blocks[mid].frame | 0) <= targetFrame) lo = mid;
-    else hi = mid;
-  }
-  var block = blocks[lo];
-  var seek = block.seekSamples | 0;
-  var latency = lo === 0 ? 0 : (streamSync.latencySeek | 0);
-  var samples = (Number(block.audioSampleStart) || 0) + latency + seek;
-  samples += Math.round((targetFrame - (block.frame | 0)) * rate / fps);
-  return Math.max(0, samples) / rate;
-}
-
 export function canPaintOutlines(runs, characters) {
   if (!runs || !runs.length) return false;
   for (var i = 0; i < runs.length; i++) {
@@ -953,7 +933,7 @@ export function serializeTimelineData(displayList, opts) {
   // Script-created fields and HTML face spans can select fonts at runtime.
   const keepFontLayout = opts.embedded || opts.retainFontLayout || Object.values(characters).some(info => info?.outlineFontId != null);
   for (const [id, info] of Object.entries(characters)) {
-    if (info?.type === 'button') {
+    if (info?.type === 'button' || info?.studioControl) {
       const { actions, ...buttonInfo } = info;
       runtimeCharacters[id] = buttonInfo;
     } else if (info?.type === 'font' && info.layout && !keepFontLayout) {
@@ -1943,6 +1923,14 @@ function timelineEngineBody(bridge) {
 
     if (info.type === 'sprite') {
       if (clip && clip !== avm1BitmapCapture && clip.visible === false && !(stencil && isAvm1Mask(clip))) return;
+      if (info.studioControl && clip) {
+        if (!stencil && !avm1BitmapCapture) {
+          _hasEditableOverlay = true;
+          _overlayItems.push({ kind: 'control', clip: clip, instancePath: instancePath, characterId: characterId,
+            matrix: cloneMatrix(m), info: info, alpha: ctx.globalAlpha });
+        }
+        return;
+      }
       var interaction = !avm1BitmapCapture && !stencil && instancePath && spriteInteraction(characterId, name, m, instancePath, clip, nest, interactionMasks, placeEffects?.birthFrame);
       if (interaction && (interaction.as3 || interaction.nonPrimary)) _overlayItems.push(interaction);
       var frames = info.frames || [];
@@ -3708,6 +3696,20 @@ function timelineEngineBody(bridge) {
       seen[key] = true;
       var el = _hudNodes[key];
       var info = item.info || {};
+      if (item.kind === 'control') {
+        var widgetNode = globalThis.swoofStudioControls?.refresh(item.clip);
+        var controlClip = nativeTextClip(item, i, info.bounds);
+        if (!widgetNode || controlClip === null) { delete seen[key]; continue; }
+        if (el !== widgetNode) {
+          if (el) el.remove();
+          hud.appendChild(widgetNode);
+          _hudNodes[key] = widgetNode;
+        }
+        Object.assign(widgetNode.style, { position: 'absolute', pointerEvents: 'auto', left: '0', top: '0',
+          width: info.bounds.w + 'px', height: info.bounds.h + 'px', transformOrigin: '0 0',
+          transform: matrixToCss(item.matrix, info.bounds), clipPath: controlClip, opacity: String(item.alpha), zIndex: String(1000 + i) });
+        continue;
+      }
       var focusSwoof = typeof window !== 'undefined' && window.__swoof;
       var focusField = info.editable ? textFieldForOverlay(item, focusSwoof) : null;
       var bounds = runtime?.authoredTextBounds?.(info.bounds, focusField) ?? info.bounds ?? { x: 0, y: 0, w: 80, h: 20 };
@@ -4784,6 +4786,13 @@ function timelineEngineBody(bridge) {
     } else if (info?.kind === 'edit' && clip.defaultTextFormat) {
       if (info.bold && clip.defaultTextFormat.bold == null) clip.defaultTextFormat.bold = true;
       if (info.italic && clip.defaultTextFormat.italic == null) clip.defaultTextFormat.italic = true;
+    }
+    if (info?.studioControl && globalThis.swoofStudioControls) {
+      var item = { clip: clip, owner: parent, characterId: characterId, info: { variableName: info.studioControl.variable } };
+      globalThis.swoofStudioControls.install(clip, info.studioControl, name, parent,
+        function (type) { fireButtonActions(item, type); },
+        function () { return textVariableBinding(item, globalThis.__swoof || { root: parent }); },
+        function (path) { return loaded[info.studioControl.assets[path]]?.src; });
     }
     if (indexedLeafPlace) seedIndexedLeafArtwork(clip, info, characterId, entry.ratio);
     return clip;
@@ -6623,7 +6632,7 @@ function timelineEngineBody(bridge) {
 export function emitButtonActionTable(characters) {
   const entries = [];
   for (const [id, info] of Object.entries(characters || {})) {
-    if (!info || info.type !== 'button') continue;
+    if (!info || (info.type !== 'button' && !info.studioControl)) continue;
     const actions = (info.actions || []).map((action) => {
       const conditions = JSON.stringify(action.conditions || {});
       const script = action.script || '';
