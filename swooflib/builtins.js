@@ -4,6 +4,8 @@ import { openContextMenu } from './context-menu.js';
 import { assignedDisplayMask, isDisplayMask, registerAuthoredMaskSource, registerAuthoredSpriteSizing, registerIndexedAuthoredChildren } from './display.js';
 import { Event, EventDispatcher, beginFrameConstruction, createMovieTimers, dispatchDirectFrameEvent, dispatchOffstageFrameConstructed, enterFrameReceivers, frameConstructedToken, hasDirectFrameListener, hasFrameBroadcast, unregisterEnterFrameReceiver, weakFrameReceivers } from './events.js';
 import { mapsPointerToMouse, normalizeFlashWheelDelta } from './filters.js';
+import { hydrateTimelineGeometry } from './path-stream.js';
+import { decodeAdpcmAudio } from './adpcm.js';
 import { asPackages, builtins, installFlash, qualifiedAvm2BuiltinName } from './flash.js';
 import { global } from './host.js';
 import { activateTextLink, bindStagePointer, bitmapStencilHasPixel, cancelPrimaryClickSequence, canvasProgrammaticPointerAt, canvasWheelTextAt, hasStagePrimaryDispatch, pointerHitsLinkedChildArtwork, pointerMaskContains, pointerPassesDisplayMasks, primaryClickType, setCanvasAuthoredTarget, setCanvasAuthoredTouchPick, setCanvasHoveredButton, setCanvasTimelineOrder, timelineAuthoredAbove, topmostTextLinkAt } from './input.js';
@@ -31,6 +33,8 @@ export var rootTimelineAudio = createTimelineAudio(function () { return global._
 
 global.__swoof_swflib = {
   version: 2,
+  hydrateTimelineGeometry: hydrateTimelineGeometry,
+  decodeAdpcmAudio: decodeAdpcmAudio,
   qualifiedAvm2BuiltinName: qualifiedAvm2BuiltinName,
   bitmapDataFromImage: bitmapDataFromImage,
   registerAvm1BitmapSource: registerAvm1BitmapSource,

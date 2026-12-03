@@ -196,12 +196,23 @@ export function getTextMeasurementContext() {
   return textMeasurementContext;
 }
 
+// Setting a canvas font parses the CSS font string, which is slow when text is measured run by
+// run every frame. Each context remembers what it was last given and skips unchanged values.
+var appliedFonts = new WeakMap();
 export function setTextRunFont(ctx, style) {
   var name = String(style.font || 'Arial');
   var family = flashDeviceFontAlias(name) || '"' + name.replace(/["\\]/g, '\\$&') + '"';
-  ctx.font = (style.italic ? 'italic ' : '') + (style.bold ? 'bold ' : '') + style.size + 'px ' + family;
-  if ('letterSpacing' in ctx) ctx.letterSpacing = style.letterSpacing + 'px';
-  if ('fontKerning' in ctx) ctx.fontKerning = style.kerning == null ? 'auto' : style.kerning ? 'normal' : 'none';
+  var font = (style.italic ? 'italic ' : '') + (style.bold ? 'bold ' : '') + style.size + 'px ' + family;
+  var spacing = style.letterSpacing + 'px';
+  var kerning = style.kerning == null ? 'auto' : style.kerning ? 'normal' : 'none';
+  var applied = appliedFonts.get(ctx);
+  // ctx.save()/restore() can change the font behind this cache, so compare with the live value.
+  if (applied && applied.font === font && applied.spacing === spacing && applied.kerning === kerning && applied.live === ctx.font &&
+    applied.liveSpacing === ctx.letterSpacing && applied.liveKerning === ctx.fontKerning) return;
+  ctx.font = font;
+  if ('letterSpacing' in ctx) ctx.letterSpacing = spacing;
+  if ('fontKerning' in ctx) ctx.fontKerning = kerning;
+  appliedFonts.set(ctx, { font: font, spacing: spacing, kerning: kerning, live: ctx.font, liveSpacing: ctx.letterSpacing, liveKerning: ctx.fontKerning });
 }
 
 export var embeddedFontLookups = new WeakMap();

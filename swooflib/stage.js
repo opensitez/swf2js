@@ -253,7 +253,7 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
     event.ctrlKey = !!e.ctrlKey; event.altKey = !!e.altKey; event.shiftKey = !!e.shiftKey;
     event.keyLocation = e.location | 0;
     var target = keyboardFocusTarget();
-    try { target.dispatchEvent(event); } catch (_) {}
+    try { target?.dispatchEvent(event); } catch (_) {}
     if (code === 9) advanceStageFocus(!!e.shiftKey, e);
     dispatchEmbeddedAvm1Key('keyDown', e);
     if ((code === Keyboard.ENTER || code === Keyboard.SPACE) && buttonIsKeyboardTarget(target)) {
@@ -275,7 +275,7 @@ if (typeof window !== 'undefined' && typeof window.addEventListener === 'functio
     event.ctrlKey = !!e.ctrlKey; event.altKey = !!e.altKey; event.shiftKey = !!e.shiftKey;
     event.keyLocation = e.location | 0;
     var target = keyboardFocusTarget();
-    try { target.dispatchEvent(event); } catch (_) {}
+    try { target?.dispatchEvent(event); } catch (_) {}
     dispatchEmbeddedAvm1Key('keyUp', e);
     if (_keyboardButtonCapture && code === _keyboardButtonCapture.code) {
       releaseKeyboardButton(!e.defaultPrevented, e);
@@ -446,7 +446,7 @@ export function keyboardFocusTarget() {
   if (overlayTarget && typeof overlayTarget.dispatchEvent === 'function') {
     return overlayTarget.mouseEnabled === false ? stageSingleton : overlayTarget;
   }
-  var focused = stageSingleton.focus;
+  var focused = stageSingleton?.focus;
   if (focused && isStageDescendant(stageSingleton, focused)) {
     // Flash: mouseEnabled=false blocks mouse and keyboard delivery on that object.
     return focused.mouseEnabled === false ? stageSingleton : focused;

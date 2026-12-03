@@ -80,7 +80,12 @@ export function openContextMenu(canvas, event, menu, owner, mouseTarget, avm1) {
   }
   if (timeline) {
     builtIn('play', 'Play', function () { if (timeline.playing) timeline.stop(); else timeline.play(); }, !!timeline.playing);
-    builtIn('loop', 'Loop', function () { timeline.loop = !timeline.loop; }, !!timeline.loop);
+    builtIn('loop', 'Loop', function () {
+      timeline.loop = !timeline.loop;
+      if (timeline.loop && !timeline.playing && timeline.frame >= timeline.frameCount - 1) {
+        timeline.gotoAndPlay(1);
+      }
+    }, !!timeline.loop);
     builtIn('rewind', 'Rewind', function () { timeline.gotoAndStop(1); });
     var forwardAndBack = avm1 ? 'forward_back' : 'forwardAndBack';
     builtIn(forwardAndBack, 'Forward', function () { timeline.nextFrame(); });
