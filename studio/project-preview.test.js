@@ -1,0 +1,252 @@
+// Preview builds a swf2js movie from the Studio project itself (studiospec/actionscript.md §3).
+import { after, before, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { existsSync } from 'node:fs';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parse } from '../swf2js/parser/swf-parser.js';
+import { decode } from '../swf2js/decoder/tag-decoder.js';
+import { buildDisplayList } from '../swf2js/transpiler/timeline/display-list.js';
+import { DiagnosticsCollector } from '../swf2js/util/diagnostics.js';
+import { createStudioServer } from './server.js';
+import { convertSwf } from './server/swf-import.js';
+import { buildProjectMovie } from './server/project-movie.js';
+import { buildPreview } from './server/project-preview.js';
+import { parseProjectJson, serializeProject } from './src/project-io.js';
+
+const demos = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../demos');
+const GAMES = ['lane-relay', 'neon-grid', 'relic-match', 'signal-sequence', 'target-circuit', 'vesper-patrol'];
+let counter = 0;
+const storeMedia = async (data, { name, type }) => {
+  const hash = String(++counter).padStart(64, '0');
+  return { name, type, kind: type.startsWith('audio/') ? 'audio' : 'image', hash, bytes: data.length, src: `assets/${hash}.bin` };
+};
+const importDemo = async name => {
+  const { project } = await convertSwf(new Uint8Array(await readFile(path.join(demos, `${name}.swf`))), { name, storeMedia, idPrefix: 't' });
+  return parseProjectJson(JSON.stringify(project));
+};
+const original = async name => {
+  const diagnostics = new DiagnosticsCollector();
+  const { doc } = await parse(new Uint8Array(await readFile(path.join(demos, `${name}.swf`))), diagnostics);
+  const { tags, symbolTable } = decode(doc, diagnostics);
+  return buildDisplayList(tags, symbolTable, diagnostics, { swfVersion: doc.header.version });
+};
+const noAssets = { readAsset: async () => null };
+
+/** Named instances, sprite frame counts, and text variables of a display list. */
+function outline(displayList) {
+  const names = new Set(), variables = new Set(), spriteFrames = [];
+  const visit = frames => frames.forEach(frame => frame.places.forEach(place => place.name && names.add(place.name)));
+  visit(displayList.frames);
+  for (const character of Object.values(displayList.characters)) {
+    if (character.type === 'sprite') { visit(character.frames); spriteFrames.push(character.frameCount); }
+    if (character.type === 'text' && character.variableName) variables.add(character.variableName);
+  }
+  return { names: [...names].sort(), variables: [...variables].sort(), spriteFrames: spriteFrames.filter(count => count > 1).sort((a, b) => a - b) };
+}
+
+describe('project preview movie', () => {
+  for (const name of GAMES) {
+    it(`${name}: same instance names, clip timelines, and text variables as the SWF`, async () => {
+      const project = await importDemo(name);
+      const movie = await buildProjectMovie(project, noAssets);
+      const built = outline(movie.displayList), source = outline(await original(name));
+      assert.deepEqual(built.names, source.names);
+      assert.deepEqual(built.variables, source.variables);
+      assert.deepEqual(built.spriteFrames, source.spriteFrames);
+      assert.ok(movie.tags.some(tag => tag.type === 'DoAction'), 'frame scripts');
+    });
+  }
+
+  it('places objects where the SWF does, mirrored ones included', async () => {
+    const project = await importDemo('lane-relay');
+    const movie = await buildProjectMovie(project, noAssets);
+    const source = await original('lane-relay');
+    const named = frames => new Map(frames[0].places.filter(place => place.name).map(place => [place.name, place.matrix]));
+    const built = named(movie.displayList.frames);
+    for (const [name, matrix] of named(source.frames)) {
+      const mine = built.get(name);
+      assert.ok(Math.abs(mine.tx - matrix.tx) <= 20 && Math.abs(mine.ty - matrix.ty) <= 20, `${name} at ${mine.tx},${mine.ty} not ${matrix.tx},${matrix.ty}`);
+    }
+  });
+
+  it('keeps mirrored placements as mirror, not as a rotation', async () => {
+    const project = await importDemo('swoof-intro');
+    const mirrored = project.scenes.flatMap(scene => scene.elements).filter(element => element.keyframes.some(key => key.mirror));
+    assert.ok(mirrored.length > 0);
+    const again = parseProjectJson(serializeProject(project));
+    assert.equal(again.scenes.flatMap(scene => scene.elements).filter(element => element.keyframes.some(key => key.mirror)).length, mirrored.length);
+  });
+
+  it('shows Studio edits: changed text and a moved object', async () => {
+    const project = await importDemo('lane-relay');
+    const text = project.scenes[0].elements.find(element => element.type === 'text' && /Steer through/.test(element.text));
+    text.text = 'Edited in Studio';
+    for (const key of text.keyframes) delete key.text;
+    const clip = project.scenes[0].elements.find(element => element.type === 'symbol' && /^[A-Za-z_]\w*$/.test(element.name));
+    const before = (await buildProjectMovie(project, noAssets)).displayList.frames[0].places.find(place => place.name === clip.name).matrix;
+    for (const key of clip.keyframes) key.x += 10;
+    const movie = await buildProjectMovie(project, noAssets);
+    assert.ok(Object.values(movie.displayList.characters).some(character => character.type === 'text' && character.text === 'Edited in Studio'));
+    assert.equal(movie.displayList.frames[0].places.find(place => place.name === clip.name).matrix.tx, before.tx + 200);
+  });
+
+  it('turns typed actions into ActionScript for projects that mix both', async () => {
+    const project = await importDemo('neon-grid');
+    project.scenes[0].events.push({ frame: 1, trigger: 'frameEnter', actions: [{ type: 'stop', target: null }] });
+    const movie = await buildProjectMovie(project, noAssets);
+    assert.ok(movie.tags.some(tag => tag.type === 'DoAction' && tag.bytecode[0] === 0x07));
+  });
+
+  it('emits a playable bundle', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'studio-preview-'));
+    try {
+      const { folder } = await buildPreview(JSON.parse(serializeProject(await importDemo('neon-grid'))), { outDir: dir });
+      const data = await readFile(path.join(folder, 'movie-data.js'), 'utf8');
+      assert.match(data, /__swoofMovieData/);
+      assert.match(await readFile(path.join(folder, 'bundle.js'), 'utf8'), /winBeam/);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+const archive = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../archive/flasharchive');
+const importFile = async file => {
+  const { project } = await convertSwf(new Uint8Array(await readFile(file)), { name: 'game', storeMedia, idPrefix: 't' });
+  return parseProjectJson(JSON.stringify(project));
+};
+const sourceTags = async file => {
+  const diagnostics = new DiagnosticsCollector();
+  const { doc } = await parse(new Uint8Array(await readFile(file)), diagnostics);
+  return { ...decode(doc, diagnostics), version: doc.header.version };
+};
+/** Button handlers and clip-event handlers in a display list and its tags. */
+function events(displayList, tags) {
+  const buttons = Object.values(displayList.characters).filter(character => character.type === 'button');
+  let clipEvents = 0;
+  const count = tag => { clipEvents += tag?.clipActions?.length ?? 0; };
+  tags.forEach(count);
+  for (const tag of tags) if (tag.type === 'Sprite') tag.tags.forEach(raw => count(raw.decoded));
+  return { buttonActions: buttons.reduce((sum, button) => sum + (button.actions?.length ?? 0), 0), clipEvents };
+}
+
+describe('Flash games keep their events', { skip: !existsSync(archive) && 'archive/flasharchive is not present' }, () => {
+  it('Snake keeps its keyboard-only buttons and every handler', async () => {
+    const file = path.join(archive, 'Snake.swf');
+    const movie = await buildProjectMovie(await importFile(file), noAssets);
+    const { tags, symbolTable, version } = await sourceTags(file);
+    const source = buildDisplayList(tags, symbolTable, new DiagnosticsCollector(), { swfVersion: version });
+    assert.deepEqual(events(movie.displayList, movie.tags), events(source, []));
+    const keyButtons = Object.values(movie.displayList.characters).filter(character => character.type === 'button' && character.actions.some(action => action.conditions.keyPress));
+    assert.ok(keyButtons.length >= 2);
+  });
+
+  it('Minesweeper runs component init code base class first', async () => {
+    const file = path.join(archive, 'Minesweeper.swf');
+    const project = await importFile(file);
+    const withInit = project.symbols.filter(symbol => symbol.initScript).map(symbol => symbol.linkage);
+    assert.deepEqual(withInit, ['FUIComponentSymbol', 'FLabelSymbol', 'FRadioButtonSymbol']);
+    const movie = await buildProjectMovie(project, noAssets);
+    const exported = new Map(movie.tags.find(tag => tag.type === 'ExportAssets').assets.map(asset => [asset.id, asset.name]));
+    const order = movie.tags.filter(tag => tag.type === 'DoInitAction').map(tag => exported.get(tag.spriteId));
+    assert.deepEqual(order, ['FUIComponentSymbol', 'FLabelSymbol', 'FRadioButtonSymbol']);
+  });
+
+  it('Pacman keeps clip actions, linkage names, masks, and tints', async () => {
+    const project = await importFile(path.join(archive, 'Pacman.swf'));
+    assert.ok(project.symbols.some(symbol => symbol.linkage === 'Ghost'));
+    const movie = await buildProjectMovie(project, noAssets);
+    assert.ok(movie.tags.some(tag => tag.type === 'ExportAssets' && tag.assets.some(asset => asset.name === 'Ghost')));
+    assert.equal(events(movie.displayList, movie.tags).clipEvents, 1);
+    const places = [movie.displayList.frames, ...Object.values(movie.displayList.characters).filter(c => c.type === 'sprite').map(c => c.frames)]
+      .flatMap(frames => frames.flatMap(frame => frame.places));
+    assert.ok(places.some(place => place.clipDepth));
+    assert.ok(places.some(place => place.colorTransform?.rAdd === 255 && place.colorTransform.rMult === 0));
+  });
+});
+
+describe('Studio model features in playback', () => {
+  it('draws compound paths even-odd and keeps them through save', async () => {
+    const project = await importFile(path.join(archive, 'Snake.swf')).catch(() => null) ?? await importDemo('swoof-intro');
+    const compound = [...project.scenes, ...(project.symbols ?? [])].flatMap(timeline => timeline.elements).find(element => element.subpaths?.length);
+    assert.ok(compound, 'an imported shape with holes');
+    const again = parseProjectJson(serializeProject(project));
+    assert.equal([...again.scenes, ...(again.symbols ?? [])].flatMap(t => t.elements).find(e => e.id === compound.id).subpaths.length, compound.subpaths.length);
+    const movie = await buildProjectMovie(project, noAssets);
+    assert.ok(Object.values(movie.displayList.characters).some(c => c.type === 'shape' && c.draws.some(d => d.evenOdd)));
+  });
+
+  it('follows Studio layer order for new objects and plays instances as set', async () => {
+    const project = await importDemo('neon-grid');
+    const scene = project.scenes[0];
+    const clip = scene.elements.find(element => element.type === 'symbol' && project.symbols.find(s => s.id === element.symbolId)?.durationFrames > 1);
+    clip.symbolMode = 'single';
+    clip.firstFrame = 2;
+    const pose = { frame: 1, x: 0, y: 0, width: 50, height: 50, scaleX: 1, scaleY: 1, rotation: 0, skew: 0, opacity: 1, tween: 'hold' };
+    const bottom = { id: 'new-shape', name: 'Backdrop', type: 'rectangle', layerId: scene.layers[0].id, fill: '#336699', ...pose, keyframes: [pose] };
+    delete bottom.frame; delete bottom.tween;
+    scene.elements.unshift(bottom);
+    const parsed = parseProjectJson(serializeProject(project));
+    const movie = await buildProjectMovie(parsed, noAssets);
+    const first = movie.displayList.frames[0].places;
+    const clipPlace = movie.tags.find(tag => tag.type === 'PlaceObject2' && tag.name === clip.name);
+    assert.deepEqual(clipPlace.clipActions[0].bytecode.slice(0, 3), new Uint8Array([0x81, 2, 0]));
+    assert.equal(clipPlace.clipActions[0].bytecode[3], 1); // gotoAndStop(2)
+    const depths = first.filter(place => !place.remove).map(place => place.depth);
+    assert.deepEqual(depths, [...depths].sort((a, b) => a - b));
+  });
+
+  it('turns embedded-font static text into outlines', async () => {
+    const project = await importFile(path.join(archive, 'Snake.swf')).catch(() => null);
+    if (!project) return;
+    const texts = [...project.scenes, ...(project.symbols ?? [])].flatMap(t => t.elements).filter(e => e.type === 'text');
+    const outlined = [...project.scenes, ...(project.symbols ?? [])].flatMap(t => t.elements).filter(e => e.type === 'path' && e.subpaths?.length > 3);
+    assert.ok(outlined.length > 0);
+    assert.ok(texts.every(text => text.field), 'remaining text is dynamic or input text');
+  });
+
+  it('applies color transforms in poses and tweens them', async () => {
+    const { poseAt } = await import('./src/model.js');
+    const element = { type: 'rectangle', x: 0, y: 0, width: 10, height: 10, scaleX: 1, scaleY: 1, rotation: 0, skew: 0, opacity: 1,
+      keyframes: [{ frame: 1, x: 0, y: 0, width: 10, height: 10, scaleX: 1, scaleY: 1, rotation: 0, skew: 0, opacity: 1, tween: 'linear' },
+        { frame: 3, x: 0, y: 0, width: 10, height: 10, scaleX: 1, scaleY: 1, rotation: 0, skew: 0, opacity: 1, tween: 'linear',
+          colorTransform: { redMultiplier: 0, greenMultiplier: 0, blueMultiplier: 0, redOffset: 255, greenOffset: 0, blueOffset: 0 } }] };
+    assert.equal(poseAt(element, 1).colorTransform, undefined);
+    assert.deepEqual(poseAt(element, 2).colorTransform, { redMultiplier: 0.5, greenMultiplier: 0.5, blueMultiplier: 0.5, redOffset: 127.5, greenOffset: 0, blueOffset: 0 });
+  });
+});
+
+describe('preview route', () => {
+  let dir, server, base;
+  before(async () => {
+    dir = await mkdtemp(path.join(tmpdir(), 'studio-preview-route-'));
+    server = createStudioServer({ projectsDir: dir });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    base = `http://127.0.0.1:${server.address().port}`;
+  });
+  after(async () => {
+    server.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('builds the posted project and serves it', async () => {
+    const project = JSON.parse(serializeProject(await importDemo('neon-grid')));
+    const response = await fetch(`${base}/api/preview`, { method: 'POST', body: JSON.stringify({ project }), headers: { 'Content-Type': 'application/json' } });
+    assert.equal(response.status, 201);
+    const { url } = await response.json();
+    const page = await fetch(base + url);
+    assert.equal(page.status, 200);
+    assert.match(await page.text(), /<canvas|bundle\.js/);
+    assert.equal((await fetch(`${base}/api/preview/abcdef/`)).status, 404);
+  });
+
+  it('rejects an invalid project', async () => {
+    const response = await fetch(`${base}/api/preview`, { method: 'POST', body: JSON.stringify({ project: { scenes: 3 } }) });
+    assert.equal(response.status, 400);
+  });
+});

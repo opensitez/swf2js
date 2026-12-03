@@ -1,0 +1,767 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Swoof Studio</title>
+    <script src="./src/theme.js"></script>
+    <link rel="stylesheet" href="./styles.css">
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <i></i>
+        </span>
+        <span>
+          Swoof
+          <strong>Studio</strong>
+        </span>
+      </div>
+      <div class="file-actions" role="group" aria-label="Project">
+        <button id="projects-button" type="button" title="Projects: open, save as, or open a SWF" aria-haspopup="dialog">Projects</button>
+        <button id="save-project" type="button" title="Save project (Ctrl/Cmd+S)" aria-describedby="project-state">Save</button>
+        <button id="import-project" type="button" title="Import project JSON">Import</button>
+        <button id="export-project" type="button" title="Export project JSON">Export</button>
+        <button id="browse-examples" type="button" title="Open an editable example project">Examples</button>
+      </div>
+      <div class="history-actions" role="group" aria-label="Edit history">
+        <button id="undo" type="button" class="icon-button" aria-label="Undo" title="Undo (Ctrl/Cmd+Z)" disabled>↶</button>
+        <button id="redo" type="button" class="icon-button" aria-label="Redo" title="Redo (Ctrl/Cmd+Shift+Z)" disabled>↷</button>
+      </div>
+      <button id="toggle-dock" type="button" aria-controls="workspace-dock" aria-expanded="false">Panels</button>
+      <label class="theme-control">
+        <span class="theme-icon" aria-hidden="true"></span>
+        <select id="editor-theme" aria-label="Editor theme">
+          <option value="system">System theme</option>
+          <option value="light">Light theme</option>
+          <option value="dark">Dark theme</option>
+        </select>
+      </label>
+      <button id="preview-button" type="button" aria-pressed="false" title="Test buttons and inputs in interactive preview (Escape to edit)">Preview</button>
+    </header>
+    <div class="editor-shell">
+      <aside class="tool-rail" aria-label="Stage tools">
+        <div class="toolbar" role="toolbar" aria-label="Stage tools" aria-orientation="vertical">
+          <div class="tool-group" role="group" aria-label="Transform tools">
+            <button type="button" class="tool-mode" data-tool="select" aria-label="Select (V)" aria-pressed="true" aria-keyshortcuts="V" title="Select and move objects (V)">
+              <span class="rail-glyph glyph-select" aria-hidden="true"></span>
+              <span>Select</span>
+            </button>
+            <button type="button" class="tool-mode" data-tool="scale" aria-label="Resize (S)" aria-pressed="false" aria-keyshortcuts="S" title="Resize using a handle (S)">
+              <span class="rail-glyph glyph-scale" aria-hidden="true"></span>
+              <span>Resize</span>
+            </button>
+            <button type="button" class="tool-mode" data-tool="rotate" aria-label="Rotate (R)" aria-pressed="false" aria-keyshortcuts="R" title="Rotate using the top handle (R)">
+              <span class="rail-glyph glyph-rotate" aria-hidden="true"></span>
+              <span>Rotate</span>
+            </button>
+          </div>
+          <div class="tool-group" role="group" aria-label="Drawing tools">
+            <button type="button" class="tool-mode" data-tool="rectangle" aria-label="Rectangle (M)" aria-pressed="false" aria-keyshortcuts="M" title="Draw a rectangle (M)">
+              <span class="rail-glyph glyph-rectangle" aria-hidden="true"></span>
+              <span>Rectangle</span>
+            </button>
+            <button type="button" class="tool-mode" data-tool="ellipse" aria-label="Ellipse (O)" aria-pressed="false" aria-keyshortcuts="O" title="Draw an ellipse (O)">
+              <span class="rail-glyph glyph-ellipse" aria-hidden="true"></span>
+              <span>Ellipse</span>
+            </button>
+            <button type="button" class="tool-mode" data-tool="polygon" aria-label="Polygon (G)" aria-pressed="false" aria-keyshortcuts="G" title="Place polygon points (G)">
+              <span class="rail-glyph glyph-polygon" aria-hidden="true"></span>
+              <span>Polygon</span>
+            </button>
+            <button type="button" class="tool-mode" data-tool="line" aria-label="Line (L)" aria-pressed="false" aria-keyshortcuts="L" title="Draw a line (L)">
+              <span class="rail-glyph glyph-line" aria-hidden="true"></span>
+              <span>Line</span>
+            </button>
+            <button type="button" class="tool-mode" data-tool="pen" aria-label="Pen (P)" aria-pressed="false" aria-keyshortcuts="P" title="Draw or edit a Bézier path (P)">
+              <span class="rail-glyph glyph-pen" aria-hidden="true"></span>
+              <span>Pen</span>
+            </button>
+            <button type="button" class="tool-mode" data-tool="text" aria-label="Text (T)" aria-pressed="false" aria-keyshortcuts="T" title="Draw a text box (T)">
+              <span class="rail-glyph glyph-text" aria-hidden="true"></span>
+              <span>Text</span>
+            </button>
+          </div>
+          <details class="more-tools">
+            <summary class="tool-mode" aria-label="More shape tools" title="More shape tools">
+              <span class="rail-glyph glyph-more" aria-hidden="true">•••</span>
+              <span>More</span>
+            </summary>
+            <div class="more-tools-menu" role="group" aria-label="More shape tools">
+              <button type="button" data-tool="roundedRectangle">Rounded rectangle</button>
+              <button type="button" data-tool="triangle">Triangle</button>
+              <button type="button" data-tool="diamond">Diamond</button>
+              <button type="button" data-tool="pentagon">Pentagon</button>
+              <button type="button" data-tool="hexagon">Hexagon</button>
+              <button type="button" data-tool="star">Star</button>
+              <button type="button" data-tool="curve">Curve</button>
+            </div>
+          </details>
+        </div>
+      </aside>
+      <main class="center-panel">
+        <div class="stage-toolbar">
+          <div class="stage-context">
+            <button id="leave-symbol" type="button" class="small-button" hidden>← Back</button>
+            <details id="scene-switcher">
+              <summary title="Switch or manage scenes" aria-label="Switch or manage scenes">
+                <span class="scene-symbol" aria-hidden="true"></span>
+                <strong id="stage-scene-name">Scene 1</strong>
+                <span class="chevron" aria-hidden="true"></span>
+              </summary>
+              <div class="scene-menu">
+                <div class="section-heading">
+                  <h2>Scenes</h2>
+                  <button id="add-scene" class="small-button" type="button">+ Scene</button>
+                </div>
+                <div id="scene-list" class="scene-list" role="group" aria-label="Scenes"></div>
+                <button id="delete-scene" class="text-button" type="button">Delete scene</button>
+              </div>
+            </details>
+            <div id="preview-badge" class="preview-badge" hidden>Preview</div>
+          </div>
+          <div class="stage-meta">
+            <span id="stage-size-label">800 x 450</span>
+            <span id="stage-fps-label">24 FPS</span>
+            <button id="stage-grid" type="button" aria-label="Stage grid" aria-pressed="false" title="Show stage grid"><span aria-hidden="true"></span></button>
+            <select id="stage-zoom" aria-label="Stage zoom" title="Scroll over the artboard to zoom at the pointer. Middle-drag to pan.">
+              <option value="fit">Fit</option>
+              <option value="0.25">25%</option>
+              <option value="0.5">50%</option>
+              <option value="0.75">75%</option>
+              <option value="1">100%</option>
+              <option value="1.5">150%</option>
+              <option value="2">200%</option>
+            </select>
+          </div>
+        </div>
+        <div class="stage-workarea">
+          <div id="busy-indicator" class="busy-indicator" role="status" aria-live="polite" hidden>
+            <span class="busy-spinner" aria-hidden="true"></span>
+            <span id="busy-label"></span>
+          </div>
+          <div class="ruler-unit" title="Stage pixels" aria-hidden="true">px</div>
+          <canvas id="ruler-x" aria-hidden="true"></canvas>
+          <canvas id="ruler-y" aria-hidden="true"></canvas>
+          <div class="stage-viewport">
+            <div class="stage-pasteboard">
+              <div class="stage-mat">
+                <canvas tabindex="0" id="stage" width="800" height="450" aria-label="Animation stage"></canvas>
+                <div id="preview-surface" class="preview-surface"></div>
+                <div id="empty-stage" class="empty-stage">
+                  <span class="empty-stage-icon" aria-hidden="true"></span>
+                  <strong>Draw on the stage</strong>
+                  <span>Choose Rectangle (M) or Pen (P) to begin.</span>
+                </div>
+                <div id="text-edit-layer" class="text-edit-layer" hidden>
+                  <textarea id="text-edit-input" aria-label="Edit text on stage" spellcheck="false"></textarea>
+                  <div class="text-edit-actions">
+                    <button id="text-edit-done" type="button">Done</button>
+                    <button id="text-edit-cancel" type="button">Cancel</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="stage-footer">
+          <span id="tool-status">Select tool</span>
+          <span id="tool-hint"></span>
+          <div class="path-actions" role="group" aria-label="Object actions">
+            <button id="close-path" type="button" class="small-button" hidden>Close path</button>
+            <button id="finish-path" type="button" class="small-button" hidden>Finish path</button>
+            <button id="edit-text" type="button" class="small-button" disabled>Edit text</button>
+            <button id="delete-element" type="button" class="small-button" disabled title="Delete selected objects (Delete)">Delete</button>
+          </div>
+          <span id="status-message" class="status-message" aria-hidden="true"></span>
+          <span id="status-announcement" class="sr-only" role="status" aria-atomic="true"></span>
+          <span id="error-announcement" class="sr-only" role="alert" aria-atomic="true"></span>
+        </div>
+        <div id="timeline-divider" class="dock-divider" role="separator" aria-label="Timeline height" aria-orientation="horizontal" tabindex="0" title="Drag to resize the timeline, or use the up and down arrow keys"></div>
+        <section class="timeline-panel" aria-label="Timeline">
+          <div class="timeline-heading">
+            <div class="timeline-title">
+              <span class="timeline-icon" aria-hidden="true"></span>
+              <h2>Timeline</h2>
+            </div>
+            <div class="transport" role="group" aria-label="Timeline playback">
+              <button id="previous-frame" class="icon-button" type="button" aria-label="Previous frame" title="Previous frame (,)">◂│</button>
+              <button id="play-button" class="play-button" type="button" aria-label="Play" title="Play or pause (Space)">Play</button>
+              <button id="stop-button" class="icon-button" type="button" aria-label="Stop and reset" title="Stop and reset">■</button>
+              <button id="next-frame" class="icon-button" type="button" aria-label="Next frame" title="Next frame (.)">│▸</button>
+            </div>
+            <label class="frame-readout" title="Go to frame">
+              <span>Frame</span>
+              <input id="frame-number" aria-label="Current frame" type="number" min="1" max="120" value="1">
+              <span id="frame-readout">/ 120</span>
+            </label>
+            <div class="timeline-controls">
+              <select id="timeline-scale" aria-label="Timeline zoom" title="Timeline zoom">
+                <option value="fit">Fit frames</option>
+                <option value="8">8 px/frame</option>
+                <option value="16">16 px/frame</option>
+              </select>
+              <button id="add-keyframe" class="small-button" type="button" title="Add keyframe (F6)" disabled>+ Keyframe</button>
+              <select id="frame-edit" class="keyframe-button" aria-label="Edit frames">
+                <option value="">Edit frames…</option>
+                <optgroup label="Selected track">
+                  <option value="blank">Set blank keyframe</option>
+                  <option value="duplicate">Duplicate keyframe to next frame</option>
+                  <option value="removeKey">Remove keyframe</option>
+                </optgroup>
+                <optgroup label="Active layer">
+                  <option value="layerKey">Key visible layer contents</option>
+                  <option value="layerBlank">Blank layer at playhead</option>
+                </optgroup>
+                <optgroup label="Timeline actions">
+                  <option value="events">Edit frame actions…</option>
+                </optgroup>
+                <optgroup label="Entire scene">
+                  <option value="insertFrame">Insert scene frame after playhead</option>
+                  <option value="removeFrame">Remove current scene frame</option>
+                </optgroup>
+              </select>
+            </div>
+          </div>
+          <div class="timeline-body">
+            <div id="layer-delete-prompt" class="layer-delete-prompt" hidden>
+              <p id="layer-delete-message" class="layer-delete-message"></p>
+              <label class="field-label">
+                Move elements to
+                <select id="layer-delete-target" class="text-input" aria-describedby="layer-delete-message"></select>
+              </label>
+              <div class="layer-delete-actions">
+                <button id="layer-delete-move" class="tool-button" type="button">Move &amp; delete</button>
+                <button id="layer-delete-all" class="tool-button danger-button" type="button">Delete elements</button>
+                <button id="layer-delete-cancel" class="tool-button" type="button">Cancel</button>
+              </div>
+            </div>
+            <div class="timeline-track-wrap">
+              <div class="timeline-content">
+                <div class="ruler-row">
+                  <div class="ruler-label">
+                    <span>Layers</span>
+                    <button id="add-layer" class="icon-button" type="button" title="Add layer" aria-label="Add layer">+</button>
+                  </div>
+                  <div id="timeline-ruler" class="timeline-ruler"></div>
+                </div>
+                <div class="timeline-track">
+                  <input id="playhead" type="range" min="1" max="120" value="1" aria-label="Timeline playhead">
+                </div>
+                <div class="timeline-cursor" aria-hidden="true"></div>
+                <div id="timeline-lanes">
+                  <div id="event-lanes"></div>
+                  <div id="layer-list" role="list" aria-label="Timeline layers"></div>
+                  <div id="audio-lanes"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+      <aside class="side-dock" id="workspace-dock" aria-label="Workspace panels">
+        <div class="dock-tabs" role="tablist" aria-label="Panels">
+          <button id="tab-properties" type="button" role="tab" aria-selected="true" aria-controls="properties-panel">Properties</button>
+          <button id="tab-objects" type="button" role="tab" aria-selected="false" aria-controls="objects-panel" tabindex="-1">Objects</button>
+          <button id="tab-library" type="button" role="tab" aria-selected="false" aria-controls="library-panel" tabindex="-1">Library</button>
+        </div>
+        <section id="properties-panel" class="dock-panel" role="tabpanel" aria-labelledby="tab-properties">
+          <div id="no-selection" class="selection-empty" hidden>
+            <strong></strong>
+            <span>Drag the selection or use its handles. Choose one object to edit its track.</span>
+          </div>
+          <form id="element-form" class="property-group element-properties" hidden>
+            <div class="inspector-heading">
+              <h3>Object</h3>
+              <span id="element-type" class="type-pill">Rectangle</span>
+            </div>
+            <label class="field-label" for="element-name">Name</label>
+            <input id="element-name" class="text-input" type="text" maxlength="48" data-property="name">
+            <label class="field-label" for="element-layer">
+              Layer
+              <select id="element-layer" class="text-input"></select>
+            </label>
+            <p id="element-locked-warning" class="action-warning" role="status" hidden>This element is on a locked layer. Unlock the layer to edit it.</p>
+            <details class="inspector-section transform-fields" open>
+              <summary>Transform</summary>
+              <div class="field-row">
+                <label class="field-label">
+                  X
+                  <input class="text-input" type="number" step="1" data-property="x">
+                </label>
+                <label class="field-label">
+                  Y
+                  <input class="text-input" type="number" step="1" data-property="y">
+                </label>
+              </div>
+              <div class="field-row">
+                <label class="field-label">
+                  Width
+                  <input class="text-input" type="number" min="1" step="1" data-property="width">
+                </label>
+                <label class="field-label">
+                  Height
+                  <input class="text-input" type="number" min="1" step="1" data-property="height">
+                </label>
+              </div>
+              <div class="field-row">
+                <label class="field-label">
+                  Scale X
+                  <input class="text-input" type="number" min="0.01" max="100" step="0.05" data-property="scaleX">
+                </label>
+                <label class="field-label">
+                  Scale Y
+                  <input class="text-input" type="number" min="0.01" max="100" step="0.05" data-property="scaleY">
+                </label>
+              </div>
+              <div class="field-row">
+                <label class="field-label">
+                  Rotation
+                  <input class="text-input" type="number" step="1" data-property="rotation">
+                </label>
+                <label class="field-label">
+                  Skew
+                  <input class="text-input" type="number" step="1" data-property="skew">
+                </label>
+              </div>
+              <label class="field-label">
+                Opacity
+                <input class="text-input" type="number" min="0" max="1" step="0.05" data-property="opacity">
+              </label>
+            </details>
+            <div id="instance-settings" hidden>
+              <label class="field-label">
+                Symbol playback
+                <select id="instance-mode" class="text-input">
+                  <option value="">Use symbol setting</option>
+                  <option value="loop">Loop</option>
+                  <option value="once">Play once</option>
+                  <option value="single">Single frame</option>
+                </select>
+              </label>
+              <label class="field-label">
+                First frame
+                <input id="instance-first" class="text-input" type="number" min="1" step="1">
+              </label>
+            </div>
+            <div id="component-settings" class="component-settings" hidden></div>
+            <label id="bitmap-settings" class="field-label" hidden>Image fit
+              <select class="text-input" id="bitmap-fit">
+                <option value="contain">Fit inside</option>
+                <option value="cover">Crop to fill</option>
+                <option value="stretch">Stretch</option>
+              </select>
+            </label>
+            <div id="bitmap-crop" class="field-row" hidden>
+              <label class="field-label">Horizontal crop (%)
+                <input id="bitmap-crop-x" class="text-input" type="number" min="0" max="100" step="any">
+              </label>
+              <label class="field-label">Vertical crop (%)
+                <input id="bitmap-crop-y" class="text-input" type="number" min="0" max="100" step="any">
+              </label>
+            </div>
+            <details class="inspector-section" open id="vector-style-fields">
+              <summary>Appearance</summary>
+              <div data-appearance="gradient" role="group" aria-label="Fill">
+                <label class="field-label">Fill style
+                  <select class="text-input" id="gradient-type"><option value="">Solid</option></select>
+                </label>
+                <div class="field-row">
+                  <label class="field-label">
+                    <span id="fill-color-label">Fill color</span>
+                    <input class="color-input" type="color" data-property="fill">
+                  </label>
+                </div>
+              </div>
+              <div class="field-row">
+                <label class="field-label">
+                  Stroke
+                  <input class="color-input" type="color" data-property="stroke">
+                </label>
+                <label class="field-label">
+                  Stroke width
+                  <input class="text-input" type="number" min="0" max="32" step="1" data-property="strokeWidth">
+                </label>
+              </div>
+              <div data-appearance="effect" role="group" aria-label="Vector effect">
+                <label class="field-label">Effect
+                  <select class="text-input" id="effect-type"><option value="">None</option></select>
+                </label>
+                <div class="field-row"></div>
+              </div>
+            </details>
+            <details class="inspector-section" open id="text-style-fields" hidden>
+              <summary>Text</summary>
+              <label class="field-label checkbox-label">
+                Editable in preview
+                <input id="input-text" type="checkbox">
+              </label>
+              <label class="field-label">
+                <span id="text-content-label">Text</span>
+                <textarea class="text-input text-area" rows="3" data-property="text"></textarea>
+              </label>
+              <label class="field-label">
+                Font family
+                <input class="text-input" type="text" data-property="fontFamily">
+              </label>
+              <div class="field-row">
+                <label class="field-label">
+                  Font size
+                  <input class="text-input" type="number" min="6" max="240" step="1" data-property="fontSize">
+                </label>
+                <label class="field-label">
+                  Alignment
+                  <select class="text-input" data-property="textAlign">
+                    <option value="left">Left</option>
+                    <option value="center">Center</option>
+                    <option value="right">Right</option>
+                  </select>
+                </label>
+              </div>
+              <div class="field-row">
+                <label class="field-label checkbox-label">
+                  Bold
+                  <input type="checkbox" data-property="bold">
+                </label>
+                <label class="field-label">
+                  Text color
+                  <input class="color-input" type="color" data-property="textColor">
+                </label>
+              </div>
+            </details>
+            <details class="inspector-section" open>
+              <summary>Animation</summary>
+              <label class="field-label">
+                Tween to next keyframe
+                <select id="tween-easing" class="text-input">
+                  <option value="linear">Linear</option>
+                  <option value="easeIn">Ease in</option>
+                  <option value="easeOut">Ease out</option>
+                  <option value="easeInOut">Ease in and out</option>
+                  <option value="hold">Hold</option>
+                </select>
+              </label>
+            </details>
+            <details class="inspector-section">
+              <summary>Mask</summary>
+              <label class="field-label" for="mask-source">Clip with
+                <select id="mask-source" class="text-input" title="Choose a closed vector from this timeline"></select>
+              </label>
+              <p id="mask-usage" class="field-label" hidden></p>
+            </details>
+            <details class="inspector-section">
+              <summary>Interaction</summary>
+              <div class="button-section">
+                <label class="field-label checkbox-label">
+                  Interactive button
+                  <input id="element-is-button" type="checkbox">
+                </label>
+                <div id="button-action-fields" hidden>
+                  <label class="field-label">
+                    Trigger
+                    <select id="button-trigger" class="text-input">
+                      <option value="click">Click or tap</option>
+                      <option value="touchTap">Touch tap</option>
+                      <option value="swipe">Touch swipe</option>
+                      <option value="keyDown">Key press</option>
+                      <option value="keyUp">Key release</option>
+                    </select>
+                  </label>
+                  <label class="field-label" hidden>Preview key
+                    <select id="button-key" class="text-input"></select>
+                  </label>
+                  <label class="field-label" hidden>Swipe direction
+                    <select id="button-swipe" class="text-input">
+                      <option value="left">Left</option><option value="right">Right</option>
+                      <option value="up">Up</option><option value="down">Down</option>
+                    </select>
+                  </label>
+                  <label class="field-label">
+                    Action
+                    <select id="button-action-type" class="text-input">
+                      <option value="gotoScene">Go to scene</option>
+                      <option value="gotoFrame">Go to frame</option>
+                      <option value="play">Play</option>
+                      <option value="stop">Stop</option>
+                      <option value="toggleVisibility">Toggle visibility</option>
+                      <option value="editInput">Edit input field</option>
+                    </select>
+                  </label>
+                  <label id="button-target-scene-wrap" class="field-label">
+                    Target scene
+                    <select id="button-target-scene" class="text-input"></select>
+                  </label>
+                  <label id="button-target-frame-wrap" class="field-label" hidden>
+                    Target frame
+                    <input id="button-target-frame" class="text-input" type="number" min="1" max="600" step="1">
+                  </label>
+                  <label id="button-target-element-wrap" class="field-label" hidden>
+                    Target element
+                    <select id="button-target-element" class="text-input"></select>
+                  </label>
+                  <label id="jump-play-wrap" class="field-label checkbox-label" hidden>
+                    Play after jump
+                    <input id="jump-play" type="checkbox">
+                  </label>
+                  <label id="input-operation-wrap" class="field-label" hidden>
+                    Field action
+                    <select id="input-operation" class="text-input">
+                      <option value="insert">Insert text</option>
+                      <option value="backspace">Backspace</option>
+                      <option value="clear">Clear</option>
+                      <option value="evaluate">Evaluate arithmetic</option>
+                    </select>
+                  </label>
+                  <label id="insert-value-wrap" class="field-label" hidden>
+                    Text to insert
+                    <input id="insert-value" class="text-input" type="text">
+                  </label>
+                  <p id="button-action-warning" class="action-warning" role="alert" hidden></p>
+                </div>
+              </div>
+            </details>
+            <p class="inspector-hint">Edits apply at the current frame.</p>
+          </form>
+          <details id="document-properties" open>
+            <summary>Document properties</summary>
+            <div class="property-group">
+              <h3 id="timeline-kind">Active scene</h3>
+              <label class="field-label" for="scene-name">Name</label>
+              <input id="scene-name" class="text-input" type="text" maxlength="48">
+              <div class="field-row">
+                <label class="field-label" for="scene-duration">
+                  Duration (frames)
+                  <input id="scene-duration" class="text-input" type="number" min="1" max="600" step="1">
+                </label>
+                <label class="field-label" for="scene-start-frame">
+                  Start frame
+                  <input id="scene-start-frame" class="text-input" type="number" min="1" max="600" step="1">
+                </label>
+              </div>
+              <label class="field-label checkbox-label">
+                Loop timeline
+                <input id="scene-loop" type="checkbox">
+              </label>
+              <div id="scene-transition-fields">
+                <label class="field-label">Scene entry transition
+                  <select id="scene-transition-type" class="text-input">
+                    <option value="">Cut</option>
+                    <option value="crossfade">Crossfade</option>
+                    <option value="wipe">Wipe right</option>
+                  </select>
+                </label>
+                <div class="field-row" hidden>
+                  <label class="field-label">Transition frames
+                    <input id="scene-transition-duration" class="text-input" type="number" min="1" max="600" step="1" value="12">
+                  </label>
+                  <label class="field-label">Transition easing
+                    <select id="scene-transition-easing" class="text-input">
+                      <option value="linear">Linear</option>
+                      <option value="easeIn">Ease in</option>
+                      <option value="easeOut">Ease out</option>
+                      <option value="easeInOut">Ease in and out</option>
+                    </select>
+                  </label>
+                </div>
+              </div>
+            </div>
+            <div class="property-group">
+              <h3 id="artboard-title">Stage</h3>
+              <div class="field-row">
+                <label class="field-label">
+                  Width
+                  <input id="stage-width" class="text-input" type="number" min="160" max="2400" step="1">
+                </label>
+                <label class="field-label">
+                  Height
+                  <input id="stage-height" class="text-input" type="number" min="120" max="1600" step="1">
+                </label>
+              </div>
+              <div class="field-row">
+                <label class="field-label">
+                  FPS
+                  <input id="stage-fps" class="text-input" type="number" min="1" max="60" step="1">
+                </label>
+                <label class="field-label">
+                  Background
+                  <input id="stage-background" class="color-input" type="color" aria-label="Movie background">
+                </label>
+              </div>
+            </div>
+          </details>
+        </section>
+        <section id="objects-panel" class="dock-panel" role="tabpanel" aria-labelledby="tab-objects" hidden>
+          <div class="section-heading">
+            <h2>Scene objects</h2>
+            <span id="element-count" class="count-badge">0</span>
+          </div>
+          <div class="object-arrange" role="group" aria-label="Arrange selected objects">
+            <button id="group-objects" type="button" class="tool-button" disabled>Group</button>
+            <button id="ungroup-objects" type="button" class="tool-button" disabled>Ungroup</button>
+            <button id="lower-objects" type="button" class="tool-button" title="Move backward" aria-label="Move backward" disabled>↓</button>
+            <button id="raise-objects" type="button" class="tool-button" title="Move forward" aria-label="Move forward" disabled>↑</button>
+          </div>
+          <p id="object-selection-hint" class="empty-note" hidden>Shift-click to select multiple objects.</p>
+          <div id="element-list" class="element-list" role="group" aria-label="Scene elements"></div>
+          <p id="empty-elements" class="empty-note">Objects appear here as you draw.</p>
+        </section>
+        <section id="library-panel" class="dock-panel" role="tabpanel" aria-labelledby="tab-library" hidden>
+          <div class="section-heading">
+            <h2>Media assets</h2>
+            <button id="media-import" class="small-button" type="button">Import files…</button>
+            <input id="media-files" type="file" accept="image/*,audio/*" multiple hidden>
+          </div>
+          <select id="media-library" class="text-input" aria-label="Media assets"></select>
+          <img id="media-thumbnail" alt="" hidden>
+          <div class="object-arrange">
+            <button id="media-place" class="tool-button" type="button">Place image</button>
+            <button id="media-remove" class="tool-button" type="button">Remove asset</button>
+          </div>
+          <p id="media-drop-hint" class="empty-note">Drop images or sounds here or on the stage.</p>
+          <div class="object-arrange">
+            <button id="swf-import" class="tool-button" type="button" title="Add a SWF movie's symbols and media to this project">Import SWF library…</button>
+            <input id="swf-library-file" type="file" accept=".swf,application/x-shockwave-flash" hidden>
+            <button id="swf-report-open" class="tool-button" type="button" hidden>Conversion report</button>
+          </div>
+          <section id="audio-section" hidden>
+            <h3>Timeline sounds</h3>
+            <select id="timeline-audio" class="text-input" aria-label="Sound clip"></select>
+            <fieldset id="audio-settings" class="property-group">
+              <div class="field-row">
+                <label class="field-label">Start frame<input class="text-input" id="audio-start" type="number" min="1"></label>
+                <label class="field-label">End frame<input class="text-input" id="audio-end" type="number" min="1"></label>
+              </div>
+              <label class="field-label checkbox-label">Loop within clip<input id="audio-loop" type="checkbox"></label>
+              <button class="tool-button" type="button" id="audio-remove">Remove clip</button>
+            </fieldset>
+          </section>
+          <div class="section-heading">
+            <h2>Symbol library</h2>
+            <button id="new-symbol" class="small-button" type="button" aria-label="New symbol">+ Symbol</button>
+          </div>
+          <select id="symbol-library" class="text-input" aria-label="Symbol library"></select>
+          <div class="object-arrange" role="group" aria-label="Symbol actions">
+            <button id="place-symbol" class="tool-button" type="button">Place instance</button>
+            <button id="edit-symbol" class="tool-button" type="button">Edit symbol</button>
+          </div>
+        </section>
+      </aside>
+    </div>
+    <dialog id="event-editor" class="project-io-dialog" aria-labelledby="event-editor-title">
+      <form class="project-io-card" novalidate>
+        <div class="project-io-header"><h2 id="event-editor-title">Timeline actions</h2></div>
+        <label class="field-label">Run in preview
+          <select class="text-input" id="event-trigger">
+            <option value="frameEnter">On entering frame</option>
+            <option value="timelineStart">When this timeline starts</option>
+          </select>
+        </label>
+        <ol id="event-actions"></ol>
+        <p id="event-empty" class="project-io-description">No actions for this event.</p>
+        <button type="button" id="event-add" class="small-button">Add action</button>
+        <p class="project-io-error" role="alert"></p>
+        <div class="project-io-actions">
+          <button type="button" id="event-cancel" class="small-button">Cancel</button>
+          <button type="submit" id="event-save" class="play-button">Save actions</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="project-io-dialog" class="project-io-dialog" aria-labelledby="project-io-title">
+      <form id="project-io-form" class="project-io-card" method="dialog">
+        <div class="project-io-header">
+          <div>
+            <h2 id="project-io-title">Export animation</h2>
+          </div>
+          <button id="project-io-close" class="tool-button" type="button" aria-label="Close dialog">Close</button>
+        </div>
+        <p id="project-io-description" class="project-io-description"></p>
+        <label class="project-file-field" for="project-file">
+          Open a project file
+          <input id="project-file" type="file" accept=".json,application/json">
+        </label>
+        <div id="project-io-examples" class="project-io-examples" hidden>
+          <h3>Example projects</h3>
+          <div class="project-io-example-list">
+            <button type="button" class="tool-button" data-example="01-space-mission.json">Space Mission</button>
+            <button type="button" class="tool-button" data-example="02-clockwork-vault.json">Clockwork Vault</button>
+            <button type="button" class="tool-button" data-example="03-neon-synth.json">Neon Synth</button>
+            <button type="button" class="tool-button" data-example="04-kinetic-poster.json">Kinetic Poster</button>
+            <button type="button" class="tool-button" data-example="05-signal-relay.json">Signal Relay</button>
+            <button type="button" class="tool-button" data-example="06-calculator.json">Calculator</button>
+          </div>
+        </div>
+        <label for="project-io-textarea" class="paste-label">Or paste project JSON</label>
+        <textarea id="project-io-textarea" class="text-input project-io-textarea" rows="14" spellcheck="false" aria-label="Animation JSON"></textarea>
+        <span id="project-io-notice" role="status"></span>
+        <p id="project-io-error" class="project-io-error" role="alert" hidden></p>
+        <div class="project-io-actions">
+          <button id="project-io-cancel" class="tool-button" type="button">Cancel</button>
+          <button id="project-io-copy" class="tool-button" type="button" hidden>Copy JSON</button>
+          <button id="download-project" type="button">Download JSON</button>
+          <button id="project-io-submit" class="play-button" type="submit" hidden>Load animation</button>
+        </div>
+      </form>
+    </dialog>
+    <span id="project-state" class="sr-only">Untitled project</span>
+    <dialog id="projects-dialog" class="project-io-dialog" aria-labelledby="projects-title">
+      <form id="projects-form" class="project-io-card" method="dialog" novalidate>
+        <div class="project-io-header">
+          <div>
+            <h2 id="projects-title">Projects</h2>
+          </div>
+          <button id="projects-close" class="tool-button" type="button" aria-label="Close dialog">Close</button>
+        </div>
+        <p class="project-io-description">Projects are saved on the Studio server. Edits are recorded as you work and can be recovered if the page closes before you save.</p>
+        <section class="projects-section" aria-labelledby="save-as-heading">
+          <h3 id="save-as-heading">Save as a new project</h3>
+          <div class="projects-row">
+            <label class="sr-only" for="project-name">Project name</label>
+            <input id="project-name" class="text-input" type="text" maxlength="80" autocomplete="off" placeholder="Project name">
+            <button id="project-save-as" class="play-button" type="submit">Save as</button>
+          </div>
+        </section>
+        <section class="projects-section" aria-labelledby="saved-projects-heading">
+          <h3 id="saved-projects-heading">Saved projects</h3>
+          <p id="projects-empty" class="project-io-description" hidden>No saved projects yet.</p>
+          <ul id="project-list" class="project-list"></ul>
+        </section>
+        <section class="projects-section" aria-labelledby="open-swf-heading">
+          <h3 id="open-swf-heading">Open a SWF movie</h3>
+          <p class="project-io-description">Converts the movie into a new editable project and reports anything it could not convert.</p>
+          <label class="project-file-field" for="swf-file">
+            Choose a SWF file
+            <input id="swf-file" type="file" accept=".swf,application/x-shockwave-flash">
+          </label>
+        </section>
+        <span id="projects-notice" role="status"></span>
+        <p id="projects-error" class="project-io-error" role="alert" hidden></p>
+        <div class="project-io-actions">
+          <button id="projects-save" class="tool-button" type="button" hidden>Save current project</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="recovery-dialog" class="project-io-dialog" aria-labelledby="recovery-title">
+      <form class="project-io-card" method="dialog">
+        <div class="project-io-header"><h2 id="recovery-title">Recover unsaved changes?</h2></div>
+        <p id="recovery-description" class="project-io-description"></p>
+        <div class="project-io-actions">
+          <button id="recovery-discard" class="tool-button" type="button">Discard changes</button>
+          <button id="recovery-accept" class="play-button" type="button">Recover</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="swf-report-dialog" class="project-io-dialog" aria-labelledby="swf-report-title">
+      <form class="project-io-card" method="dialog">
+        <div class="project-io-header">
+          <h2 id="swf-report-title">SWF conversion report</h2>
+          <button id="swf-report-close" class="tool-button" type="button" aria-label="Close dialog">Close</button>
+        </div>
+        <p id="swf-report-summary" class="project-io-description"></p>
+        <div id="swf-report-body" class="swf-report"></div>
+      </form>
+    </dialog>
+    <script type="module" src="./src/index.js"></script>
+    <script type="module" src="./src/workspace.js"></script>
+  </body>
+</html>

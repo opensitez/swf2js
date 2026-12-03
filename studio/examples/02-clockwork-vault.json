@@ -1,0 +1,1079 @@
+{
+  "format": "swoof-studio",
+  "version": 1,
+  "stage": {
+    "width": 800,
+    "height": 450,
+    "frameRate": 24,
+    "background": "#17121b"
+  },
+  "scenes": [
+    {
+      "id": "cv-gate",
+      "name": "1. Gatehouse",
+      "durationFrames": 80,
+      "startFrame": 1,
+      "elements": [
+        {
+          "id": "cv-ring",
+          "name": "Vault Outer Ring",
+          "type": "circle",
+          "x": 400,
+          "y": 205,
+          "width": 220,
+          "height": 220,
+          "scaleX": 1,
+          "scaleY": 1,
+          "rotation": 0,
+          "skew": 0,
+          "opacity": 1,
+          "fill": "#2a2232",
+          "stroke": "#d8a657",
+          "strokeWidth": 5,
+          "text": "",
+          "fontFamily": "Arial",
+          "fontSize": 24,
+          "textColor": "#f4f6fb",
+          "textAlign": "center",
+          "bold": false,
+          "keyframes": [
+            {
+              "frame": 1,
+              "x": 400,
+              "y": 205,
+              "width": 220,
+              "height": 220,
+              "scaleX": 1,
+              "scaleY": 1,
+              "rotation": 0,
+              "skew": 0,
+              "opacity": 1,
+              "tween": "linear"
+            }
+          ]
+        },
+        {
+          "id": "cv-gear",
+          "name": "Clockwork Gear",
+          "type": "star",
+          "x": 400,
+          "y": 205,
+          "width": 165,
+          "height": 165,
+          "scaleX": 1,
+          "scaleY": 1,
+          "rotation": 0,
+          "skew": 0,
+          "opacity": 1,
+          "fill": "#b5843f",
+          "stroke": "#f7d58b",
+          "strokeWidth": 2,
+          "text": "",
+          "fontFamily": "Arial",
+          "fontSize": 24,
+          "textColor": "#f4f6fb",
+          "textAlign": "center",
+          "bold": false,
+          "keyframes": [
+            {
+              "frame": 1,
+              "x": 400,
+              "y": 205,
+              "width": 165,
+              "height": 165,
+              "scaleX": 1,
+              "scaleY": 1,
+              "rotation": 0,
+              "skew": 0,
+              "opacity": 1,
+              "tween": "easeInOut"
+            },
+            {
+              "frame": 40,
+              "x": 400,
+              "y": 205,
+              "width": 165,
+              "height": 165,
+              "scaleX": 1,
+              "scaleY": 1,
+              "rotation": 180,
+              "skew": 0,
+              "opacity": 1,
+              "tween": "easeInOut"
+            },
+            {
+              "frame": 80,
+              "x": 400,
+              "y": 205,
+              "width": 165,
+              "height": 165,
+              "scaleX": 1,
+              "scaleY": 1,
+              "rotation": 360,
+              "skew": 0,
+              "opacity": 1,
+              "tween": "linear"
+            }
+          ]
+        },
+        {
+          "id": "cv-core",
+          "name": "Hex Core",
+          "type": "hexagon",
+          "x": 400,
+          "y": 205,
+          "width": 82,
+          "height": 82,
+          "scaleX": 1,
+          "scaleY": 1,
+          "rotation": 0,
+          "skew": 0,
+          "opacity": 1,
+          "fill": "#3c2e48",
+          "stroke": "#60d4b0",
+          "strokeWidth": 3,
+          "text": "",
+          "fontFamily": "Arial",
+          "fontSize": 24,
+          "textColor": "#f4f6fb",
+          "textAlign": "center",
+          "bold": false,
+          "keyframes": [
+            {
+              "frame": 1,
+              "x": 400,
+              "y": 205,
+              "width": 82,
+              "height": 82,
+              "scaleX": 1,
+              "scaleY": 1,
+              "rotation": 0,
+              "skew": 0,
+              "opacity": 1,
+              "tween": "linear"
+            },
+            {
+              "frame": 80,
+              "x": 400,
+              "y": 205,
+              "width": 82,
+              "height": 82,
+              "scaleX": 1,
+              "scaleY": 1,
+              "rotation": -180,
+              "skew": 0,
+              "opacity": 1,
+              "tween": "linear"
+            }
+          ]
+        },
+        {
+          "id": "cv-keyhole",
+          "name": "Keyhole Gem",
+          "type": "diamond",
+          "x": 400,
+          "y": 205,
+          "width": 30,
+          "height": 42,
+          "scaleX": 1,
+          "scaleY": 1,
+          "rotation": 0,
+          "skew": 0,
+          "opacity": 1,
+          "fill": "#60d4b0",
+          "stroke": "#d7fff2",
+          "strokeWidth": 2,
+          "text": "",
+          "fontFamily": "Arial",
+          "fontSize": 24,
+          "textColor": "#f4f6fb",
+          "textAlign": "center",
+          "bold": false,
+          "keyframes": [
+            {
+              "frame": 1,
+              "x": 400,
+              "y": 205,
+              "width": 30,
+              "height": 42,
+              "scaleX": 0.9,
+              "scaleY": 0.9,
+              "rotation": 0,
+              "skew": 0,
+              "opacity": 1,
+              "tween": "easeInOut"
+            },
+            {
+              "frame": 40,
+              "x": 400,
+              "y": 205,
+              "width": 30,
+              "height": 42,
+              "scaleX": 1.2,
+              "scaleY": 1.2,
+              "rotation": 0,
+              "skew": 0,
+              "opacity": 1,
+              "tween": "easeInOut"
+            },
+            {
+              "frame": 80,
+              "x": 400,
+              "y": 205,
+              "width": 30,
+              "height": 42,
+              "scaleX": 0.9,
+              "scaleY": 0.9,
+              "rotation": 0,
+              "skew": 0,
+              "opacity": 1,
+              "tween": "linear"
+            }
+          ]
+        },
+        {
+          "id": "cv-title",
+          "name": "Gate Title",
+          "type": "text",
+          "x": 400,
+          "y": 46,
+          "width": 460,
+          "height": 46,
+          "scaleX": 1,
+          "scaleY": 1,
+          "rotation": 0,
+          "skew": 0,
+          "opacity": 1,
+          "fill": "#f4f6fb",
+          "stroke": "#f4f6fb",
+          "strokeWidth": 0,
+          "text": "THE CLOCKWORK VAULT",
+          "fontFamily": "Arial",
+          "fontSize": 28,
+          "textColor": "#f7d58b",
+          "textAlign": "center",
+          "bold": true,
+          "keyframes": [
+            {
+              "frame": 1,
+              "x": 400,
+              "y": 46,
+              "width": 460,
+              "height": 46,
+              "scaleX": 1,
+              "scaleY": 1,
+              "rotation": 0,
+              "skew": 0,
+              "opacity": 1,
+              "tween": "linear"
+            }
+          ]
+        },
+        {
+          "id": "cv-enter",
+          "name": "Enter Vault",
+          "type": "roundedRectangle",
+          "x": 400,
+          "y": 385,
+          "width": 200,
+          "height": 44,
+          "scaleX": 1,
+          "scaleY": 1,
+          "rotation": 0,
+          "skew": 0,
+          "opacity": 1,
+          "fill": "#d8a657",
+          "stroke": "#fff2cc",
+          "strokeWidth": 2,
+          "text": "ENTER CORRIDOR ->",
+          "fontFamily": "Arial",
+          "fontSize": 14,
+          "textColor": "#0c141d",
+          "textAlign": "center",
+          "bold": true,
+          "keyframes": [
+            {
+              "frame": 1,
+              "x": 400,
+              "y": 385,
+              "width": 200,
+              "height": 44,
+              "scaleX": 1,
+              "scaleY": 1,
+              "rotation": 0,
+              "skew": 0,
+              "opacity": 1,
+              "tween": "linear"
+            }
+          ],
+          "buttonAction": {
+            "trigger": "click",
+            "type": "gotoScene",
+            "target": "cv-corridor",
+            "play": true
+          }
+        },
+        {
+          "id": "cv-spin",
+          "name": "Spin Lock",
+          "type": "roundedRectangle",
+          "x": 140,
+          "y": 385,
+          "width": 130,
+          "height": 40,
+          "scaleX": 1,
+          "scaleY": 1,
+          "rotation": 0,
+          "skew": 0,
+          "opacity": 1,
+          "fill": "#2a2232",
+          "stroke": "#b5843f",
+          "strokeWidth": 2,
+          "text": "SPIN AGAIN",
+          "fontFamily": "Arial",
+          "fontSize": 14,
+          "textColor": "#f7d58b",
+          "textAlign": "center",
+          "bold": true,
+          "keyframes": [
+            {
+              "frame": 1,
+              "x": 140,
+              "y": 385,
+              "width": 130,
+              "height": 40,
+              "scaleX": 1,
+              "scaleY": 1,
+              "rotation": 0,
+              "skew": 0,
+              "opacity": 1,
+              "tween": "linear"
+            }
+          ],
+          "buttonAction": {
+            "trigger": "click",
+            "type": "gotoFrame",
+            "target": 1,
+            "play": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "cv-corridor",
+      "name": "2. Split Corridor",
+      "durationFrames": 80,
+      "startFrame": 1,
+      "elements": [
+        {
+          "id": "cvc-title",
+          "name": "Choice Prompt",
+          "type": "text",
+          "x": 400,
+          "y": 52,
+          "width": 480,
+          "height": 48,
+          "scaleX": 1,
+          "scaleY": 1,
+          "rotation": 0,
+          "skew": 0,
+          "opacity": 1,
+          "fill": "#f4f6fb",
+          "stroke": "#f4f6fb",
+          "strokeWidth": 0,
+          "text": "CHOOSE YOUR PASSAGE",
+          "fontFamily": "Arial",
+          "fontSize": 26,
+          "textColor": "#e8edf5",
+          "textAlign": "center",
+          "bold": true,
+          "keyframes": [
+            {
+              "frame": 1,
+              "x": 400,
+              "y": 52,
+              "width": 480,
+              "height": 48,
+              "scaleX": 1,
+              "scaleY": 1,
+              "rotation": 0,
+              "skew": 0,
+              "opacity": 1,
+              "tween": "linear"
+            }
+          ]
+        },
+        {
+          "id": "cvc-pendulum-arm",
+          "name": "Pendulum Rod",
+          "type": "line",
+          "x": 400,
+          "y": 180,
+          "width": 150,
+          "height": 12,
+          "scaleX": 1,
+          "scaleY": 1,
+          "rotation": 90,
+          "skew": 0,
+          "opacity": 1,
+          "fill": "#56d4ad",
+          "stroke": "#9ba7b8",
+          "strokeWidth": 3,
+          "text": "",
+          "fontFamily": "Arial",
+          "fontSize": 24,
+          "textColor": "#f4f6fb",
+          "textAlign": "center",
+          "bold": false,
+          "keyframes": [
+            {
+              "frame": 1,
+              "x": 400,
+              "y": 180,
+              "width": 150,
+              "height": 12,
+              "scaleX": 1,
+              "scaleY": 1,
+              "rotation": 62,
+              "skew": 0,
+              "opacity": 1,
+              "tween": "easeInOut"
+            },
+            {
+              "frame": 40,
+              "x": 400,
+              "y": 180,
+              "width": 150,
+              "height": 12,
+              "scaleX": 1,
+              "scaleY": 1,
+              "rotation": 118,
+              "skew": 0,
+              "opacity": 1,
+              "tween": "easeInOut"
+            },
+            {
+              "frame": 80,
+              "x": 400,
+              "y": 180,
+              "width": 150,
+              "height": 12,
+              "scaleX": 1,
+              "scaleY": 1,
+              "rotation": 62,
+              "skew": 0,
+              "opacity": 1,
+              "tween": "linear"
+            }
+          ]
+        },
+        {
+          "id": "cvc-lantern",
+          "name": "Floating Lantern",
+          "type": "path",
+          "x": 400,
+          "y": 260,
+          "width": 46,
+          "height": 64,
+          "scaleX": 1,
+          "scaleY": 1,
+          "rotation": 0,
+          "skew": 0,
+          "opacity": 1,
+          "fill": "#f2b85c",
+          "stroke": "#fff2cc",
+          "strokeWidth": 2,
+          "text": "",
+          "fontFamily": "Arial",
+          "fontSize": 24,
+          "textColor": "#f4f6fb",
+          "textAlign": "center",
+          "bold": false,
+          "keyframes": [
+            {
+              "frame": 1,
+              "x": 400,
+              "y": 255,
+              "width": 46,
+              "height": 64,
+              "scaleX": 0.95,
+              "scaleY": 0.95,
+              "rotation": 0,
+              "skew": 0,
+              "opacity": 1,
+              "tween": "easeInOut"
+            },
+            {
+              "frame": 40,
+              "x": 400,
+              "y": 235,
+              "width": 46,
+              "height": 64,
+              "scaleX": 1.08,
+              "scaleY": 1.08,
+              "rotation": 0,
+              "skew": 0,
+              "opacity": 1,
+              "tween": "easeInOut"
+            },
+            {
+              "frame": 80,
+              "x": 400,
+              "y": 255,
+              "width": 46,
+              "height": 64,
+              "scaleX": 0.95,
+              "scaleY": 0.95,
+              "rotation": 0,
+              "skew": 0,
+              "opacity": 1,
+              "tween": "linear"
+            }
+          ],
+          "closed": true,
+          "points": [
+            {
+              "x": 0,
+              "y": -32,
+              "handleIn": {
+                "x": -16,
+                "y": 12
+              },
+              "handleOut": {
+                "x": 16,
+                "y": 12
+              }
+            },
+            {
+              "x": 20,
+              "y": 10,
+              "handleIn": {
+                "x": 4,
+                "y": -18
+              },
+              "handleOut": {
+                "x": -4,
+                "y": 18
+              }
+            },
+            {
+              "x": 0,
+              "y": 32,
+              "handleIn": {
+                "x": 14,
+                "y": 0
+              },
+              "handleOut": {
+                "x": -14,
+                "y": 0
+              }
+            },
+            {
+              "x": -20,
+              "y": 10,
+              "handleIn": {
+                "x": 4,
+                "y": 18
+              },
+              "handleOut": {
+                "x": -4,
+                "y": -18
+              }
+            }
+          ]
+        },
+        {
+          "id": "cvc-left",
+          "name": "Left Door Treasure",
+          "type": "roundedRectangle",
+          "x": 180,
+          "y": 240,
+          "width": 190,
+          "height": 140,
+          "scaleX": 1,
+          "scaleY": 1,
+          "rotation": 0,
+          "skew": 0,
+          "opacity": 1,
+          "fill": "#22473f",
+          "stroke": "#60d4b0",
+          "strokeWidth": 2,
+          "text": "LEFT: TREASURE",
+          "fontFamily": "Arial",
+          "fontSize": 14,
+          "textColor": "#d7fff2",
+          "textAlign": "center",
+          "bold": true,
+          "keyframes": [
+            {
+              "frame": 1,
+              "x": 180,
+              "y": 240,
+              "width": 190,
+              "height": 140,
+              "scaleX": 1,
+              "scaleY": 1,
+              "rotation": 0,
+              "skew": 0,
+              "opacity": 1,
+              "tween": "linear"
+            }
+          ],
+          "buttonAction": {
+            "trigger": "click",
+            "type": "gotoScene",
+            "target": "cv-treasure",
+            "play": true
+          }
+        },
+        {
+          "id": "cvc-right",
+          "name": "Right Door Return",
+          "type": "roundedRectangle",
+          "x": 620,
+          "y": 240,
+          "width": 190,
+          "height": 140,
+          "scaleX": 1,
+          "scaleY": 1,
+          "rotation": 0,
+          "skew": 0,
+          "opacity": 1,
+          "fill": "#3e2937",
+          "stroke": "#f27b83",
+          "strokeWidth": 2,
+          "text": "RIGHT: GATEHOUSE",
+          "fontFamily": "Arial",
+          "fontSize": 14,
+          "textColor": "#ffd1d4",
+          "textAlign": "center",
+          "bold": true,
+          "keyframes": [
+            {
+              "frame": 1,
+              "x": 620,
+              "y": 240,
+              "width": 190,
+              "height": 140,
+              "scaleX": 1,
+              "scaleY": 1,
+              "rotation": 0,
+              "skew": 0,
+              "opacity": 1,
+              "tween": "linear"
+            }
+          ],
+          "buttonAction": {
+            "trigger": "click",
+            "type": "gotoScene",
+            "target": "cv-gate",
+            "play": true
+          }
+        }
+      ],
+      "loop": true
+    },
+    {
+      "id": "cv-treasure",
+      "name": "3. Treasure Chamber",
+      "durationFrames": 84,
+      "startFrame": 1,
+      "elements": [
+        {
+          "id": "cvt-ribbon",
+          "name": "Golden Ribbon",
+          "type": "path",
+          "x": 400,
+          "y": 270,
+          "width": 520,
+          "height": 120,
+          "scaleX": 1,
+          "scaleY": 1,
+          "rotation": 0,
+          "skew": 0,
+          "opacity": 1,
+          "fill": "#000000",
+          "stroke": "#f7d58b",
+          "strokeWidth": 5,
+          "text": "",
+          "fontFamily": "Arial",
+          "fontSize": 24,
+          "textColor": "#f4f6fb",
+          "textAlign": "center",
+          "bold": false,
+          "keyframes": [
+            {
+              "frame": 1,
+              "x": 400,
+              "y": 270,
+              "width": 520,
+              "height": 120,
+              "scaleX": 1,
+              "scaleY": 1,
+              "rotation": 0,
+              "skew": 0,
+              "opacity": 1,
+              "tween": "linear"
+            }
+          ],
+          "closed": false,
+          "points": [
+            {
+              "x": -260,
+              "y": 40,
+              "handleIn": {
+                "x": 0,
+                "y": 0
+              },
+              "handleOut": {
+                "x": 100,
+                "y": -90
+              }
+            },
+            {
+              "x": 0,
+              "y": -20,
+              "handleIn": {
+                "x": -90,
+                "y": 50
+              },
+              "handleOut": {
+                "x": 90,
+                "y": -50
+              }
+            },
+            {
+              "x": 260,
+              "y": 30,
+              "handleIn": {
+                "x": -100,
+                "y": 90
+              },
+              "handleOut": {
+                "x": 0,
+                "y": 0
+              }
+            }
+          ]
+        },
+        {
+          "id": "cvt-crest",
+          "name": "Sun Crest",
+          "type": "star",
+          "x": 400,
+          "y": 205,
+          "width": 150,
+          "height": 150,
+          "scaleX": 1,
+          "scaleY": 1,
+          "rotation": 0,
+          "skew": 0,
+          "opacity": 1,
+          "fill": "#f2b85c",
+          "stroke": "#fff2cc",
+          "strokeWidth": 3,
+          "text": "",
+          "fontFamily": "Arial",
+          "fontSize": 24,
+          "textColor": "#f4f6fb",
+          "textAlign": "center",
+          "bold": false,
+          "keyframes": [
+            {
+              "frame": 1,
+              "x": 400,
+              "y": 205,
+              "width": 150,
+              "height": 150,
+              "scaleX": 0.2,
+              "scaleY": 0.2,
+              "rotation": -90,
+              "skew": 0,
+              "opacity": 0.2,
+              "tween": "easeOut"
+            },
+            {
+              "frame": 36,
+              "x": 400,
+              "y": 205,
+              "width": 150,
+              "height": 150,
+              "scaleX": 1.15,
+              "scaleY": 1.15,
+              "rotation": 15,
+              "skew": 0,
+              "opacity": 1,
+              "tween": "easeInOut"
+            },
+            {
+              "frame": 84,
+              "x": 400,
+              "y": 205,
+              "width": 150,
+              "height": 150,
+              "scaleX": 1,
+              "scaleY": 1,
+              "rotation": 195,
+              "skew": 0,
+              "opacity": 1,
+              "tween": "linear"
+            }
+          ]
+        },
+        {
+          "id": "cvt-gem-l",
+          "name": "Emerald Left",
+          "type": "diamond",
+          "x": 220,
+          "y": 205,
+          "width": 46,
+          "height": 64,
+          "scaleX": 1,
+          "scaleY": 1,
+          "rotation": 0,
+          "skew": 0,
+          "opacity": 1,
+          "fill": "#56d4ad",
+          "stroke": "#d7fff2",
+          "strokeWidth": 2,
+          "text": "",
+          "fontFamily": "Arial",
+          "fontSize": 24,
+          "textColor": "#f4f6fb",
+          "textAlign": "center",
+          "bold": false,
+          "keyframes": [
+            {
+              "frame": 1,
+              "x": 220,
+              "y": 230,
+              "width": 46,
+              "height": 64,
+              "scaleX": 1,
+              "scaleY": 1,
+              "rotation": -15,
+              "skew": 0,
+              "opacity": 1,
+              "tween": "easeInOut"
+            },
+            {
+              "frame": 42,
+              "x": 220,
+              "y": 175,
+              "width": 46,
+              "height": 64,
+              "scaleX": 1,
+              "scaleY": 1,
+              "rotation": 15,
+              "skew": 0,
+              "opacity": 1,
+              "tween": "easeInOut"
+            },
+            {
+              "frame": 84,
+              "x": 220,
+              "y": 230,
+              "width": 46,
+              "height": 64,
+              "scaleX": 1,
+              "scaleY": 1,
+              "rotation": -15,
+              "skew": 0,
+              "opacity": 1,
+              "tween": "linear"
+            }
+          ]
+        },
+        {
+          "id": "cvt-gem-r",
+          "name": "Sapphire Right",
+          "type": "diamond",
+          "x": 580,
+          "y": 205,
+          "width": 46,
+          "height": 64,
+          "scaleX": 1,
+          "scaleY": 1,
+          "rotation": 0,
+          "skew": 0,
+          "opacity": 1,
+          "fill": "#7f9cff",
+          "stroke": "#e8f3ef",
+          "strokeWidth": 2,
+          "text": "",
+          "fontFamily": "Arial",
+          "fontSize": 24,
+          "textColor": "#f4f6fb",
+          "textAlign": "center",
+          "bold": false,
+          "keyframes": [
+            {
+              "frame": 1,
+              "x": 580,
+              "y": 175,
+              "width": 46,
+              "height": 64,
+              "scaleX": 1,
+              "scaleY": 1,
+              "rotation": 15,
+              "skew": 0,
+              "opacity": 1,
+              "tween": "easeInOut"
+            },
+            {
+              "frame": 42,
+              "x": 580,
+              "y": 230,
+              "width": 46,
+              "height": 64,
+              "scaleX": 1,
+              "scaleY": 1,
+              "rotation": -15,
+              "skew": 0,
+              "opacity": 1,
+              "tween": "easeInOut"
+            },
+            {
+              "frame": 84,
+              "x": 580,
+              "y": 175,
+              "width": 46,
+              "height": 64,
+              "scaleX": 1,
+              "scaleY": 1,
+              "rotation": 15,
+              "skew": 0,
+              "opacity": 1,
+              "tween": "linear"
+            }
+          ]
+        },
+        {
+          "id": "cvt-title",
+          "name": "Unlocked Title",
+          "type": "text",
+          "x": 400,
+          "y": 66,
+          "width": 420,
+          "height": 48,
+          "scaleX": 1,
+          "scaleY": 1,
+          "rotation": 0,
+          "skew": 0,
+          "opacity": 1,
+          "fill": "#f4f6fb",
+          "stroke": "#f4f6fb",
+          "strokeWidth": 0,
+          "text": "TREASURE CLAIMED!",
+          "fontFamily": "Arial",
+          "fontSize": 30,
+          "textColor": "#fff2cc",
+          "textAlign": "center",
+          "bold": true,
+          "keyframes": [
+            {
+              "frame": 1,
+              "x": 400,
+              "y": 66,
+              "width": 420,
+              "height": 48,
+              "scaleX": 1,
+              "scaleY": 1,
+              "rotation": 0,
+              "skew": 0,
+              "opacity": 1,
+              "tween": "linear"
+            }
+          ]
+        },
+        {
+          "id": "cvt-again",
+          "name": "Restart Vault",
+          "type": "roundedRectangle",
+          "x": 315,
+          "y": 392,
+          "width": 160,
+          "height": 40,
+          "scaleX": 1,
+          "scaleY": 1,
+          "rotation": 0,
+          "skew": 0,
+          "opacity": 1,
+          "fill": "#60d4b0",
+          "stroke": "#d7fff2",
+          "strokeWidth": 2,
+          "text": "PLAY AGAIN",
+          "fontFamily": "Arial",
+          "fontSize": 14,
+          "textColor": "#0c141d",
+          "textAlign": "center",
+          "bold": true,
+          "keyframes": [
+            {
+              "frame": 1,
+              "x": 315,
+              "y": 392,
+              "width": 160,
+              "height": 40,
+              "scaleX": 1,
+              "scaleY": 1,
+              "rotation": 0,
+              "skew": 0,
+              "opacity": 1,
+              "tween": "linear"
+            }
+          ],
+          "buttonAction": {
+            "trigger": "click",
+            "type": "gotoScene",
+            "target": "cv-gate",
+            "play": true
+          }
+        },
+        {
+          "id": "cvt-freeze",
+          "name": "Freeze Burst",
+          "type": "roundedRectangle",
+          "x": 495,
+          "y": 392,
+          "width": 120,
+          "height": 40,
+          "scaleX": 1,
+          "scaleY": 1,
+          "rotation": 0,
+          "skew": 0,
+          "opacity": 1,
+          "fill": "#3e2937",
+          "stroke": "#f27b83",
+          "strokeWidth": 2,
+          "text": "FREEZE",
+          "fontFamily": "Arial",
+          "fontSize": 14,
+          "textColor": "#ffd1d4",
+          "textAlign": "center",
+          "bold": true,
+          "keyframes": [
+            {
+              "frame": 1,
+              "x": 495,
+              "y": 392,
+              "width": 120,
+              "height": 40,
+              "scaleX": 1,
+              "scaleY": 1,
+              "rotation": 0,
+              "skew": 0,
+              "opacity": 1,
+              "tween": "linear"
+            }
+          ],
+          "buttonAction": {
+            "trigger": "click",
+            "type": "stop",
+            "target": null
+          }
+        }
+      ]
+    }
+  ]
+}

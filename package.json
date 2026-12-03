@@ -5,10 +5,12 @@
   "license": "SEE LICENSE IN LICENSE-GPL",
   "type": "module",
   "bin": {
-    "swf2js": "src/cli.js"
+    "swf2js": "swf2js/cli.js",
+    "studio": "studio/server.js"
   },
   "scripts": {
-    "start": "node src/cli.js",
+    "start": "node swf2js/cli.js",
+    "studio": "node studio/server.js",
     "test": "vitest --run",
     "test:integration": "vitest --run --config vitest.integration.config.js"
   },

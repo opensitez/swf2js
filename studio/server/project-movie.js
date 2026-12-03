@@ -1,0 +1,743 @@
+// Studio project → swf2js movie (studiospec/actionscript.md §3). Preview plays the project itself
+// on the swf2js runtime, so ActionScript kept from imported SWFs runs against the project's own
+// objects, edits included.
+//
+// The output is what swf2js builds from a SWF: a display list (frames with placements, and
+// shape, text, sprite, and button characters) plus the tags the ActionScript transpiler reads
+// (DoAction per frame, DoInitAction, sprites with their frame scripts). Shapes are drawn by
+// Studio's own geometry code into a swooflib Graphics recorder, so they match the editor.
+import '../../swooflib/flash.js';
+import { Graphics } from '../../swooflib/graphics.js';
+import { Matrix } from '../../swooflib/geom.js';
+import { TAG } from '../../swf2js/decoder/tag-types.js';
+import { transpileAvm1WithMeta } from '../../swf2js/transpiler/avm1/avm1-transpiler.js';
+import { DiagnosticsCollector } from '../../swf2js/util/diagnostics.js';
+import { drawVectorGeometry } from '../src/vector-geometry.js';
+import { matrixComponents, orderedSceneElements, poseAt, visibleAt } from '../src/model.js';
+import { gradientPlacement, gradientStops, hasVectorFill } from '../src/vector-style.js';
+import { CLIP_EVENT_HANDLERS } from '../../swf2js/runtime/avm1-runtime.js';
+import { encodeComponentParameters } from '../src/components.js';
+
+const IDENTIFIER = /^[A-Za-z_$][\w$]*$/;
+const CLIP_FLAGS = Object.fromEntries(CLIP_EVENT_HANDLERS.map(([bit, name]) => [name[2].toLowerCase() + name.slice(3), bit]));
+const BUTTON_CONDITIONS = {
+  press: 'overUpToOverDown', release: 'overDownToOverUp', releaseOutside: 'outDownToIdle', rollOver: 'idleToOverUp',
+  rollOut: 'overUpToIdle', dragOver: 'outDownToOverDown', dragOut: 'overDownToOutDown',
+  menuDragOver: 'idleToOverDown', menuDragOut: 'overDownToIdle',
+};
+// Flash key codes for Studio's keyboard triggers (BUTTONCONDACTION keyPress codes).
+const KEY_PRESS = { ArrowLeft: 1, ArrowRight: 2, Home: 3, End: 4, Insert: 5, Delete: 6, Backspace: 8, Enter: 13, ArrowUp: 14, ArrowDown: 15, Space: 32 };
+
+// --- Colors and fills -------------------------------------------------------
+
+function hexNumber(hex) {
+  return parseInt(String(hex ?? '#000000').slice(1, 7), 16) || 0;
+}
+
+function cssColor(color, alpha = 1) {
+  if (typeof color === 'string' && !color.startsWith('#')) return color;
+  const value = typeof color === 'number' ? color : hexNumber(color);
+  const r = (value >> 16) & 255, g = (value >> 8) & 255, b = value & 255;
+  if (alpha >= 1) return '#' + value.toString(16).padStart(6, '0');
+  return `rgba(${r},${g},${b},${Math.round(alpha * 10000) / 10000})`;
+}
+
+const plainMatrix = m => ({ a: m.a, b: m.b, c: m.c, d: m.d, tx: m.tx, ty: m.ty });
+
+function fillFromGraphics(fill, bitmapIds) {
+  if (!fill) return null;
+  if (fill.gradientType) {
+    return {
+      type: fill.gradientType === 'radial' ? 'radial' : 'linear',
+      matrix: plainMatrix(fill.matrix ?? new Matrix()),
+      stops: fill.colors.map((color, i) => ({ ratio: fill.ratios[i] ?? 0, color: cssColor(color, fill.alphas[i] ?? 1) })),
+      focal: fill.focalPointRatio || 0, spreadMode: 0, interpolationMode: 0,
+    };
+  }
+  if (fill.bitmap) {
+    return { type: 'bitmap', bitmapId: bitmapIds(fill.bitmap), matrix: plainMatrix(fill.matrix ?? new Matrix()), repeat: !!fill.repeat, smoothed: !!fill.smooth };
+  }
+  return { type: 'solid', color: fill.color };
+}
+
+// Same fill Studio's canvas uses (canvas.js beginVectorFill).
+function beginVectorFill(graphics, pose) {
+  const start = hexNumber(pose.fill);
+  const gradient = pose.gradient;
+  if (!gradient) return graphics.beginFill(start);
+  const placed = gradientPlacement(pose);
+  const box = placed ? new Matrix(placed.a, placed.b, placed.c, placed.d, placed.tx, placed.ty) : new Matrix();
+  if (!placed && gradient.type === 'linear') {
+    const angle = gradient.angle * Math.PI / 180;
+    const span = pose.width * Math.abs(Math.cos(angle)) + pose.height * Math.abs(Math.sin(angle));
+    box.createGradientBox(span, span, angle, -span / 2, -span / 2);
+  } else if (!placed) {
+    box.createGradientBox(pose.width, pose.height, 0, -pose.width / 2, -pose.height / 2);
+  }
+  const { colors, alphas, ratios } = gradientStops(pose);
+  graphics.beginGradientFill(gradient.type, colors, alphas, ratios, box, 'pad', 'rgb', gradient.focus ?? 0);
+}
+
+// --- Graphics recording → swf2js draw lists ----------------------------------
+
+// Cubic → quadratics. A cubic that is an elevated quadratic (SWF curves imported as cubic
+// handles) becomes that exact quadratic; others are split in four.
+function cubicToQuads(x0, y0, c1x, c1y, c2x, c2y, x, y) {
+  const qx1 = (3 * c1x - x0) / 2, qy1 = (3 * c1y - y0) / 2;
+  const qx2 = (3 * c2x - x) / 2, qy2 = (3 * c2y - y) / 2;
+  if (Math.abs(qx1 - qx2) < 0.01 && Math.abs(qy1 - qy2) < 0.01) return [['Q', (qx1 + qx2) / 2, (qy1 + qy2) / 2, x, y]];
+  const out = [];
+  const point = (t, a, b, c, d) => {
+    const u = 1 - t;
+    return u * u * u * a + 3 * u * u * t * b + 3 * u * t * t * c + t * t * t * d;
+  };
+  const derivative = (t, a, b, c, d) => {
+    const u = 1 - t;
+    return 3 * (u * u * (b - a) + 2 * u * t * (c - b) + t * t * (d - c));
+  };
+  const steps = 4;
+  let px = x0, py = y0;
+  for (let i = 1; i <= steps; i++) {
+    const t0 = (i - 1) / steps, t1 = i / steps;
+    const ex = point(t1, x0, c1x, c2x, x), ey = point(t1, y0, c1y, c2y, y);
+    // Control point where the end tangents meet; midpoint fallback when parallel.
+    const d0x = derivative(t0, x0, c1x, c2x, x), d0y = derivative(t0, y0, c1y, c2y, y);
+    const d1x = derivative(t1, x0, c1x, c2x, x), d1y = derivative(t1, y0, c1y, c2y, y);
+    const cross = d0x * d1y - d0y * d1x;
+    let cx, cy;
+    if (Math.abs(cross) > 1e-9) {
+      const s = ((ex - px) * d1y - (ey - py) * d1x) / cross;
+      cx = px + d0x * s; cy = py + d0y * s;
+    } else {
+      const mt = (t0 + t1) / 2;
+      cx = 2 * point(mt, x0, c1x, c2x, x) - (px + ex) / 2; cy = 2 * point(mt, y0, c1y, c2y, y) - (py + ey) / 2;
+    }
+    out.push(['Q', cx, cy, ex, ey]);
+    px = ex; py = ey;
+  }
+  return out;
+}
+
+function circlePath(x, y, r) {
+  const k = 0.5522847498 * r;
+  return [['M', x + r, y],
+    ...cubicToQuads(x + r, y, x + r, y + k, x + k, y + r, x, y + r),
+    ...cubicToQuads(x, y + r, x - k, y + r, x - r, y + k, x - r, y),
+    ...cubicToQuads(x - r, y, x - r, y - k, x - k, y - r, x, y - r),
+    ...cubicToQuads(x, y - r, x + k, y - r, x + r, y - k, x + r, y), ['Z']];
+}
+
+/** Convert recorded Graphics commands into swf2js draws: one fill draw and one stroke draw per run. */
+function graphicsDraws(commands, bitmapIds) {
+  const draws = [];
+  let fill = null, line = null, path = [], x = 0, y = 0, startX = 0, startY = 0, evenOdd = false;
+  const flush = () => {
+    if (path.length > 1 || path.some(command => command[0] !== 'M')) {
+      if (fill) draws.push({ fill: fillFromGraphics(fill, bitmapIds), evenOdd, path });
+      if (line && line.width > 0) draws.push({ stroke: { width: line.width, color: line.color, cap: line.cap, join: line.join }, path });
+    }
+    path = [];
+  };
+  for (const command of commands) {
+    switch (command.op) {
+      case 'winding': flush(); evenOdd = command.rule === 'evenodd'; break;
+      case 'fill': flush(); fill = command.fill; break;
+      case 'endFill': flush(); fill = null; break;
+      case 'lineStyle': flush(); line = command.line; break;
+      case 'M': path.push(['M', command.x, command.y]); x = startX = command.x; y = startY = command.y; break;
+      case 'L': path.push(['L', command.x, command.y]); x = command.x; y = command.y; break;
+      case 'Q': path.push(['Q', command.cx, command.cy, command.x, command.y]); x = command.x; y = command.y; break;
+      case 'C': path.push(...cubicToQuads(x, y, command.c1x, command.c1y, command.c2x, command.c2y, command.x, command.y)); x = command.x; y = command.y; break;
+      case 'Z': path.push(['L', startX, startY]); x = startX; y = startY; break;
+      case 'circle': path.push(...circlePath(command.x, command.y, command.r)); break;
+      default: break;
+    }
+  }
+  flush();
+  return draws;
+}
+
+function drawsBounds(draws) {
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const draw of draws) {
+    const pad = (draw.stroke?.width ?? 0) / 2;
+    for (const command of draw.path) {
+      for (let i = 1; i < command.length; i += 2) {
+        minX = Math.min(minX, command[i] - pad); maxX = Math.max(maxX, command[i] + pad);
+        minY = Math.min(minY, command[i + 1] - pad); maxY = Math.max(maxY, command[i + 1] + pad);
+      }
+    }
+  }
+  if (minX === Infinity) return { x: 0, y: 0, w: 0, h: 0 };
+  return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
+}
+
+// --- AVM1 for Studio's typed actions ------------------------------------------
+
+function avm1String(text) {
+  return [0, ...Buffer.from(String(text), 'utf8'), 0];
+}
+function avm1Push(...values) {
+  const body = values.flatMap(value => {
+    if (typeof value === 'string') return avm1String(value);
+    if (typeof value === 'boolean') return [5, value ? 1 : 0];
+    const bytes = Buffer.alloc(8);
+    bytes.writeDoubleLE(value);
+    return [6, ...bytes.subarray(4), ...bytes.subarray(0, 4)]; // AVM1 doubles store the high word first.
+  });
+  return [0x96, body.length & 255, body.length >> 8, ...body];
+}
+const gotoFrame = index => [0x81, 2, 0, index & 255, (index >> 8) & 255];
+
+/** Bytecode for typed actions. `frameIndex(target)` maps Studio frames to timeline indexes. */
+function typedActionBytes(actions, { frameIndex, sceneStart, objectPath }) {
+  const out = [];
+  for (const action of actions) {
+    if (action.type === 'stop') out.push(0x07);
+    else if (action.type === 'play') out.push(0x06);
+    else if (action.type === 'gotoFrame') {
+      out.push(...gotoFrame(frameIndex(action.target)));
+      if (action.play) out.push(0x06); else out.push(0x07);
+    } else if (action.type === 'gotoScene') {
+      const start = sceneStart(action.target);
+      if (start == null) continue;
+      // Scenes live on the root timeline: SetTarget2 "_root", jump, then back to this timeline.
+      out.push(...avm1Push('_root'), 0x20, ...gotoFrame(start), action.play ? 0x06 : 0x07, ...avm1Push(''), 0x20);
+    } else if (action.type === 'show' || action.type === 'hide' || action.type === 'toggleVisibility') {
+      const path = objectPath(action.target);
+      if (!path) continue;
+      if (action.type === 'toggleVisibility') out.push(...avm1Push(path, 7, path, 7), 0x22, 0x12, 0x23);
+      else out.push(...avm1Push(path, 7, action.type === 'show'), 0x23);
+    }
+  }
+  return out.length ? new Uint8Array([...out, 0]) : null;
+}
+
+// --- Images -------------------------------------------------------------------
+
+export function imageSize(data) {
+  if (data[0] === 0x89 && data[1] === 0x50) return { width: data.readUInt32BE(16), height: data.readUInt32BE(20) };
+  if (data[0] === 0xff && data[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 9 < data.length) {
+      if (data[offset] !== 0xff) { offset++; continue; }
+      const marker = data[offset + 1];
+      const length = data.readUInt16BE(offset + 2);
+      if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) {
+        return { width: data.readUInt16BE(offset + 7), height: data.readUInt16BE(offset + 5) };
+      }
+      offset += 2 + length;
+    }
+  }
+  if (data.toString('ascii', 0, 4) === 'RIFF' && data.toString('ascii', 8, 12) === 'WEBP') return null;
+  if (data.toString('ascii', 0, 3) === 'GIF') return { width: data.readUInt16LE(6), height: data.readUInt16LE(8) };
+  return null;
+}
+
+// Same placement as Studio's bitmapLayout for "stretch", "contain", and "cover".
+function bitmapBox(width, height, naturalWidth, naturalHeight, fit) {
+  if (fit === 'stretch' || !naturalWidth || !naturalHeight) return { scaleX: width / (naturalWidth || width), scaleY: height / (naturalHeight || height), width, height };
+  const scale = fit === 'cover' ? Math.max(width / naturalWidth, height / naturalHeight) : Math.min(width / naturalWidth, height / naturalHeight);
+  return { scaleX: scale, scaleY: scale, width: Math.min(width, naturalWidth * scale), height: Math.min(height, naturalHeight * scale) };
+}
+
+// --- Conversion -----------------------------------------------------------------
+
+/**
+ * Convert a parsed project. `readAsset(asset)` returns `{ bytes, ext, mimeType }` for an image
+ * or audio asset. Returns the emit input plus the asset files to write.
+ */
+export async function buildProjectMovie(project, { readAsset }) {
+  const report = [];
+  const note = message => { if (!report.includes(message)) report.push(message); };
+  const swfVersion = Math.max(6, ...(project.scripts ?? []).map(script => script.swfVersion));
+  const scriptsById = new Map((project.scripts ?? []).map(script => [script.id, script]));
+  const symbolsById = new Map((project.symbols ?? []).map(symbol => [symbol.id, symbol]));
+  const characters = {};
+  let nextId = 1;
+  const allocate = () => nextId++;
+
+  // Images become bitmap assets that shapes fill.
+  const files = [];
+  const assetManifest = [];
+  const bitmaps = new Map();
+  async function bitmapFor(assetId) {
+    if (bitmaps.has(assetId)) return bitmaps.get(assetId);
+    const asset = (project.assets ?? []).find(item => item.id === assetId);
+    let entry = null;
+    if (asset) {
+      const file = await readAsset(asset);
+      if (file) {
+        const id = allocate();
+        const name = `image_${id}.${file.ext}`;
+        files.push({ name, bytes: file.bytes });
+        assetManifest.push({ id, type: 'bitmap', mimeType: file.mimeType, path: `assets/${name}` });
+        entry = { id, size: imageSize(file.bytes) ?? { width: 1, height: 1 } };
+      }
+    }
+    bitmaps.set(assetId, entry);
+    return entry;
+  }
+
+  // Shape and text characters are shared by every placement with the same look.
+  const looks = new Map();
+  async function artworkCharacter(element, pose) {
+    if (element.type === 'text') {
+      const field = element.field ?? {};
+      const key = JSON.stringify(['text', element.id, pose.width, pose.height, pose.text, pose.fontFamily, pose.fontSize, pose.textColor, pose.textAlign, pose.bold]);
+      if (looks.has(key)) return looks.get(key);
+      const id = allocate();
+      characters[id] = {
+        type: 'text', kind: 'edit', bounds: { x: -pose.width / 2, y: -pose.height / 2, w: pose.width, h: pose.height },
+        color: cssColor(pose.textColor), text: field.html ? field.htmlText ?? pose.text : pose.text, hasText: true,
+        fontSize: pose.fontSize, font: pose.fontFamily, bold: !!pose.bold,
+        readOnly: !(field.editable ?? element.inputText), editable: !!(field.editable ?? element.inputText),
+        selectable: !!(field.selectable ?? element.inputText), border: !!field.border, wasStatic: false,
+        password: !!field.password, wordWrap: field.wordWrap ?? true, multiline: field.multiline ?? true, html: !!field.html,
+        maxLength: field.maxLength ?? 0, align: pose.textAlign ?? 'left', leftMargin: 0, rightMargin: 0, indent: 0, leading: 0,
+        variableName: field.variable ?? '',
+      };
+      looks.set(key, id);
+      return id;
+    }
+    const graphics = new Graphics();
+    let key;
+    if (element.type === 'bitmap') {
+      const bitmap = await bitmapFor(element.assetId);
+      if (!bitmap) return null;
+      const box = bitmapBox(pose.width, pose.height, bitmap.size.width, bitmap.size.height, element.fit);
+      key = JSON.stringify(['bitmap', element.assetId, element.fit, pose.width, pose.height]);
+      if (looks.has(key)) return looks.get(key);
+      const matrix = new Matrix(box.scaleX, 0, 0, box.scaleY, -box.width / 2, -box.height / 2);
+      graphics.beginBitmapFill(bitmap.id, matrix, false, true);
+      graphics.drawRect(-box.width / 2, -box.height / 2, box.width, box.height);
+      graphics.endFill();
+    } else {
+      key = JSON.stringify(['vector', element.type, element.closed, pose.width, pose.height, pose.fill, pose.stroke, pose.strokeWidth, pose.gradient, pose.points, pose.subpaths]);
+      if (looks.has(key)) return looks.get(key);
+      const filled = hasVectorFill(element);
+      if (filled) beginVectorFill(graphics, pose);
+      if (pose.strokeWidth > 0) graphics.lineStyle(pose.strokeWidth, hexNumber(pose.stroke));
+      drawVectorGeometry(graphics, element, pose);
+      if (filled) graphics.endFill();
+    }
+    const draws = graphicsDraws(graphics._cmds, bitmap => bitmap);
+    const id = allocate();
+    characters[id] = { type: 'shape', bounds: drawsBounds(draws), draws };
+    looks.set(key, id);
+    return id;
+  }
+
+  // Sprite IDs first, so timelines can refer to symbols defined later (and to themselves).
+  const spriteIds = new Map();
+  for (const symbol of project.symbols ?? []) spriteIds.set(symbol.id, allocate());
+  // A Flash clip loops unless a script stops it. Studio sets looping per symbol and per instance
+  // (symbolMode), so an instance that plays differently from its symbol gets its own copy.
+  const pendingSprites = (project.symbols ?? []).map(symbol => ({ symbol, id: spriteIds.get(symbol.id), loops: !!symbol.loop }));
+  const spriteVariants = new Map();
+  function spriteFor(symbolId, loops) {
+    const symbol = symbolsById.get(symbolId);
+    if (!symbol) return null;
+    if (symbol.button || loops === undefined || loops === !!symbol.loop) return spriteIds.get(symbolId);
+    const key = `${symbolId}:${loops}`;
+    if (!spriteVariants.has(key)) {
+      const id = allocate();
+      spriteVariants.set(key, id);
+      pendingSprites.push({ symbol, id, loops });
+    }
+    return spriteVariants.get(key);
+  }
+
+  /** Matrix for an element at `pose`, in its parent's coordinates (translation in twips). */
+  function placementMatrix(element, pose, parentOrigin) {
+    const { a, b, c, d } = matrixComponents(pose);
+    let m;
+    if (element.type === 'symbol') {
+      const definition = symbolsById.get(element.symbolId);
+      const sx = pose.width / (definition?.width || pose.width || 1), sy = pose.height / (definition?.height || pose.height || 1);
+      const origin = definition?.origin ?? { x: 0, y: 0 };
+      const lx = -sx * origin.x - pose.width / 2, ly = -sy * origin.y - pose.height / 2;
+      m = { a: a * sx, b: b * sx, c: c * sy, d: d * sy, tx: pose.x + a * lx + c * ly, ty: pose.y + b * lx + d * ly };
+    } else {
+      m = { a, b, c, d, tx: pose.x, ty: pose.y };
+    }
+    const r = value => Math.round(value * 1e6) / 1e6;
+    return { a: r(m.a), b: r(m.b), c: r(m.c), d: r(m.d), tx: Math.round((m.tx + parentOrigin.x) * 20), ty: Math.round((m.ty + parentOrigin.y) * 20) };
+  }
+
+  const buttonWrappers = new Map();
+  /** A clickable non-symbol element becomes a button whose states show its artwork. */
+  function wrapAsButton(characterId, actions) {
+    const key = `${characterId}:${JSON.stringify(actions)}`;
+    if (buttonWrappers.has(key)) return buttonWrappers.get(key);
+    const id = allocate();
+    const record = { characterId, depth: 1, matrix: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 } };
+    characters[id] = { type: 'button', trackAsMenu: false, actions, buttonHitStates: [record], buttonStates: { up: [record], over: [record], down: [record] } };
+    buttonWrappers.set(key, id);
+    return id;
+  }
+
+  function transpiled(bytes, label) {
+    return transpileAvm1WithMeta(bytes, new DiagnosticsCollector(), {
+      timelineDeclarations: true, sharedAvm1Runtime: true, nameSpellings: swfVersion >= 7 ? null : undefined, label,
+    }).js;
+  }
+
+  /** A Studio button action as a Flash button handler: `{ conditions, bytes, script }`. */
+  function buttonActionScript(action, timeline, timelineInfo) {
+    const bytes = typedActionBytes([action], timelineInfo);
+    if (!bytes) return null;
+    const conditions = {};
+    if (action.trigger === 'keyDown' || action.trigger === 'keyUp') {
+      // Flash key handlers fire on press; Studio's key-up bindings run then too.
+      const code = KEY_PRESS[action.key] ?? (action.key?.length === 1 ? action.key.toLowerCase().charCodeAt(0) : 0);
+      if (!code) return null;
+      conditions.keyPress = code;
+    } else if (action.trigger === 'click' || action.trigger === undefined || action.trigger === 'touchTap') {
+      conditions.overDownToOverUp = true;
+    } else {
+      return null; // Swipes have no Flash equivalent.
+    }
+    return { conditions, bytes, script: transpiled(bytes, `studio_button_${timeline.id}`) };
+  }
+
+  // Button symbols placed with their own Studio action get a copy carrying that handler.
+  const buttonVariants = [];
+
+  /**
+   * How a symbol instance plays and responds: its character, and clip actions for a start
+   * frame (Studio's firstFrame and single-frame mode) or a click action on a movie clip.
+   */
+  function symbolInstance(element, timeline, timelineInfo) {
+    const definition = symbolsById.get(element.symbolId);
+    if (!definition) return null;
+    const mode = element.symbolMode;
+    let characterId = spriteFor(element.symbolId, mode === 'loop' ? true : mode === 'once' ? false : undefined);
+    const clipActions = [];
+    const start = element.firstFrame ?? definition.startFrame ?? 1;
+    if (!definition.button && definition.durationFrames > 1 && (mode === 'single' || start !== 1)) {
+      clipActions.push({ eventFlags: CLIP_FLAGS.load, bytecode: new Uint8Array([...gotoFrame(start - 1), mode === 'single' ? 0x07 : 0x06, 0]) });
+    }
+    if (element.buttonAction) {
+      const action = buttonActionScript(element.buttonAction, timeline, timelineInfo);
+      if (!action) {
+        note('Swipe actions do not run in ActionScript preview');
+      } else if (definition.button) {
+        const id = allocate();
+        buttonVariants.push({ id, baseId: characterId, action: { conditions: action.conditions, script: action.script } });
+        characterId = id;
+      } else {
+        // on (release) on a clip runs in the clip; the action targets the timeline it sits in.
+        const body = [...avm1Push('_parent'), 0x20, ...action.bytes.subarray(0, -1), 0];
+        clipActions.push(action.conditions.keyPress
+          ? { eventFlags: CLIP_FLAGS.keyPress, keyCode: action.conditions.keyPress, bytecode: new Uint8Array(body) }
+          : { eventFlags: CLIP_FLAGS.release, bytecode: new Uint8Array(body) });
+      }
+    }
+    return { characterId, clipActions };
+  }
+
+  /**
+   * Convert one timeline. Returns display-list frames plus the script tags for the transpiler:
+   * `frameTags[i]` lists DoAction tags (and clip-action placements) for frame i.
+   */
+  async function convertTimeline(timeline, { origin = { x: 0, y: 0 }, frameOffset = 0, sceneStart, isRoot, loops = !!timeline.loop }) {
+    const visibleElements = orderedSceneElements(timeline, { includeHidden: false });
+    // Masks: Studio links targets to a mask by `maskId`, in any order; Flash masks a depth range
+    // (clipDepth). A mask stacked above its first target moves just below it; it clips up to its
+    // last target.
+    const targetsOf = new Map();
+    for (const element of visibleElements) {
+      if (element.maskId) targetsOf.set(element.maskId, [...(targetsOf.get(element.maskId) ?? []), element]);
+    }
+    const masks = new Map(visibleElements.filter(element => targetsOf.has(element.id)).map(element => [element.id, element]));
+    const firstTarget = new Map([...targetsOf].map(([id, targets]) => [id, visibleElements.indexOf(targets[0])]));
+    const inPlace = mask => visibleElements.indexOf(mask) < firstTarget.get(mask.id);
+    const elements = [];
+    for (const element of visibleElements) {
+      if (masks.has(element.id) && inPlace(element)) {
+        if (element.maskId) note('Masks that are themselves masked (the outer mask is ignored)');
+        elements.push(element);
+        continue;
+      }
+      if (masks.has(element.id)) continue;
+      // A target whose mask is on a hidden layer is hidden too, as in the editor.
+      if (element.maskId && !masks.has(element.maskId)) continue;
+      const mask = masks.get(element.maskId);
+      if (mask && !elements.includes(mask)) {
+        if (mask.maskId) note('Masks that are themselves masked (the outer mask is ignored)');
+        elements.push(mask);
+      }
+      elements.push(element);
+    }
+    // Depths follow Studio's stacking order. Imported objects keep their SWF depth (scripts use
+    // it) while the order allows; objects added or reordered in Studio take the next depth up.
+    const depthOf = new Map();
+    let below = 0, belowStored;
+    for (const element of elements) {
+      const stored = element.depth;
+      const depth = stored !== undefined && (stored > below || (stored === below && stored === belowStored)) ? stored : below + 1;
+      depthOf.set(element.id, depth);
+      below = depth;
+      belowStored = stored;
+    }
+    // Imported masks keep their SWF clip depth while the depths it covers are as imported: the
+    // mask and everything in its range keep their SWF depth and no object there belongs to
+    // another mask. That covers a mask that replaces another at the same depth (Flash animates
+    // masks that way) and symbol masks the editor cannot link; an object added or moved into the
+    // range falls back to the editor's links, so Preview never masks what the editor shows.
+    const asImported = (mask, clipDepth) => depthOf.get(mask.id) === mask.depth && elements.every(other => {
+      const depth = depthOf.get(other.id);
+      if (depth <= mask.depth || depth > clipDepth) return true;
+      return other.depth === depth && (!other.maskId || other.maskId === mask.id);
+    });
+    const clipDepthOf = new Map();
+    for (const element of elements) {
+      const targets = targetsOf.get(element.id);
+      const last = targets ? depthOf.get(targets.at(-1).id) : 0;
+      const kept = element.clipDepth !== undefined && asImported(element, element.clipDepth) ? element.clipDepth : 0;
+      if (last || kept) clipDepthOf.set(element.id, Math.max(last, kept));
+    }
+    const shown = element => new Set(Array.from({ length: timeline.durationFrames }, (_, i) => i + 1).filter(frame => visibleAt(element, frame)));
+    for (const [id, mask] of masks) {
+      const from = elements.indexOf(mask), to = elements.indexOf(targetsOf.get(id).at(-1));
+      const between = elements.slice(from + 1, to).filter(element => element.maskId !== id);
+      if (!between.length) continue;
+      const frames = shown(mask);
+      if (between.some(element => [...shown(element)].some(frame => frames.has(frame)))) note('Objects stacked between masked objects are masked too');
+    }
+    const nameOf = element => IDENTIFIER.test(element.name) ? element.name : undefined;
+    const timelineInfo = {
+      frameIndex: target => frameOffset + target - 1,
+      sceneStart,
+      objectPath: id => {
+        const element = timeline.elements.find(item => item.id === id);
+        return element && nameOf(element);
+      },
+    };
+    const frames = [];
+    const frameTags = [];
+    const current = new Map(); // depth → { characterId, matrixKey, ctKey, elementId }
+    const instances = new Map(); // element id → symbolInstance()
+    const artworkActions = new Map(); // element id → button handler for drawn objects
+    for (let frame = 1; frame <= timeline.durationFrames; frame++) {
+      const places = [];
+      const removes = [];
+      const tags = [];
+      const present = new Set();
+      for (const element of elements) {
+        if (!visibleAt(element, frame)) continue;
+        const keyStart = (element.keyframes[0]?.frame ?? 1);
+        if (frame < keyStart) continue;
+        const depth = depthOf.get(element.id);
+        const pose = poseAt(element, frame);
+        let characterId;
+        let instance = null;
+        if (element.type === 'symbol') {
+          if (!instances.has(element.id)) instances.set(element.id, symbolInstance(element, timeline, timelineInfo));
+          instance = instances.get(element.id);
+          characterId = instance?.characterId;
+        } else {
+          characterId = await artworkCharacter(element, pose);
+        }
+        if (!characterId) continue;
+        if (element.buttonAction && element.type !== 'symbol') {
+          if (!artworkActions.has(element.id)) artworkActions.set(element.id, buttonActionScript(element.buttonAction, timeline, timelineInfo));
+          const action = artworkActions.get(element.id);
+          if (action) characterId = wrapAsButton(characterId, [{ conditions: action.conditions, script: action.script }]);
+          else note('Swipe actions do not run in ActionScript preview');
+        }
+        present.add(depth);
+        const matrix = placementMatrix(element, pose, origin);
+        const alpha = Math.max(0, Math.min(1, pose.opacity ?? 1));
+        const tint = pose.colorTransform;
+        // Masks clip by shape only; their color and opacity do not apply.
+        const colorTransform = !clipDepthOf.has(element.id) && (alpha < 1 || tint) ? {
+          rMult: Math.round((tint?.redMultiplier ?? 1) * 256), gMult: Math.round((tint?.greenMultiplier ?? 1) * 256),
+          bMult: Math.round((tint?.blueMultiplier ?? 1) * 256), aMult: Math.round(alpha * 256),
+          rAdd: Math.round(tint?.redOffset ?? 0), gAdd: Math.round(tint?.greenOffset ?? 0), bAdd: Math.round(tint?.blueOffset ?? 0), aAdd: 0,
+        } : undefined;
+        const previous = current.get(depth);
+        const matrixKey = JSON.stringify(matrix), ctKey = JSON.stringify(colorTransform ?? null);
+        if (previous && previous.elementId === element.id) {
+          if (previous.characterId === characterId && previous.matrixKey === matrixKey && previous.ctKey === ctKey) continue;
+          const place = { depth, move: true, matrix };
+          if (previous.characterId !== characterId) place.characterId = characterId;
+          place.colorTransform = colorTransform ?? { rMult: 256, gMult: 256, bMult: 256, aMult: 256, rAdd: 0, gAdd: 0, bAdd: 0, aAdd: 0 };
+          places.push(place);
+          current.set(depth, { ...previous, characterId, matrixKey, ctKey });
+          continue;
+        }
+        if (previous) places.push({ depth, remove: true });
+        const place = { depth, move: false, characterId, matrix };
+        if (clipDepthOf.has(element.id)) place.clipDepth = clipDepthOf.get(element.id);
+        const name = nameOf(element);
+        if (name) place.name = name;
+        if (colorTransform) place.colorTransform = colorTransform;
+        places.push(place);
+        current.set(depth, { elementId: element.id, characterId, matrixKey, ctKey });
+        // A component's parameters run first, as Flash's generated handler did (controls.md §1.4).
+        const parameters = element.component && CLIP_FLAGS[element.component.event]
+          ? [{ eventFlags: CLIP_FLAGS[element.component.event], bytecode: encodeComponentParameters(element.component.parameters) }] : [];
+        const clipActions = [...parameters, ...(instance?.clipActions ?? []), ...(element.scriptEvents ?? []).map(event => {
+          const script = scriptsById.get(event.script);
+          const eventFlags = event.on.reduce((flags, name) => flags | (CLIP_FLAGS[name] ?? 0), 0);
+          return script && eventFlags ? { eventFlags, ...(event.key ? { keyCode: event.key } : {}), bytecode: Buffer.from(script.bytecode, 'base64') } : null;
+        }).filter(Boolean)];
+        if (clipActions.length) tags.push({ type: 'PlaceObject2', depth, characterId, clipActions, name });
+      }
+      for (const depth of [...current.keys()]) {
+        if (present.has(depth)) continue;
+        if (places.length) places.push({ depth, remove: true }); else removes.push(depth);
+        current.delete(depth);
+      }
+      const entry = { frameIndex: frame - 1, places, removes };
+      const labels = (timeline.labels ?? []).filter(item => item.frame === frame).map(item => item.name);
+      if (labels.length) {
+        entry.label = labels.at(-1);
+        if (labels.length > 1) entry.labels = labels;
+      }
+      // Frame events: scripts run as written; typed actions become small AVM1 blocks, in order.
+      const event = timeline.events?.find(item => item.frame === frame && item.trigger === 'frameEnter');
+      const actions = [...(frame === 1 ? timeline.events?.filter(item => item.trigger === 'timelineStart').flatMap(item => item.actions) ?? [] : []),
+        ...(event?.actions ?? [])];
+      let typed = [];
+      const flushTyped = () => {
+        const bytes = typedActionBytes(typed, timelineInfo);
+        if (bytes) tags.push({ type: 'DoAction', bytecode: bytes });
+        typed = [];
+      };
+      for (const action of actions) {
+        if (action.type === 'script') {
+          flushTyped();
+          const script = scriptsById.get(action.script);
+          if (script) tags.push({ type: 'DoAction', bytecode: new Uint8Array(Buffer.from(script.bytecode, 'base64')) });
+        } else {
+          typed.push(action);
+        }
+      }
+      flushTyped();
+      // Studio timelines stop at their last frame unless they loop (Flash would continue).
+      if (frame === timeline.durationFrames && !isRoot) {
+        const jumps = actions.some(action => ['stop', 'gotoFrame', 'gotoScene', 'script'].includes(action.type));
+        if (!jumps && !loops && timeline.durationFrames > 1) tags.push({ type: 'DoAction', bytecode: new Uint8Array([0x07, 0]) });
+      }
+      frames.push(entry);
+      frameTags.push(tags);
+    }
+    return { frames, frameTags };
+  }
+
+  // Symbols → sprite (or button) characters with their own frame scripts.
+  const spriteTags = [];
+  const initTags = [];
+  async function convertSymbol({ symbol, id, loops }) {
+    const origin = symbol.origin ?? { x: 0, y: 0 };
+    const { frames, frameTags } = await convertTimeline(symbol, { origin, sceneStart: () => null, isRoot: false, loops });
+    if (symbol.button) {
+      const records = index => (frames.slice(0, index + 1).reduce((display, frame) => {
+        for (const depth of frame.removes) display.delete(depth);
+        for (const place of frame.places) {
+          if (place.remove) display.delete(place.depth);
+          else display.set(place.depth, { ...display.get(place.depth), ...place });
+        }
+        return display;
+      }, new Map()));
+      const state = index => [...records(index).values()].map(place => ({
+        characterId: place.characterId, depth: place.depth, matrix: place.matrix,
+        colorTransform: place.colorTransform ?? { rMult: 256, gMult: 256, bMult: 256, aMult: 256, rAdd: 0, gAdd: 0, bAdd: 0, aAdd: 0 },
+      })).sort((a, b) => a.depth - b.depth);
+      const actions = (symbol.scriptEvents ?? []).map((event, index) => {
+        const script = scriptsById.get(event.script);
+        if (!script) return null;
+        const conditions = {};
+        for (const name of event.on) if (BUTTON_CONDITIONS[name]) conditions[BUTTON_CONDITIONS[name]] = true;
+        if (event.on.includes('keyPress')) conditions.keyPress = event.key ?? 0;
+        return { conditions, script: transpiled(Buffer.from(script.bytecode, 'base64'), `button_${id}_action_${index}`) };
+      }).filter(Boolean);
+      const last = Math.min(3, frames.length - 1);
+      characters[id] = { type: 'button', trackAsMenu: false, actions,
+        buttonStates: { up: state(0), over: state(Math.min(1, last)), down: state(Math.min(2, last)) }, buttonHitStates: state(last) };
+      return;
+    }
+    characters[id] = { type: 'sprite', frameCount: frames.length, hasStream: false, frames, tagStreamBytes: 0 };
+    const raw = [];
+    frameTags.forEach(tags => {
+      for (const tag of tags) {
+        if (tag.type === 'DoAction') raw.push({ code: TAG.DoAction, data: tag.bytecode });
+        else raw.push({ code: TAG.PlaceObject2, data: new Uint8Array(0), decoded: tag });
+      }
+      raw.push({ code: TAG.ShowFrame, data: new Uint8Array(0) });
+    });
+    if (raw.some(tag => tag.code !== TAG.ShowFrame)) spriteTags.push({ type: 'Sprite', characterId: id, tags: raw });
+    if (symbol.initScript && scriptsById.has(symbol.initScript) && id === spriteIds.get(symbol.id)) {
+      initTags.push({ type: 'DoInitAction', spriteId: id, bytecode: new Uint8Array(Buffer.from(scriptsById.get(symbol.initScript).bytecode, 'base64')) });
+    }
+  }
+
+  // Converting a timeline can ask for more sprite copies; convert until none are left.
+  const drainSprites = async () => {
+    while (pendingSprites.length) await convertSymbol(pendingSprites.shift());
+  };
+  await drainSprites();
+
+  // Scenes play one after another on the root timeline, as in a SWF.
+  const scenes = [];
+  let offset = 0;
+  for (const scene of project.scenes) {
+    scenes.push({ name: scene.name, offset, numFrames: scene.durationFrames });
+    offset += scene.durationFrames;
+  }
+  const sceneStart = id => scenes[project.scenes.findIndex(scene => scene.id === id)]?.offset ?? null;
+  const rootFrames = [];
+  const rootTags = [];
+  for (const [index, scene] of project.scenes.entries()) {
+    const { frames, frameTags } = await convertTimeline(scene, { frameOffset: scenes[index].offset, sceneStart, isRoot: true });
+    // A scene starts with a fresh stage: clear what the previous scene left.
+    if (index > 0 && rootFrames.length) {
+      const live = new Set();
+      for (const frame of rootFrames) {
+        for (const depth of frame.removes) live.delete(depth);
+        for (const place of frame.places) place.remove ? live.delete(place.depth) : live.add(place.depth);
+      }
+      frames[0].places.unshift(...[...live].map(depth => ({ depth, remove: true })));
+    }
+    const lastIndex = frames.length - 1;
+    frames.forEach((frame, i) => {
+      frame.frameIndex = scenes[index].offset + i;
+      rootFrames.push(frame);
+      rootTags.push(...frameTags[i]);
+      // Studio scenes stop at their end unless they loop or jump.
+      if (i === lastIndex) {
+        const event = scene.events?.find(item => item.frame === i + 1);
+        const jumps = event?.actions.some(action => ['stop', 'gotoFrame', 'gotoScene', 'script'].includes(action.type));
+        if (!jumps) {
+          if (scene.loop && frames.length > 1) rootTags.push({ type: 'DoAction', bytecode: new Uint8Array([...gotoFrame(scenes[index].offset), 0x06, 0]) });
+          else if (!scene.loop) rootTags.push({ type: 'DoAction', bytecode: new Uint8Array([0x07, 0]) });
+        }
+      }
+      rootTags.push({ type: 'ShowFrame' });
+    });
+  }
+
+  await drainSprites();
+  for (const { id, baseId, action } of buttonVariants) {
+    const base = characters[baseId];
+    if (base) characters[id] = { ...base, actions: [...(base.actions ?? []), action] };
+  }
+  const exports = (project.symbols ?? []).filter(symbol => symbol.linkage).map(symbol => ({ id: spriteIds.get(symbol.id), name: symbol.linkage }));
+  // Initialization code (#initclip) runs in library order, as Flash runs it in definition
+  // order: component classes are defined before the classes that extend them.
+  const libraryOrder = new Map((project.symbols ?? []).map((symbol, index) => [spriteIds.get(symbol.id), index]));
+  initTags.sort((a, b) => (libraryOrder.get(a.spriteId) ?? 0) - (libraryOrder.get(b.spriteId) ?? 0));
+  rootTags.unshift(...spriteTags, ...(exports.length ? [{ type: 'ExportAssets', assets: exports }] : []), ...initTags);
+
+  const header = {
+    version: swfVersion, frameRate: project.stage.frameRate, frameCount: rootFrames.length, fileLength: 0,
+    frameSize: { xMin: 0, yMin: 0, xMax: project.stage.width * 20, yMax: project.stage.height * 20 },
+  };
+  return {
+    header, tags: rootTags, displayList: { frames: rootFrames, characters, scenes },
+    assetManifest, files, backgroundColor: project.stage.background, report,
+  };
+}
