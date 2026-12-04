@@ -186,7 +186,31 @@ node swf2js/cli.js archive/Swf/raze-2.swf
 
 AS3 `Loader.load` and AVM1 clip loading use these compiled companions, including with `--omit-embedded-swf-bytes`.
 
-An unregistered SWF URL loads a small unavailable-movie animation from the shared runtime without a network request. The placeholder sends the normal load completion events, plays for one second, and then holds on frame 2. It exposes zero source bytes. Use an explicit mapping for the original movie or `--blank-companion-swf` for a transparent replacement.
+An unregistered SWF URL completes with a transparent two-frame movie. Its loader reports zero source bytes and the clip stops on frame 2. Package a companion to provide the original movie and its application events.
+
+### Allow networking in Studio and swf2js
+
+**Allow networking** controls movie requests to other websites and defaults to **Disallow**. In Studio, choose **Properties → Document properties → Preview → Allow networking**. The Export dialog copies that choice into **Allow networking in exported HTML**, where you can change it for that download. In swf2js, set the mode with `--allow-networking`. The existing `--external-resources` flag is an alias.
+
+```sh
+node swf2js/cli.js game.swf --allow-networking prompt
+```
+
+| Mode | What happens when the movie plays |
+| --- | --- |
+| `disallow` (default) | Starts immediately. External loads finish locally. The developer console logs the resource type and destination origin. |
+| `prompt` | **Prompt at startup** asks once before any movie script runs. **Play offline** or Escape uses Disallow. **Allow networking** uses Allow for this playback. |
+| `allow` | Starts immediately with external HTTP(S) resource requests enabled. Browser rules such as CORS and mixed-content restrictions still apply. |
+
+**Opening websites** has a separate permission in all three modes. The first external HTTP(S) link from AS2 `getURL`, AS3 `navigateToURL`, or linked text displays its destination. **Allow links** opens it in a new tab and authorizes later external links for this playback. **Block links** or Escape dismisses it and blocks later links. Calls made while the question is open are discarded. Reloading or restarting Preview clears the choice. Local links keep working, and external form submissions also require external resource access.
+
+**Clipboard and saves.** The Flash clipboard API requires a browser-recognized user interaction to write text. Flash `SharedObject` reads, writes, clears, and disk-usage queries are scoped to the current game. A saved Studio project's HTML exports keep the same identity across edits. For swf2js the identity comes from the source SWF, and for an unsaved Studio export it comes from the project contents. Earlier unscoped entries stay in the browser and are excluded from the new save system. Studio Preview keeps saves in memory for the current playback.
+
+All three modes can use embedded assets, packaged companion movies, and files served inside the movie’s directory. In a hosted export, other files on the same origin are local. A different scheme, host, or port is external. Studio isolates the running movie from the editor and limits its local file access to its own preview directory. In Disallow mode, data requests complete with empty data, images become transparent, unregistered SWFs complete with a blank clip, and blocked sounds complete silently. Games that require an actual server reply, such as a login token or level data, still need that service. Remote SWF code always needs a packaged companion and the browser JavaScript bridge is disabled in the generated player.
+
+Studio Preview also disables camera, microphone, screen capture, location, clipboard reads, payments, and USB access through the browser's Permissions Policy. For a public archive, serve converted HTML on an origin dedicated to games, separate from accounts and editor APIs. Standalone exports run JavaScript with their hosting origin's privileges, and the ActionScript runtime can resolve browser globals. The movie settings govern the supported Flash APIs.
+
+Re-export existing HTML to apply the setting. **Download SWF** produces a Flash file whose network permissions are controlled by its player.
 
 ---
 
@@ -195,6 +219,12 @@ An unregistered SWF URL loads a small unavailable-movie animation from the share
 ```bash
 # Unit + property tests
 npm test
+
+# Studio project, import and export tests
+node --test studio/*.test.js
+
+# Studio editor interactions in Chromium
+node studio/tests/timeline-browser.mjs
 
 # SWF corpus integration tests
 npm run test:integration
