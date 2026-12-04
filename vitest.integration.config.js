@@ -2,6 +2,6 @@ import { defineConfig } from 'vitest/config';
 
 export default defineConfig({
   test: {
-    include: ['src/__tests__/integration/**/*.test.js'],
+    include: ['swf2js/__tests__/integration/**/*.test.js'],
   },
 });
