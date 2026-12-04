@@ -63,21 +63,19 @@ export function primaryClickType(button, e) {
   if (!inSequence) lastPrimaryClick = { button: button, time: now, x: e.clientX, y: e.clientY };
   return MouseEvent.CLICK;
 }
-export function buttonHitTest(button, x, y) {
-  if (!button || !button.enabled || button.visible === false) return false;
-  var target = button.hitTestState || button.upState;
-  var local = button.globalToLocal(new Point(x, y));
-  var bounds = target && target.graphics && target.graphics.getBounds ? target.graphics.getBounds() : null;
-  if (bounds) {
-    if (!(local.x >= bounds.x && local.y >= bounds.y && local.x <= bounds.x + bounds.width && local.y <= bounds.y + bounds.height)) return false;
-    if (target.graphics.containsPoint && typeof document !== 'undefined' && typeof Path2D !== 'undefined') {
-      return target.graphics.containsPoint(local.x, local.y);
-    }
-    return true;
+export function simpleButtonState(button) {
+  if (!button.enabled) return button.upState;
+  var over = _hoveredButton === button;
+  if ((Mouse._isDown && _buttonCapture === button && over) ||
+      (_keyboardButtonCapture && _keyboardButtonCapture.button === button)) {
+    return button.downState || button.overState || button.upState;
   }
-  var w = +button.width || (target && +target.width) || 0;
-  var h = +button.height || (target && +target.height) || 0;
-  return local.x >= 0 && local.y >= 0 && local.x < w && local.y < h;
+  if (!over) return button.upState;
+  return button.overState || button.upState;
+}
+
+export function buttonHitTest(button, x, y) {
+  return !!button?.enabled && SimpleButton.prototype.hitTestPoint.call(button, x, y, true);
 }
 export var bitmapMaskBase64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 export function bitmapStencilHasPixel(image, x, y, width) {

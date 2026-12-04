@@ -1,12 +1,14 @@
+import { allowMovieRequest, movieNetworkActive, needsMovieAssetCors } from './movie-network.js';
 import { Bitmap, BitmapData } from './bitmap.js';
 import { ByteArray, decodeBase64Bytes } from './bytearray.js';
 import { compiledSwfByteArrays, compiledSwfEntries } from './compiled-swf.js';
 export { compiledSwfEntries, compiledSwfByteArrays };
-import { DisplayObject, DisplayObjectContainer, InteractiveObject, pointPassesScrollRects } from './display.js';
+import { DisplayObject, DisplayObjectContainer, InteractiveObject, authoredSpriteDimension, buttonArtworkBounds, displayBoundsInTarget, displayObjectMatrix, mapBounds, pointPassesScrollRects } from './display.js';
 import { Event, EventDispatcher, IOErrorEvent, ProgressEvent, unregisterEnterFrameReceiver } from './events.js';
 import { Point, Rectangle } from './geom.js';
 import { Sprite } from './graphics.js';
 import { global } from './host.js';
+import { simpleButtonState } from './input.js';
 import { cursorFlag } from './cursor-flag.js';
 import { stageSingleton } from './stage.js';
 import { ApplicationDomain, Security } from './system.js';
@@ -186,7 +188,7 @@ export var unavailableCompanionSwf = {
     var canvas = global.document.createElement('canvas');
     canvas.width = 28;
     canvas.height = 20;
-    var ctx = canvas.getContext('2d');
+    var ctx = movieNetworkActive() ? null : canvas.getContext('2d');
     var frameRate = 24;
     var elapsed = 0;
 
@@ -245,7 +247,7 @@ export class Loader extends DisplayObjectContainer {
   var info = this.contentLoaderInfo;
   this.close();
   var generation = this._loadGeneration;
-  var requestedUrl = request && request.url || '';
+  var requestedUrl = String(request && request.url || '');
   var parentInfo = loaderOwnerInfo(this);
   var resolvedUrl, urlKey, entry;
   if (requestedUrl) {
@@ -257,6 +259,7 @@ export class Loader extends DisplayObjectContainer {
   }
   if (resolvedUrl && (entry || /\.swf$/i.test(urlKey || resolvedUrl.pathname))) {
     var isGet = !request.method || String(request.method).toUpperCase() === 'GET';
+    if (!entry) allowMovieRequest(resolvedUrl.href, 'unmapped SWF');
     var selected = entry ? (isGet ? entry : null) : unavailableCompanionSwf;
     this._loadEmbeddedSwf(selected, selected?.length || 0, selected?.version || 0, context,
       generation, resolvedUrl, 'Compiled companion SWFs require a GET request');
@@ -267,6 +270,19 @@ export class Loader extends DisplayObjectContainer {
   if (scoped && parentInfo.url) info.loaderURL = parentInfo.url;
   try { info.dispatchEvent(new Event(Event.OPEN)); } catch (_) {}
   if (this._loadGeneration !== generation) return;
+  if (info.url && !allowMovieRequest(info.url, 'image')) {
+    Promise.resolve().then(function () {
+      if (self._loadGeneration !== generation) return;
+      self._clearContent();
+      if (self._loadGeneration !== generation) return;
+      info.contentType = 'image/png';
+      info.bytesLoaded = info.bytesTotal = 0;
+      info.width = info.height = 1;
+      info.applicationDomain = null;
+      self._attachLoadedContent(new Bitmap(new BitmapData(1, 1, true, 0)), generation);
+    });
+    return;
+  }
   if (typeof Image === 'undefined' || !info.url) {
     setTimeout(function () { self._loadError('Loader requires an image or compiled companion SWF URL', generation); }, 0);
     return;
@@ -386,6 +402,7 @@ export class Loader extends DisplayObjectContainer {
 
   _loadImage(url, objectURL, errorMessage, generation) {
   var image = new Image(), self = this;
+  if (needsMovieAssetCors(url)) image.crossOrigin = 'anonymous';
   this._pendingImage = image;
   this._pendingImageURL = objectURL;
   image.onload = function () {
@@ -655,33 +672,46 @@ export function _hostTimeline(clip) {
 }
 
 export class SimpleButton extends InteractiveObject {
-  constructor() {
+  constructor(upState = null, overState = null, downState = null, hitTestState = null) {
     super();
     this.enabled = true;
     this.tabEnabled = true;
-    this.upState = null;
-    this.overState = null;
-    this.downState = null;
-    this.hitTestState = null;
+    this.upState = upState;
+    this.overState = overState;
+    this.downState = downState;
+    this.hitTestState = hitTestState;
+  }
+
+  [buttonArtworkBounds](includeStrokes) {
+    const state = simpleButtonState(this);
+    if (!state) return new Rectangle(0, 0, super.width, super.height);
+    const bounds = displayBoundsInTarget(state, state, includeStrokes);
+    const matrix = displayObjectMatrix(state);
+    return mapBounds(bounds, point => matrix.transformPoint(point));
   }
 
   hitTestPoint(x, y, shapeFlag) {
     if (this.visible === false || !pointPassesScrollRects(this, x, y)) return false;
-    var target = this.hitTestState || this.upState;
-    if (!target) return super.hitTestPoint(x, y, shapeFlag);
-    var p = this.globalToLocal(new Point(x, y));
-    var bounds = target.graphics && target.graphics.getBounds ? target.graphics.getBounds() : null;
-    if (bounds && !(p.x >= bounds.x && p.y >= bounds.y && p.x <= bounds.x + bounds.width && p.y <= bounds.y + bounds.height)) return false;
-    if (!bounds) {
-      var width = +this.width || +target.width || 0, height = +this.height || +target.height || 0;
-      if (!(p.x >= 0 && p.y >= 0 && p.x < width && p.y < height)) return false;
-    }
-    if (shapeFlag && target.graphics && target.graphics.containsPoint && typeof document !== 'undefined' &&
-        typeof Path2D !== 'undefined' && typeof Path2D.prototype?.moveTo === 'function') {
-      return target.graphics.containsPoint(p.x, p.y);
-    }
-    return true;
+    const state = this.hitTestState || this.upState;
+    if (!state) return super.hitTestPoint(x, y, shapeFlag);
+    // A state draws in button-local space, including its own transform and children.
+    // Translate into its actual parent's space without reparenting shared state objects.
+    const local = this.globalToLocal(new Point(x, y));
+    const point = state.parent ? state.parent.localToGlobal(local) : local;
+    if (shapeFlag) return state.hitTestPoint(point.x, point.y, true);
+    const bounds = displayBoundsInTarget(state, state, true);
+    const statePoint = state.globalToLocal(point);
+    return bounds.contains(statePoint.x, statePoint.y);
   }
+}
+for (const [name, axis, cross, scale] of [['width', 'a', 'c', 'scaleX'], ['height', 'b', 'd', 'scaleY']]) {
+  const measured = authoredSpriteDimension(name, axis, cross, scale);
+  const explicit = Object.getOwnPropertyDescriptor(DisplayObject.prototype, name);
+  Object.defineProperty(SimpleButton.prototype, name, {
+    enumerable: true, configurable: true,
+    get() { return (simpleButtonState(this) ? measured : explicit).get.call(this); },
+    set(value) { (simpleButtonState(this) ? measured : explicit).set.call(this, value); },
+  });
 }
 Object.defineProperty(SimpleButton.prototype, 'useHandCursor', cursorFlag('_useHandCursor', true));
 

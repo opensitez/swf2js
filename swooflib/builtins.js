@@ -1,3 +1,4 @@
+import { installMovieNetwork, allowMovieRequest, requestMovieNavigation, needsMovieAssetCors } from './movie-network.js';
 import { registerAvm1BitmapSource } from './bitmap.js';
 import { replaceLinkedBinaryData } from './bytearray.js';
 import { openContextMenu } from './context-menu.js';
@@ -33,6 +34,7 @@ export var rootTimelineAudio = createTimelineAudio(function () { return global._
 
 global.__swoof_swflib = {
   version: 2,
+  installMovieNetwork, allowMovieRequest, requestMovieNavigation, needsMovieAssetCors,
   hydrateTimelineGeometry: hydrateTimelineGeometry,
   decodeAdpcmAudio: decodeAdpcmAudio,
   qualifiedAvm2BuiltinName: qualifiedAvm2BuiltinName,

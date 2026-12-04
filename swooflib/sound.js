@@ -1,3 +1,4 @@
+import { allowMovieRequest, needsMovieAssetCors } from './movie-network.js';
 import { ByteArray } from './bytearray.js';
 import { Event, EventDispatcher, IOErrorEvent, ProgressEvent } from './events.js';
 import { global } from './host.js';
@@ -655,7 +656,17 @@ export class Sound extends EventDispatcher {
   this.length = this.bytesLoaded = this.bytesTotal = 0;
   this._id3 = null;
   if (scope) scope.loads.add(this);
-  var url = req && (req.url || req) || this.url;
+  var url = String(req && (req.url || req) || this.url || '');
+  this._offlineSound = !!url && !allowMovieRequest(url, 'sound');
+  if (this._offlineSound) {
+    this.url = null;
+    setTimeout(function () {
+      if (!self._finishSoundLoad(generation)) return;
+      self.dispatchEvent(new Event(Event.OPEN));
+      if (self._loadGeneration === generation) self.dispatchEvent(new Event(Event.COMPLETE));
+    }, 0);
+    return;
+  }
   if (!url || typeof Audio === 'undefined') {
     setTimeout(function () {
       if (!self._finishSoundLoad(generation)) return;
@@ -680,6 +691,7 @@ export class Sound extends EventDispatcher {
   var length = bytesLength >>> 0;
   if (length > bytes.bytesAvailable) throw new RangeError('Not enough bytes to read the MP3 data');
   var begin = bytes.position;
+  this._offlineSound = false;
   var raw = bytes._getU8().subarray(begin, begin + length);
   var url = 'data:audio/mpeg;base64,' + btoa(id3Latin1(raw));
   var info = readSoundId3(raw);
@@ -784,6 +796,7 @@ export class Sound extends EventDispatcher {
   var self = this;
   try {
     var audio = new Audio();
+    if (needsMovieAssetCors(url)) audio.crossOrigin = 'anonymous';
     audio.preload = 'auto';
     this._audio = audio;
     var started = global.performance?.now?.();
@@ -861,6 +874,7 @@ export class Sound extends EventDispatcher {
   }
 /** AS2: attachSound(id) then start(). id is library linkage / character id. */
   attachSound(id) {
+  this._offlineSound = false;
   var host = soundHost(this);
   var symbol = host?.exportAssets?.find(function (symbol) { return symbol.name === id; });
   this._id = symbol ? symbol.id : id;
@@ -895,12 +909,21 @@ export class Sound extends EventDispatcher {
   return ch;
   }
   _playAudio(ch, startTime, loops) {
+  if (this._offlineSound) {
+    setTimeout(function () {
+      if (ch._stopped) return;
+      ch.stop();
+      ch.dispatchEvent(new Event(Event.SOUND_COMPLETE));
+      if (this._channel === ch && typeof this.onSoundComplete === 'function') this.onSoundComplete();
+    }.bind(this), 0);
+    return;
+  }
   var id = this._id;
   var loaded = soundHost(this)?.loaded;
   var src = this._audio;
   var urlPlayback = !!src && this._streamBufferTime != null;
   if (!src && loaded && id != null && loaded[id]) src = loaded[id];
-  if (!src && this.url && !this._closedSound && typeof Audio !== 'undefined') {
+  if (!src && this.url && !this._closedSound && typeof Audio !== 'undefined' && allowMovieRequest(this.url, 'sound')) {
     try { src = new Audio(this.url); urlPlayback = true; } catch (_) { src = null; }
   }
   if (!src || typeof Audio === 'undefined') { ch.stop(); return; }

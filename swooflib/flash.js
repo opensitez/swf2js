@@ -7,7 +7,7 @@
  */
 import { ByteArray, Endian, FlashProxy } from './bytearray.js';
 import { Dictionary } from './dictionary.js';
-import { AntiAliasType, AsyncErrorEvent, BlendMode, ContextMenuEvent, Event, EventDispatcher, FocusEvent, GestureEvent, GesturePhase, GridFitType, HTTPStatusEvent, IEventDispatcher, IOErrorEvent, KeyboardEvent, MouseEvent, PressAndTapGestureEvent, ProgressEvent, SecurityErrorEvent, StageAlign, StageQuality, StageScaleMode, StatusEvent, TextEvent, TextFieldAutoSize, TextFieldType, Timer, TimerEvent, TouchEvent, TouchEventIntent, TransformGestureEvent, rootTimers } from './events.js';
+import { AntiAliasType, AsyncErrorEvent, BlendMode, ContextMenuEvent, DataEvent, Event, EventDispatcher, FocusEvent, GestureEvent, GesturePhase, GridFitType, HTTPStatusEvent, IEventDispatcher, IOErrorEvent, KeyboardEvent, MouseEvent, PressAndTapGestureEvent, ProgressEvent, SecurityErrorEvent, StageAlign, StageQuality, StageScaleMode, StatusEvent, TextEvent, TextFieldAutoSize, TextFieldType, Timer, TimerEvent, TouchEvent, TouchEventIntent, TransformGestureEvent, rootTimers } from './events.js';
 import { ColorTransform, Matrix, Matrix3D, Point, Rectangle, Vector, Vector3D } from './geom.js';
 import { DisplayObject, DisplayObjectContainer, InteractiveObject } from './display.js';
 import { Graphics, GraphicsPathCommand, GraphicsPathWinding, Shape, Sprite } from './graphics.js';
@@ -19,11 +19,12 @@ import { FrameLabel, Loader, LoaderInfo, MovieClip, Scene, SimpleButton } from '
 import { PerspectiveProjection } from './projection.js';
 import { ID3Info, Sound, SoundChannel, SoundLoaderContext, SoundMixer, SoundTransform } from './sound.js';
 import { Key, Keyboard, Mouse, MouseCursorData, StageClass } from './stage.js';
-import { ApplicationDomain, Capabilities, ExternalInterface, LoaderContext, LocalConnection, Security, SharedObject, Socket, System, URLLoader, URLLoaderDataFormat, URLRequest, URLRequestHeader, URLRequestMethod, URLVariables, asInt, asUint, describeType, getDefinitionByName, getQualifiedClassName, getTimer, navigateToURL, qualifiedBuiltinNames } from './system.js';
+import { ApplicationDomain, Capabilities, ExternalInterface, LoaderContext, LocalConnection, Security, SharedObject, Socket, XMLSocket, System, URLLoader, URLLoaderDataFormat, URLRequest, URLRequestHeader, URLRequestMethod, URLVariables, asInt, asUint, describeType, getDefinitionByName, getQualifiedClassName, getTimer, navigateToURL, qualifiedBuiltinNames } from './system.js';
 import { TextField, TextLineMetrics } from './text-field.js';
 import { Font, StyleSheet, TextFormat, TextFormatAlign, textEngine } from './text.js';
 import { Transform } from './transform.js';
 import { XML, XMLDocument, XMLList } from './xml.js';
+import { XMLNode } from './xml-node.js';
 
 export const asPackages = {};
 export const builtins = {};
@@ -34,7 +35,7 @@ export function flashPackageTree() {
   packageTree = {
   geom: { ColorTransform, Matrix, Matrix3D, Point, Rectangle, Transform, Vector3D },
   events: {
-    Event, EventDispatcher, IEventDispatcher, TextEvent, MouseEvent, TouchEvent, TouchEventIntent,
+    Event, EventDispatcher, IEventDispatcher, DataEvent, TextEvent, MouseEvent, TouchEvent, TouchEventIntent,
     GestureEvent, GesturePhase, PressAndTapGestureEvent, TransformGestureEvent, KeyboardEvent, FocusEvent,
     ContextMenuEvent, IOErrorEvent, ProgressEvent, HTTPStatusEvent, StatusEvent, AsyncErrorEvent,
     TimerEvent, SecurityErrorEvent,
@@ -65,11 +66,11 @@ export function flashPackageTree() {
     AntiAliasType, GridFitType, engine: textEngine,
   },
   net: {
-    SharedObject, URLLoader, URLLoaderDataFormat, Socket, LocalConnection,
+    SharedObject, URLLoader, URLLoaderDataFormat, Socket, XMLSocket, LocalConnection,
     URLRequest, URLRequestHeader, URLVariables, URLRequestMethod, navigateToURL,
   },
   external: { ExternalInterface },
-  xml: { XMLDocument },
+  xml: { XMLDocument, XMLNode },
   Vector,
   };
   return packageTree;

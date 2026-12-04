@@ -5,9 +5,10 @@ import { BevelFilter, BlurFilter, ColorMatrixFilter, ConvolutionFilter, Displace
 import { Matrix, Point, Rectangle } from './geom.js';
 import { Graphics } from './graphics.js';
 import { displayMatrix3DInfo, maskAncestorMatrix, matrix3DNearPlane, matrix3DProjectPoint, matrix3DProjectionDenominator } from './matrix3d.js';
-import { _buttonCapture, _hoveredButton, _keyboardButtonCapture } from './input.js';
+import { simpleButtonState } from './input.js';
+export { simpleButtonState } from './input.js';
 import { SimpleButton } from './loader.js';
-import { Mouse, stageSingleton } from './stage.js';
+import { stageSingleton } from './stage.js';
 import { TextField } from './text-field.js';
 import { paintTextField } from './text-paint.js';
 import { TextLine, paintFteLine, textLineState } from './text.js';
@@ -621,17 +622,6 @@ export function paintKeyboardFocusRect(ctx) {
   ctx.lineWidth = 2;
   ctx.strokeRect(bounds.x, bounds.y, bounds.width, bounds.height);
   ctx.restore();
-}
-
-export function simpleButtonState(button) {
-  if (!button.enabled) return button.upState;
-  var over = _hoveredButton === button;
-  if ((Mouse._isDown && _buttonCapture === button && over) ||
-      (_keyboardButtonCapture && _keyboardButtonCapture.button === button)) {
-    return button.downState || button.overState || button.upState;
-  }
-  if (!over) return button.upState;
-  return button.overState || button.upState;
 }
 
 export function makeEffectCanvas(reference) {

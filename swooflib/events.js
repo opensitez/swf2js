@@ -73,6 +73,17 @@ export class TextEvent extends Event {
   clone() { return new TextEvent(this.type, this.bubbles, this.cancelable, this.text); }
 }
 
+export class DataEvent extends TextEvent {
+  static DATA = 'data';
+  static UPLOAD_COMPLETE_DATA = 'uploadCompleteData';
+  constructor(type, bubbles = false, cancelable = false, data = '') {
+    super(type, bubbles, cancelable, data);
+  }
+  get data() { return this.text; }
+  set data(value) { this.text = value; }
+  clone() { return new DataEvent(this.type, this.bubbles, this.cancelable, this.data); }
+}
+
 export class IOErrorEvent extends Event {
   static IO_ERROR = 'ioError';
   constructor(type, bubbles, cancelable, text, id) {

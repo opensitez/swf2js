@@ -11,6 +11,7 @@ export var displayMaskOwners = new WeakMap();
 export var detachedAuthoredMaskBases = new WeakMap();
 export var authoredMaskSources = new WeakMap();
 export var authoredSpriteSizing = new WeakSet();
+export const buttonArtworkBounds = Symbol('buttonArtworkBounds');
 
 export function isStageDescendant(stage, target) {
   var node = target;
@@ -53,7 +54,7 @@ export class DisplayObject extends EventDispatcher {
 
   hitTestObject(obj) {
     if (!obj || this.visible === false || obj.visible === false) return false;
-    var a = displayTreePixelBounds(this), b = displayTreePixelBounds(obj);
+    var a = displayTreePixelBounds(this, 'shape'), b = displayTreePixelBounds(obj, 'shape');
     return !!(a && b && a.intersects(b));
   }
 
@@ -89,7 +90,7 @@ export class DisplayObject extends EventDispatcher {
       }
       if (graphicsMatrix) return this.graphics.containsPoint(p.x, p.y, graphicsMatrix);
     }
-    var bounds = authoredSpriteSizing.has(this) ? displayBoundsInTarget(this, this, true) : localDisplayBounds(this);
+    var bounds = authoredSpriteSizing.has(this) ? displayBoundsInTarget(this, this, true, 'live') : localDisplayBounds(this);
     if (!(p.x >= bounds.x && p.y >= bounds.y && p.x < bounds.right && p.y < bounds.bottom)) {
       if (shapeFlag || !isSprite(this)) return false;
       // Unnamed timeline artwork may have no native child or Graphics commands.
@@ -641,13 +642,13 @@ export function mapBounds(bounds, mapPoint) {
     mapPoint(new Point(x, bottom)), mapPoint(new Point(right, bottom))]);
 }
 
-export function displayBoundsInTarget(object, target, includeStrokes) {
+export function displayBoundsInTarget(object, target, includeStrokes, mode = includeStrokes === false ? 'edges' : 'shape') {
   materializeIndexedAuthoredChildren(object);
   function subtreeBounds(node) {
     if (node._scrollRect) return scrollViewportBounds(node);
-    var bounds = localDisplayBounds(node, includeStrokes);
+    var bounds = localDisplayBounds(node, includeStrokes, mode);
     if (!(bounds.width || bounds.height)) bounds = null;
-    var authored = !node._swoofAuthoredText && authoredMaskSources.get(node)?.bounds?.(node);
+    var authored = !node._swoofAuthoredText && authoredMaskSources.get(node)?.bounds?.(node, mode);
     if (authored) {
       var placed = new Rectangle(authored.x, authored.y, authored.w, authored.h);
       bounds = bounds ? bounds.union(placed) : placed;
@@ -668,7 +669,7 @@ export function displayBoundsInTarget(object, target, includeStrokes) {
   return mapBounds(bounds, function (point) { return target.globalToLocal(object.localToGlobal(point)); });
 }
 
-export function displayTreePixelBounds(object) {
+export function displayTreePixelBounds(object, mode = 'live') {
   if (!object) return null;
   var scroll = object._scrollRect;
   if (scroll) {
@@ -682,14 +683,14 @@ export function displayTreePixelBounds(object) {
       return object.localToGlobal(point);
     });
   }
-  var bounds = globalBounds(object);
-  var authored = !object._swoofAuthoredText && authoredMaskSources.get(object)?.bounds?.(object);
+  var bounds = globalBounds(object, object._swoofMorphLeaf ? localDisplayBounds(object, true, mode) : undefined);
+  var authored = !object._swoofAuthoredText && authoredMaskSources.get(object)?.bounds?.(object, mode);
   if (authored) {
     var placed = globalBounds(object, new Rectangle(authored.x, authored.y, authored.w, authored.h));
     if (placed) bounds = bounds ? bounds.union(placed) : placed;
   }
   for (var child of object._children || []) {
-    var childBounds = displayTreePixelBounds(child);
+    var childBounds = displayTreePixelBounds(child, mode);
     if (childBounds) bounds = bounds ? bounds.union(childBounds) : childBounds;
   }
   return bounds;
@@ -706,7 +707,12 @@ export function authoredTextLocalBounds(field) {
   return field._swoofAuthoredText && authoredMaskSources.get(field)?.bounds?.(field);
 }
 
-export function localDisplayBounds(object, includeStrokes) {
+export function localDisplayBounds(object, includeStrokes, mode = 'live') {
+  if (object._swoofMorphLeaf) {
+    var morphBounds = authoredMaskSources.get(object)?.bounds?.(object, mode);
+    if (morphBounds) return new Rectangle(morphBounds.x, morphBounds.y, morphBounds.w, morphBounds.h);
+  }
+  if (object[buttonArtworkBounds]) return object[buttonArtworkBounds](includeStrokes);
   if (isTextLine(object)) return new Rectangle(0, -object.ascent, object.width, object.height);
   var textBounds = authoredTextLocalBounds(object);
   if (textBounds) return new Rectangle(textBounds.x, textBounds.y, textBounds.w, textBounds.h);

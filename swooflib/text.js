@@ -106,9 +106,16 @@ export class StyleSheet extends EventDispatcher {
   }
 
   parseCSS(source) {
+    this._parseCSSRules(source);
+  }
+
+  _parseCSSRules(source) {
     var css = String(source ?? '').replace(/\/\*[\s\S]*?\*\//g, '');
     var rule = /([^{}]+)\{([^{}]*)\}/g, match;
+    var consumed = 0, valid = true;
     while ((match = rule.exec(css))) {
+      if (css.slice(consumed, match.index).trim()) valid = false;
+      consumed = rule.lastIndex;
       var declarations = Object.create(null);
       for (var part of match[2].split(';')) {
         var property = /^\s*([a-z-]+)\s*:\s*(.*?)\s*$/i.exec(part);
@@ -125,6 +132,7 @@ export class StyleSheet extends EventDispatcher {
       }
     }
     this._revision++;
+    return valid && !css.slice(consumed).trim();
   }
 
   transform(style) {

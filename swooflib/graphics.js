@@ -22,6 +22,42 @@ export class GraphicsPathWinding {
   static NON_ZERO = 'nonZero';
 }
 
+function gradientFill(type, colors, alphas, ratios, matrix, spreadMethod, interpolationMethod, focalPointRatio) {
+  return { gradientType: type || 'linear', colors: colors || [], alphas: alphas || [], ratios: ratios || [], matrix: matrix || null,
+    spreadMethod: spreadMethod || 'pad', interpolationMethod: interpolationMethod || 'rgb', focalPointRatio: +focalPointRatio || 0 };
+}
+
+function strokeGradient(ctx, fill) {
+  const m = fill.matrix || new Matrix();
+  const repeat = fill.spreadMethod === 'repeat' || fill.spreadMethod === 'reflect';
+  let gradient, first = 0, last = repeat ? 7 : 0;
+  if (fill.gradientType === 'radial') {
+    const focus = fill.focalPointRatio * 819.2;
+    const x = m.tx + m.a * focus, y = m.ty + m.b * focus;
+    gradient = ctx.createRadialGradient(x, y, 0, m.tx + (m.tx - x) * last, m.ty + (m.ty - y) * last,
+      Math.max(0.01, Math.hypot(m.a, m.b) * 819.2 * (last + 1)));
+  } else {
+    // Gradient colors are constant along its transformed Y axis, including under shear.
+    const length = m.c * m.c + m.d * m.d;
+    const projection = length && (m.a * m.d - m.b * m.c) / length;
+    const x = length ? m.d * projection : m.a, y = length ? -m.c * projection : m.b;
+    first = repeat ? -4 : 0;
+    last = repeat ? 4 : 0;
+    const from = (first * 2 - 1) * 819.2, to = (last * 2 + 1) * 819.2;
+    gradient = ctx.createLinearGradient(m.tx + x * from, m.ty + y * from, m.tx + x * to, m.ty + y * to);
+  }
+  const stops = gradientStops({ ...fill, spreadMethod: 'pad' });
+  for (let tile = first; tile <= last; tile++) {
+    const reverse = fill.spreadMethod === 'reflect' && Math.abs(tile % 2) === 1;
+    for (let i = 0; i < stops.length; i++) {
+      const stop = stops[reverse ? stops.length - 1 - i : i];
+      const ratio = (tile - first + (reverse ? 1 - stop.ratio : stop.ratio)) / (last - first + 1);
+      gradient.addColorStop(ratio, cssColor(stop.color, stop.alpha));
+    }
+  }
+  return gradient;
+}
+
 /** Canvas-backed AS3/AS2 Graphics — records commands, replayed in renderTree. */
 
 export class Graphics {
@@ -44,19 +80,30 @@ export class Graphics {
   this._cmds.push({ op: 'fill', fill: this._fill });
   }
   beginGradientFill(type, colors, alphas, ratios, matrix, spreadMethod, interpolationMethod, focalPointRatio) {
-  this._fill = {
-    gradientType: type || 'linear', colors: colors || [], alphas: alphas || [], ratios: ratios || [], matrix: matrix || null,
-    spreadMethod: spreadMethod || 'pad', interpolationMethod: interpolationMethod || 'rgb', focalPointRatio: +focalPointRatio || 0,
-  }
+  this._fill = gradientFill(type, colors, alphas, ratios, matrix, spreadMethod, interpolationMethod, focalPointRatio);
   this._cmds.push({ op: 'fill', fill: this._fill });
+  }
+  lineBitmapStyle(bitmap, matrix, repeat, smooth) {
+    if (!this._line) return;
+    this._line = { ...this._line, fill: { bitmap, matrix, repeat: repeat !== false, smooth: !!smooth } };
+    this._cmds.push({ op: 'lineStyle', line: this._line });
+  }
+  lineGradientStyle(type, colors, alphas, ratios, matrix, spreadMethod, interpolationMethod, focalPointRatio) {
+    if (!this._line) return;
+    const fill = gradientFill(type, colors, alphas, ratios, matrix, spreadMethod, interpolationMethod, focalPointRatio);
+    this._line = { ...this._line, fill };
+    this._cmds.push({ op: 'lineStyle', line: this._line });
   }
   endFill() {
   this._cmds.push({ op: 'endFill' });
   this._fill = null;
   }
   lineStyle(thickness, color, alpha, pixelHinting, scaleMode, caps, joints, miterLimit) {
+    this._setLineStyle(thickness == null ? NaN : Math.min(255, Math.max(0, +thickness)), color, alpha, pixelHinting, scaleMode, caps, joints, miterLimit);
+  }
+  _setLineStyle(width, color, alpha, pixelHinting, scaleMode, caps, joints, miterLimit) {
   this._line = {
-    width: thickness == null ? NaN : Math.min(255, Math.max(0, +thickness)),
+    width,
     color: cssColor(color == null ? 0 : color, alpha),
     pixelHinting: !!pixelHinting,
     scaleMode: scaleMode || 'normal',
@@ -306,6 +353,15 @@ export class Graphics {
   var activeFill = null;
   var strokes = graphicsStrokeRuns();
   var fillRule = 'nonzero';
+  function bitmapPattern(ctx, fill) {
+    const image = bitmapDisplayImage(fill.bitmap.bitmapData || fill.bitmap) || fill.bitmap;
+    try {
+      const pattern = ctx.createPattern(image, fill.repeat ? 'repeat' : 'no-repeat');
+      const m = fill.matrix;
+      if (m && typeof pattern?.setTransform === 'function') pattern.setTransform({ a: m.a, b: m.b, c: m.c, d: m.d, e: m.tx, f: m.ty });
+      return pattern || '#888';
+    } catch (_) { return '#888'; }
+  }
   function paintStroke(run) {
     var matrix = null;
     if ((run.line.width === 0 || run.line.pixelHinting || run.line.scaleMode !== 'normal') && typeof ctx.getTransform === 'function') {
@@ -315,7 +371,12 @@ export class Graphics {
     var plan = graphicsStrokePlan(run.line, matrix);
     var strokePath = buildGraphicsStrokePath(run, plan);
     applyGraphicsLineStyle(ctx, run.line, plan.width);
-    ctx.strokeStyle = run.line.color;
+    const bitmap = run.line.fill?.bitmap;
+    if (bitmap) {
+      ctx.save();
+      ctx.imageSmoothingEnabled = run.line.fill.smooth;
+    }
+    ctx.strokeStyle = bitmap ? bitmapPattern(ctx, run.line.fill) : run.line.fill?.gradientType ? strokeGradient(ctx, run.line.fill) : run.line.color;
     if (plan.pen && typeof ctx.getTransform === 'function') {
       var pen = plan.pen;
       ctx.save();
@@ -323,6 +384,7 @@ export class Graphics {
       ctx.stroke(strokePath);
       ctx.restore();
     } else ctx.stroke(strokePath);
+    if (bitmap) ctx.restore();
   }
   function paintFill(path, rule) {
     ctx.fillStyle = fillStyle;
@@ -446,19 +508,7 @@ export class Graphics {
         }
         fillStyle = grad;
       } else if (c.fill && c.fill.bitmap) {
-        var bmp = c.fill.bitmap;
-        var img = bmp && (bitmapDisplayImage(bmp.bitmapData || bmp) || bmp);
-        if (img && typeof document !== 'undefined') {
-          try {
-            fillStyle = ctx.createPattern(img, c.fill.repeat ? 'repeat' : 'no-repeat') || '#888';
-            if (fillStyle && c.fill.matrix && typeof fillStyle.setTransform === 'function') {
-              var bm = c.fill.matrix;
-              fillStyle.setTransform(typeof DOMMatrix !== 'undefined'
-                ? new DOMMatrix([bm.a, bm.b, bm.c, bm.d, bm.tx, bm.ty])
-                : { a: bm.a, b: bm.b, c: bm.c, d: bm.d, e: bm.tx, f: bm.ty });
-            }
-          } catch (_) { fillStyle = '#888'; }
-        } else fillStyle = '#888';
+        fillStyle = bitmapPattern(ctx, c.fill);
       } else {
         fillStyle = (c.fill && c.fill.color) || '#000';
       }

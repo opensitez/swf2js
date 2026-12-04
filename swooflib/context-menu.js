@@ -82,6 +82,7 @@ export function openContextMenu(canvas, event, menu, owner, mouseTarget, avm1) {
     builtIn('play', 'Play', function () { if (timeline.playing) timeline.stop(); else timeline.play(); }, !!timeline.playing);
     builtIn('loop', 'Loop', function () {
       timeline.loop = !timeline.loop;
+      timeline.overrideFinalStop = timeline.loop;
       if (timeline.loop && !timeline.playing && timeline.frame >= timeline.frameCount - 1) {
         timeline.gotoAndPlay(1);
       }

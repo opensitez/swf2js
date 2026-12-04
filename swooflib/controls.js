@@ -132,11 +132,17 @@ export class Control extends Sprite {
         paper,
       true);
     switch (kind) {
-      case 'Button':
+      case 'Button': {
         if (p.selected) rect(1, 1, w - 2, h - 2, 0xcbd9e9);
-        if (picture(p.icon, 3, 2, h - 4, h - 4)) centered(p.label, h, w - h - 2);
-        else centered(p.label);
+        const vertical = p.labelPlacement === 'top' || p.labelPlacement === 'bottom';
+        const size = Math.max(1, vertical ? Math.min(w - 4, h - 19) : Math.min(h - 4, w / 3));
+        const x = vertical ? (w - size) / 2 : p.labelPlacement === 'left' ? w - size - 2 : 2;
+        const y = vertical ? (p.labelPlacement === 'top' ? 18 : 1) : (h - size) / 2;
+        if (!picture(p.icon, x, y, size, size)) centered(p.label);
+        else if (vertical) label(p.label, 1, p.labelPlacement === 'top' ? 0 : h - 18, w - 2, 18, 'center');
+        else centered(p.label, p.labelPlacement === 'left' ? 1 : size + 4, w - size - 5);
         break;
+      }
       case 'CheckBox':
       case 'RadioButton': {
         const s = Math.min(15, h - 4), x = p.labelPlacement === 'left' ? w - s - 3 : 3, y = (h - s) / 2;

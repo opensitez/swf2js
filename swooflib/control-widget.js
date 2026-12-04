@@ -44,7 +44,7 @@ function element(tag, parent, text) {
   return el;
 }
 
-function formattedText(source) {
+export function formattedText(source) {
   // Copy Flash's inline text styles into a fresh fragment. The parsed source stays inert.
   const template = document.createElement('template');
   template.innerHTML = String(source ?? '');
@@ -55,7 +55,12 @@ function formattedText(source) {
       if (child.nodeType !== Node.ELEMENT_NODE) continue;
       const tag = child.localName;
       if (['script','style','template'].includes(tag)) continue;
-      if (tag === 'br') { to.append(document.createElement('br')); continue; }
+      if (tag === 'br' || tag === 'sbr') {
+        to.append(document.createElement('br'));
+        // HTML's parser treats Flash's self-closing SBR as a container.
+        if (tag === 'sbr') append(child, to);
+        continue;
+      }
       const target = ['b','i','u','strong','em','p','font'].includes(tag)
         ? element(tag === 'font' ? 'span' : tag, to) : to;
       if (tag === 'font') {
@@ -63,6 +68,13 @@ function formattedText(source) {
         target.style.fontFamily = child.getAttribute('face') ?? '';
         const size = Number(child.getAttribute('size'));
         if (size > 0) target.style.fontSize = size + 'px';
+        const spacing = child.getAttribute('letterspacing');
+        if (spacing?.trim() && Number.isFinite(+spacing)) target.style.letterSpacing = Number(spacing) + 'px';
+        const kern = child.getAttribute('kerning');
+        if (kern === '0' || kern === '1') target.style.fontKerning = kern === '1' ? 'normal' : 'none';
+      } else if (tag === 'p') {
+        const align = child.getAttribute('align');
+        if (['left', 'right', 'center', 'justify'].includes(align)) target.style.textAlign = align;
       }
       append(child, target);
     }
@@ -273,22 +285,73 @@ export function createControlWidget(
         if (e.key === 'Enter' && !e.isComposing) changed('enter', { text: input.value });
       };
   }
+  // The top layer keeps dropdowns usable inside a scaled or clipped movie.
+  function popup(anchor, body, role, width) {
+    body.popover = 'auto';
+    body.id = uid + '-popup';
+    body.setAttribute('role', role);
+    body.setAttribute('aria-label', name);
+    Object.assign(body.style, { position: 'fixed', inset: 'auto', margin: '0', padding: '2px',
+      border: '1px solid #888', boxSizing: 'border-box', overflow: 'auto', maxHeight: '95vh' });
+    anchor.setAttribute('aria-haspopup', role);
+    anchor.setAttribute('aria-controls', body.id);
+    anchor.setAttribute('aria-expanded', 'false');
+    body.addEventListener('toggle', () => anchor.setAttribute('aria-expanded', String(body.matches(':popover-open'))));
+    const open = () => {
+      if (p.enabled === false || !node.isConnected) return;
+      const rect = node.getBoundingClientRect();
+      body.style.width = Math.min(innerWidth, width ?? rect.width) + 'px';
+      body.showPopover();
+      body.style.left = Math.max(0, Math.min(innerWidth - body.offsetWidth, rect.left)) + 'px';
+      body.style.top = (rect.bottom + body.offsetHeight <= innerHeight ? rect.bottom :
+        Math.max(0, rect.top - body.offsetHeight)) + 'px';
+    };
+    const close = () => { body.hidePopover(); anchor.focus(); };
+    anchor.onclick = () => body.matches(':popover-open') ? close() : open();
+    return { open, close };
+  }
+  function mountCombo(items) {
+    const editable = p.editable;
+    input = field(editable ? 'input' : 'button');
+    input.setAttribute('role', 'combobox');
+    const list = element('select', node);
+    list.setAttribute('aria-label', name + ' choices');
+    list.size = Math.max(2, Math.min(Number(p.rowCount) || 5, items.length));
+    if (p.rowCount === 1 || items.length === 1) list.style.height = '1.7em';
+    for (const item of items) element('option', list, textOf(item));
+    list.selectedIndex = p.selectedIndex;
+    const caption = textOf(items[p.selectedIndex]);
+    if (editable) input.value = p.text ?? caption;
+    else input.textContent = caption + ' ▾';
+    const menu = popup(input, list, 'listbox');
+    function choose() {
+      const i = list.selectedIndex;
+      if (i < 0) return;
+      const text = textOf(items[i]);
+      if (editable) input.value = text;
+      else input.textContent = text + ' ▾';
+      menu.close();
+      changed('change', { text, selectedIndex: i, selectedItem: items[i], value: selectedValue(p, items[i], i) });
+    }
+    list.onclick = choose;
+    list.onkeydown = e => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); choose(); }
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); menu.close(); }
+    };
+    input.onkeydown = e => {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault(); menu.open(); list.focus();
+      }
+    };
+    if (editable) input.oninput = () => {
+      const i = items.findIndex(item => textOf(item) === input.value);
+      list.selectedIndex = i;
+      changed('change', { text: input.value, selectedIndex: i, value: i < 0 ? input.value : selectedValue(p, items[i], i) });
+    };
+  }
   function mountChoices() {
     const items = choiceItems(p);
-    if (kind === 'ComboBox' && p.editable) {
-      input = field('input');
-      const list = element('datalist', node);
-      list.id = uid + '-options';
-      input.setAttribute('list', list.id);
-      for (const item of items) element('option', list).value = textOf(item);
-      input.value = p.text ?? textOf(items[p.selectedIndex ?? 0]);
-      input.oninput = () => {
-        const i = items.findIndex(item => textOf(item) === input.value);
-        changed(
-          'change', { text: input.value, selectedIndex: i, value: i < 0 ? input.value : p.data?.[i] ?? items[i] });
-      };
-      return;
-    }
+    if (kind === 'ComboBox') { mountCombo(items); return; }
     input = field('select');
     if (kind === 'List') {
       input.multiple = !!p.multipleSelection;
@@ -439,11 +502,11 @@ export function createControlWidget(
       listKeyboard(body, 'button,summary');
     }
   }
-  function mountDateChooser() {
+  function mountDateChooser(parent = node, onSelect) {
     const date = dateString(p.selectedDate);
     viewMonth ??= date ? new Date(date + 'T12:00:00') : new Date();
     const month = new Date(viewMonth.getFullYear(), viewMonth.getMonth(), 1, 12);
-    const wrap = element('div', node);
+    const wrap = element('div', parent);
     Object.assign(wrap.style, {
       display: 'grid',
       gridTemplateColumns: 'repeat(7, 1fr)',
@@ -458,7 +521,9 @@ export function createControlWidget(
       btn.style.gridRow = '1';
       btn.onclick = () => {
         viewMonth = new Date(month.getFullYear(), month.getMonth() + delta, 1, 12);
-        render();
+        wrap.remove();
+        mountDateChooser(parent, onSelect);
+        parent.querySelector('[aria-label="' + label + '"]')?.focus();
       };
     }
     const caption = element('span', wrap, month.toLocaleString(undefined, { month: 'short', year: 'numeric' }));
@@ -481,6 +546,7 @@ export function createControlWidget(
       btn.setAttribute('aria-pressed', String(key === date));
       if (key === date) btn.style.background = '#b8d7fc';
       btn.onclick = () => {
+        if (onSelect) onSelect(key);
         changed('change', { selectedDate: key });
         for (const b of wrap.querySelectorAll('[aria-pressed]')) {
           b.setAttribute('aria-pressed', String(b === btn));
@@ -578,7 +644,9 @@ export function createControlWidget(
       input = field('button');
       const icon = p.icon && media(p.icon, input);
       if (icon) {
-        icon.img.style.width = 'auto';
+        Object.assign(input.style, { display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '3px',
+          flexDirection: ({ left: 'row-reverse', top: 'column-reverse', bottom: 'column' })[p.labelPlacement] ?? 'row' });
+        Object.assign(icon.img.style, { width: 'auto', height: 'auto', maxHeight: '100%', maxWidth: '100%', minHeight: '0', minWidth: '0' });
         icon.img.src = icon.url;
       }
       input.append(document.createTextNode(p.label ?? name));
@@ -618,10 +686,34 @@ export function createControlWidget(
         if (color !== p.selectedColor) changed('change', { selectedColor: color });
       };
     } else if (kind === 'DateField') {
-      input = field('input');
-      input.type = 'date';
+      const row = element('div', node);
+      Object.assign(row.style, { display: 'flex', height: '100%' });
+      input = field('input', row);
+      input.placeholder = 'YYYY-MM-DD';
       input.value = dateString(p.selectedDate);
-      input.onchange = () => changed('change', { selectedDate: input.value });
+      input.onchange = () => {
+        const value = input.value.trim();
+        const parsed = new Date(value + 'T12:00:00');
+        if (value && (!/^\d{4}-\d{2}-\d{2}$/.test(value) || dayString(parsed) !== value)) {
+          input.value = dateString(p.selectedDate);
+          return;
+        }
+        viewMonth = null;
+        changed('change', { selectedDate: value });
+        calendar.replaceChildren();
+        drawCalendar();
+      };
+      const trigger = field('button', row, 'Choose date');
+      trigger.textContent = '▾';
+      trigger.style.width = '2em';
+      const calendar = element('div', node);
+      calendar.style.height = '190px';
+      const menu = popup(trigger, calendar, 'dialog', 240);
+      const drawCalendar = () => mountDateChooser(calendar, key => { input.value = key; menu.close(); });
+      drawCalendar();
+      calendar.onkeydown = e => {
+        if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); menu.close(); }
+      };
     } else if (kind === 'DateChooser')
       mountDateChooser();
     else if (choices.has(kind))

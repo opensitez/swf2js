@@ -1,43 +1,58 @@
+import { allowMovieRequest, movieNetworkActive, requestMovieNavigation } from './movie-network.js';
 import { asPackages, builtins } from './flash.js';
 import { ByteArray, Endian } from './bytearray.js';
 import { AsyncErrorEvent, Event, EventDispatcher, HTTPStatusEvent, IOErrorEvent, ProgressEvent, StatusEvent } from './events.js';
 import { global } from './host.js';
 import { XML } from './xml.js';
 
+// localStorage is shared by an origin. The host gives each movie a separate key prefix.
+// Sandboxed previews cannot access localStorage and keep saves for the current playback.
+const saveScope = globalThis.document?.querySelector?.('meta[name="swoof-save-id"]')?.content
+  || globalThis.location?.pathname || 'movie';
+const savePrefix = 'swoof.save.v1.' + JSON.stringify(String(saveScope)) + ':';
+const sessionSaves = new Map();
+
+function saveStorage() {
+  try { return global.localStorage; } catch { return undefined; }
+}
+
+function matchingSaveKeys(storage, url) {
+  const keys = storage ? Array.from({ length: storage.length }, (_, index) => storage.key(index)) : [...sessionSaves.keys()];
+  return keys.filter(key => key?.startsWith(savePrefix) && (!url || key.slice(savePrefix.length).includes(String(url))));
+}
+
 export class SharedObject extends EventDispatcher {
   constructor() { super(); }
 }
 Object.assign(SharedObject, {
   getLocal: function (name, localPath, secure) {
-    var key = 'swoof.so.' + String(name || 'default') + (localPath ? '.' + localPath : '');
-    var data = {};
+    const key = savePrefix + JSON.stringify([String(name || 'default'), String(localPath || '')]);
+    const storage = saveStorage();
+    let data = {};
     try {
-      if (typeof localStorage !== 'undefined') {
-        var raw = localStorage.getItem(key);
-        if (raw) data = JSON.parse(raw) || {};
-      }
-    } catch (_) { data = {}; }
+      const raw = storage ? storage.getItem(key) : sessionSaves.get(key);
+      if (raw) data = JSON.parse(raw) || {};
+    } catch {}
     return Object.assign(new SharedObject(), {
-      data: data,
+      data,
       size: 0,
       fps: 0,
       objectEncoding: 3,
       client: null,
       flush: function () {
         try {
-          if (typeof localStorage !== 'undefined') {
-            localStorage.setItem(key, JSON.stringify(this.data || {}));
-          }
+          const raw = JSON.stringify(this.data || {});
+          if (storage) storage.setItem(key, raw);
+          else sessionSaves.set(key, raw);
           return 'flushed';
-        } catch (_) {
-          return 'pending';
-        }
+        } catch { return 'pending'; }
       },
       clear: function () {
         this.data = {};
         try {
-          if (typeof localStorage !== 'undefined') localStorage.removeItem(key);
-        } catch (_) {}
+          if (storage) storage.removeItem(key);
+          else sessionSaves.delete(key);
+        } catch {}
       },
       close: function () {},
       setProperty: function (prop, value) {
@@ -47,29 +62,26 @@ Object.assign(SharedObject, {
   },
   getRemote: function () { return SharedObject.getLocal.apply(SharedObject, arguments); },
   deleteAll: function (url) {
-    if (typeof localStorage === 'undefined') return 0;
-    var removed = 0, prefix = 'swoof.so.';
+    const storage = saveStorage();
+    let removed = 0;
     try {
-      var keys = [];
-      for (var i = 0; i < localStorage.length; i++) {
-        var key = localStorage.key(i);
-        if (key && key.indexOf(prefix) === 0 && (!url || key.indexOf(String(url)) >= 0)) keys.push(key);
+      for (const key of matchingSaveKeys(storage, url)) {
+        if (storage) storage.removeItem(key);
+        else sessionSaves.delete(key);
+        removed++;
       }
-      for (var j = 0; j < keys.length; j++) { localStorage.removeItem(keys[j]); removed++; }
-    } catch (_) {}
+    } catch {}
     return removed;
   },
   getDiskUsage: function (url) {
-    if (typeof localStorage === 'undefined') return 0;
-    var bytes = 0;
+    const storage = saveStorage();
+    let bytes = 0;
     try {
-      for (var i = 0; i < localStorage.length; i++) {
-        var key = localStorage.key(i);
-        if (key && key.indexOf('swoof.so.') === 0 && (!url || key.indexOf(String(url)) >= 0)) {
-          bytes += (key.length + String(localStorage.getItem(key) || '').length) * 2;
-        }
+      for (const key of matchingSaveKeys(storage, url)) {
+        const raw = storage ? storage.getItem(key) : sessionSaves.get(key);
+        bytes += (key.length + (raw || '').length) * 2;
       }
-    } catch (_) {}
+    } catch {}
     return bytes;
   },
 });
@@ -128,7 +140,8 @@ export function resolvePolicyURL(value) {
 
 export function fetchPolicyFile(policy) {
   if (policy.result) return policy.result;
-  var url = policy.url.href;
+  var url = String(policy.url.href);
+  if (!allowMovieRequest(url, 'policy file')) return Promise.resolve(false);
   policy.result = Promise.resolve().then(function () { return fetch(url); }).then(function (response) {
     if (!response.ok) return false;
     return response.text();
@@ -179,7 +192,7 @@ export var Security = {
   loadPolicyFile: function (url) {
     if (!String(url || '').trim()) return;
     var target = resolvePolicyURL(url);
-    if (target && !policyRequests.has(target.href)) {
+    if (target && allowMovieRequest(target.href, 'policy file') && !policyRequests.has(target.href)) {
       policyRequests.set(target.href, { url: target, scope: target.pathname.slice(0, target.pathname.lastIndexOf('/') + 1) });
     }
   },
@@ -199,6 +212,7 @@ export var System = {
   security: Security,
   capabilities: Capabilities,
   setClipboard: function (text) {
+    if (movieNetworkActive() && !global.navigator?.userActivation?.isActive) return Promise.resolve(false);
     try {
       if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
         return navigator.clipboard.writeText(String(text == null ? '' : text)).catch(function () {});
@@ -578,6 +592,19 @@ for (var socketOperation of [
   'writeObject', 'writeShort', 'writeUnsignedInt', 'writeUTF', 'writeUTFBytes',
 ]) Socket.prototype[socketOperation] = socketNotOpen;
 
+export class XMLSocket extends EventDispatcher {
+  constructor(host = null, port = 0) {
+    super();
+    this.timeout = 20000;
+    if (host != null || port !== 0) this.connect(host, port);
+  }
+
+  get connected() { return false; }
+  connect(host, port) { Socket.prototype.connect.call(this, host, port); }
+  close() { Socket.prototype.close.call(this); }
+  send(value) { socketNotOpen(); }
+}
+
 export class URLLoaderDataFormat {
   static TEXT = 'text';
   static BINARY = 'binary';
@@ -622,6 +649,24 @@ export class URLLoader extends EventDispatcher {
     return;
   }
   var self = this;
+  if (!allowMovieRequest(url, 'data request')) {
+    setTimeout(function () {
+      if (self._loadGeneration !== generation) return;
+      notifyURLLoader(self, new Event(Event.OPEN));
+      if (self._loadGeneration !== generation) return;
+      self.status = 200;
+      notifyURLLoader(self, new HTTPStatusEvent(HTTPStatusEvent.HTTP_RESPONSE_STATUS, false, false, 200, url));
+      if (self._loadGeneration !== generation) return;
+      notifyURLLoader(self, new ProgressEvent(ProgressEvent.PROGRESS, false, false, 0, 0));
+      if (self._loadGeneration !== generation) return;
+      notifyURLLoader(self, new HTTPStatusEvent(HTTPStatusEvent.HTTP_STATUS, false, false, 200, url));
+      if (self._loadGeneration !== generation) return;
+      self.data = self.dataFormat === URLLoaderDataFormat.BINARY ? new ByteArray()
+        : self.dataFormat === URLLoaderDataFormat.VARIABLES ? new URLVariables() : '';
+      notifyURLLoader(self, new Event(Event.COMPLETE));
+    }, 0);
+    return;
+  }
   var policy = Security._checkPolicyFiles(url);
   if (policy) {
     policy.then(function () {
@@ -818,6 +863,12 @@ export class URLRequestMethod {
 export function navigateToURL(request, windowName) {
   var url = request && (request.url || request);
   if (!url || typeof window === 'undefined') return;
+  url = String(url);
+  if (movieNetworkActive()) {
+    if (String(request.method || '').toUpperCase() === 'POST' && !allowMovieRequest(url, 'form submission')) return;
+    requestMovieNavigation(url, href => window.open(href, '_blank', 'noopener,noreferrer'));
+    return;
+  }
   try {
     window.open(String(url), windowName || '_blank');
   } catch (_) {
@@ -826,16 +877,16 @@ export function navigateToURL(request, windowName) {
 }
 
 export var ExternalInterface = {
-  available: typeof window !== 'undefined',
+  get available() { return !movieNetworkActive() && typeof window !== 'undefined'; },
   active: false,
   objectID: null,
   addCallback: function (name, fn) {
-    if (typeof window === 'undefined' || !name) return;
+    if (movieNetworkActive() || typeof window === 'undefined' || !name) return;
     window[name] = fn;
     this.active = true;
   },
   call: function (name) {
-    if (typeof window === 'undefined' || !name) return null;
+    if (movieNetworkActive() || typeof window === 'undefined' || !name) return null;
     var fn = window[name];
     if (typeof fn !== 'function') return null;
     var args = Array.prototype.slice.call(arguments, 1);
