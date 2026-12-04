@@ -645,10 +645,10 @@
             </div>
             <div class="property-group">
               <h3>Preview</h3>
-              <label class="field-label">External resources
-                <select id="preview-network" class="text-input">
+              <label class="field-label">Allow networking
+                <select id="preview-network" class="text-input" title="Controls movie requests to other websites. Local assets work in every mode.">
                   <option value="disallow">Disallow</option>
-                  <option value="prompt">Prompt</option>
+                  <option value="prompt">Prompt at startup</option>
                   <option value="allow">Allow</option>
                 </select>
               </label>
@@ -791,10 +791,10 @@
         </div>
         <label for="project-io-textarea" class="paste-label">Or paste project JSON</label>
         <textarea id="project-io-textarea" class="text-input project-io-textarea" rows="14" spellcheck="false" aria-label="Animation JSON"></textarea>
-        <label id="export-network-field" class="field-label" hidden>HTML external resources
-          <select id="export-network" class="text-input">
+        <label id="export-network-field" class="field-label" hidden>Allow networking in exported HTML
+          <select id="export-network" class="text-input" title="Controls movie requests to other websites. Local assets work in every mode.">
             <option value="disallow">Disallow</option>
-            <option value="prompt">Prompt</option>
+            <option value="prompt">Prompt at startup</option>
             <option value="allow">Allow</option>
           </select>
         </label>

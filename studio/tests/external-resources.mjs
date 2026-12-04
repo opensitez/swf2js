@@ -132,6 +132,7 @@ export async function verifyExternalResources({ call, js, studio, profile }) {
         .map(([, url]) => url).sort(), approveLinks ? ['/first-link', '/next-link'] : []);
       assert.equal(await js(dialog + '?.open === true'), false);
       if (!standalone) {
+        assert.equal(await js("['camera','microphone','geolocation','display-capture','clipboard-read','payment','usb'].every(feature => !document.featurePolicy.allowsFeature(feature))"), true);
         const local = await js(`(async () => {
           const loader = new URLLoader();
           const complete = new Promise(resolve => loader.addEventListener('complete', () => resolve(loader.data.length)));

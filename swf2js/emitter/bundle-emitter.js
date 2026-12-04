@@ -599,10 +599,10 @@ function buildHtml(opts) {
   const policy = localPolicy(mode === 'disallow' ? '' : ' http: https:');
   let scripts = scriptFiles.map(file => `  <script${file.module ? ' type="module"' : ''} src="${escapeHtml(opts.scriptUrl(file.src))}"></script>`).join('\n');
   if (prompt) scripts = `<dialog class="movie-permission" id="external-prompt" aria-labelledby="external-title">
-    <h2 id="external-title">Allow external resources?</h2>
-    <p>This movie can contact other websites to send or load data.</p>
+    <h2 id="external-title">Allow networking for this playback?</h2>
+    <p>The movie can contact other websites to send data or load files. Local assets work offline.</p>
     <button type="button" value="disallow" autofocus>Play offline</button>
-    <button type="button" value="allow">Allow external resources</button>
+    <button type="button" value="allow">Allow networking</button>
   </dialog>
   <template id="movie-scripts" data-local-policy="${escapeHtml(localPolicy(''))}">${scripts}</template>
   <script>${bootstrap}</script>`;

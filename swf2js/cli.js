@@ -81,7 +81,7 @@ for (let i = 0; i < args.length; i++) {
     opts.compactAudio = false;
   } else if (args[i] === '--omit-embedded-swf-bytes') {
     opts.omitEmbeddedSwfBytes = true;
-  } else if (args[i] === '--external-resources') {
+  } else if (args[i] === '--allow-networking' || args[i] === '--external-resources') {
     try { opts.externalResources = externalResourcesMode(args[++i] || ''); }
     catch (error) { process.stderr.write(error.message + '\n'); process.exit(1); }
   } else if (args[i] === '--companion-swf') {
@@ -290,7 +290,8 @@ Options:
   --readable                Keep generated JavaScript unminified, for debugging
   --wav-audio               Write ADPCM sounds as WAV files instead of decoding them at load
   --omit-embedded-swf-bytes Keep compiled child movies and omit their original ByteArray data
-  --external-resources <mode>  External HTTP(S) access: disallow (default), prompt once, or allow
+  --allow-networking <mode>  External HTTP(S) requests: disallow (default), prompt at startup, or allow
+  --external-resources <mode>  Alias for --allow-networking
   --companion-swf <path>    Explicitly compile a package-relative SWF (repeatable)
   --companion-swf <url>=<file>
                            Map a SWF URL to a local SWF or JavaScript movie factory

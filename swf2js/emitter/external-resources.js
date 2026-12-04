@@ -1,6 +1,6 @@
 export function externalResourcesMode(value = 'disallow') {
   if (!['disallow', 'prompt', 'allow'].includes(value)) {
-    throw new Error('External resources must be disallow, prompt, or allow');
+    throw new Error('Allow networking must be disallow, prompt, or allow');
   }
   return value;
 }

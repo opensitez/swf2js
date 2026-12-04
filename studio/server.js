@@ -236,6 +236,7 @@ export function createStudioServer({ root = studioRoot, swooflibDir = swooflibRo
         return await serveStatic(folder, preview[2], req, res, {
           'Access-Control-Allow-Origin': 'null',
           'Content-Security-Policy': 'sandbox allow-scripts allow-forms allow-popups',
+          'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), display-capture=(), clipboard-read=(), payment=(), usb=()',
         });
       }
       if (found?.error === 405) return sendError(res, new HttpError(405, 'method_not_allowed', 'Method not allowed'));
