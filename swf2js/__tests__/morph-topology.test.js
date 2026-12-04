@@ -127,21 +127,21 @@ describe('live morph geometry', () => {
   it.each([
     {
       file: 'archive/flasharchive/Super Mario 63.swf', sprite: 6420, morph: 6417, avm1: true,
-      startFrame: 5, finishFrame: 64, originalWidth: 53, widthAtFinish: 671.4751916, point: [250, -8],
+      startFrame: 5, finishFrame: 64, originalWidth: 53, point: [250, -8],
       hitsAtStart: false,
     },
     {
       file: 'archive/Swf/age-of-war.swf', sprite: 69, morph: 63, avm1: true,
-      startFrame: 383, finishFrame: 606, originalWidth: 55.55, widthAtFinish: 27.8, point: [20, 0],
+      startFrame: 383, finishFrame: 606, originalWidth: 55.55, point: [20, 0],
       hitsAtStart: true,
     },
     {
       file: 'archive/Swf/plazma-burst-2.swf', sprite: 932, morph: 931, avm1: false,
-      startFrame: 1, finishFrame: 26, originalWidth: 332, widthAtFinish: 195.4602884, point: [120, 0],
+      startFrame: 1, finishFrame: 26, originalWidth: 332, point: [120, 0],
       hitsAtStart: true,
     },
-  ])('uses live bounds and bounds hits for $file morph $morph', async ({
-    file, sprite, morph, avm1, startFrame, finishFrame, originalWidth, widthAtFinish, point, hitsAtStart,
+  ])('keeps Flash script bounds and tests points against live artwork for $file morph $morph', async ({
+    file, sprite, morph, avm1, startFrame, finishFrame, originalWidth, point, hitsAtStart,
   }) => {
     const { doc, diagnostics } = await parse(readFileSync(file));
     const symbols = new SymbolTable();
@@ -185,8 +185,8 @@ describe('live morph geometry', () => {
     expect(boundsWidth()).toBeCloseTo(originalWidth);
     expect(hit()).toBe(hitsAtStart);
     clip.gotoAndStop(finishFrame);
-    expect(width()).toBeCloseTo(widthAtFinish);
-    expect(boundsWidth()).toBeCloseTo(widthAtFinish);
+    expect(width()).toBeCloseTo(originalWidth);
+    expect(boundsWidth()).toBeCloseTo(originalWidth);
     expect(hit()).toBe(!hitsAtStart);
     clip.gotoAndStop(startFrame);
     expect(width()).toBeCloseTo(originalWidth);
@@ -204,6 +204,23 @@ describe('live morph geometry', () => {
     expect(morphBoundsFor(info, 0)).toEqual(bounds);
     expect(morphBoundsFor(info, 65535 / 2)).toEqual({ x: 10, y: 0, w: 10, h: 10 });
     expect(morphBoundsFor(info, 65535)).toEqual(endBounds);
+  });
+
+  it('reports the original MorphShape2 edge rectangle to getRect as the displayed shape expands', () => {
+    const fill = { type: 'solid', color: '#000000' };
+    const characters = { 1: { type: 'shape', bounds: { x: -1, y: -1, w: 12, h: 12 },
+      morph: { startEdgeBounds: { x: 0, y: 0, w: 10, h: 10 }, endBounds: { x: 0, y: 0, w: 30, h: 10 },
+        startDraws: [{ path: rectangle(0, 10), fill }], endDraws: [{ path: rectangle(0, 30), fill }] } },
+      2: { type: 'sprite', frameCount: 1, frames: [{ places: [{ depth: 1, characterId: 1, ratio: 65535 }] }] } };
+    const engine = generateTimelineEngine({ characters, frames: [{ places: [{ depth: 1, characterId: 2, name: 'art' }] }] }, { frameCount: 1 });
+    const context = { requestAnimationFrame: () => 0, ctx: null, loaded: {} };
+    context.window = context;
+    const clip = runInNewContext(`${SWFLIB_SOURCE}\n${engine}
+      var root = __swoof_swflib.stage.addChild(new MovieClip()); var __swoof_root = timeline;
+      window.__swoof = { root, timeline }; timeline.enter(); root.art;`, context);
+    expect(clip.getBounds(clip).width).toBe(12);
+    expect(clip.getRect(clip).width).toBe(10);
+    expect(clip.hitTestPoint(20, 5, false)).toBe(true);
   });
 
   it('preserves focal and gradient modes for interpolated fills and strokes', () => {

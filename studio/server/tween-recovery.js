@@ -84,7 +84,7 @@ export function recoverTweens(element) {
   while (i < keys.length - 1) {
     // Two adjacent changes are a one-frame step either way; they stay holds.
     let best = { j: i + 1, tween: 'hold' };
-    if (!keys[i].blank) {
+    if (!keys[i].blank && !keys[i + 1].blank) {
       // Linear: any part of a linear tween is linear, so extend key by key.
       for (let j = i + 2; j < keys.length; j++) {
         if (keys[j].blank || keys[j].frame - keys[i].frame > MAX_RUN_FRAMES || !fits(i, j, 'linear')) break;

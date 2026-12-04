@@ -7,7 +7,6 @@
 import { TAG } from '../decoder/tag-types.js';
 import { decodeTag } from '../decoder/tag-decoder.js';
 import { decodeButton } from '../decoder/button-decoder.js';
-import { BitReader } from '../parser/bit-reader.js';
 import { OP } from './avm1/avm1-opcodes.js';
 import { transpileAvm1WithMeta } from './avm1/avm1-transpiler.js';
 import { AVM1_RUNTIME_BOOTSTRAP, AVM1_RUNTIME_STUB, CLIP_EVENT_HANDLERS } from '../runtime/avm1-runtime.js';
@@ -91,7 +90,7 @@ export function transpileActionScript(tags, diagnostics, opts = {}) {
         legacyButtonScripts.set(tag.characterId, actions.map((action, index) => {
           const { bytecode, entryOffset } = linkedActionSource(action.bytecode, previousTag, action.bytecodeOffset ?? null, tag.rawData.length);
           return transpileAvm1WithMeta(bytecode, diagnostics, {
-            entryOffset, timelineDeclarations: true,
+            entryOffset, timelineDeclarations: true, scopeLookup: true,
             sharedAvm1Runtime, nameSpellings, useRuntimeNumbers: true, label: `button_${tag.characterId}_action_${index}`,
           }).js;
         }));
@@ -197,11 +196,8 @@ export function transpileActionScript(tags, diagnostics, opts = {}) {
           });
           avm1Scripts.push({ frameIndex: spriteFrame, spriteId, jsSource: wrapped });
           jsFragments.push(wrapped);
-        } else if (raw.code === TAG.DoABC) {
-          const r = new BitReader(raw.data);
-          const flags = r.readUI32();
-          const name = r.readString();
-          const abcData = raw.data.slice(r.bytePos);
+        } else if (raw.code === TAG.DoABC || raw.code === TAG.DoABCDefine) {
+          const { flags, name, abcData } = decodeTag(raw);
           const jsSource = transpileAvm2(abcData, diagnostics, {
             skeletonOnly: opts.skeletonOnly,
             maxMethods: opts.maxAbcMethods,
@@ -306,7 +302,7 @@ function bridgeJumpTarget(bytes, offset) {
   return offset + 5 + ((displacement << 16) >> 16);
 }
 
-function linkedActionSource(bytecode, previousTag, bodyOffset = 0, bodyLength = bodyOffset + bytecode.length) {
+export function linkedActionSource(bytecode, previousTag, bodyOffset = 0, bodyLength = bodyOffset + bytecode.length) {
   const prefix = previousTag?.code === 253 ? previousTag.data : null;
   if (!prefix || prefix.length < 10 || bodyLength < 0x3f || !Number.isInteger(bodyOffset) ||
       bodyOffset < 0 || bodyOffset + bytecode.length > bodyLength) return { bytecode, entryOffset: 0 };

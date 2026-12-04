@@ -5,7 +5,7 @@
 
 import { BitReader } from '../parser/bit-reader.js';
 import { SymbolTable } from './symbol-table.js';
-import { TAG } from './tag-types.js';
+import { BUTTON_SOUND_TRANSITIONS, TAG } from './tag-types.js';
 import { inflateSync } from 'zlib';
 import { decodeGlyphShape } from './shape-decoder.js';
 
@@ -155,6 +155,8 @@ function decodeTagInner(raw, doc, diagnostics) {
     case TAG.DoInitAction:
       return { type: 'DoInitAction', spriteId: r.readUI16(), bytecode: raw.data.slice(2) };
 
+    case TAG.DoABCDefine:
+      return { type: 'DoABC', legacy: true, flags: 0, name: '', abcData: raw.data };
     case TAG.DoABC: {
       const flags = r.readUI32();
       const name = r.readString();
@@ -235,7 +237,7 @@ function decodeTagInner(raw, doc, diagnostics) {
       const sampleCount = r.readUI16();
       const latencySeek = streamCompression === 2 ? r.readSI16() : null;
       return {
-        type: 'SoundStreamHead',
+        type: 'SoundStreamHead', code: raw.code,
         playbackRate: (first >> 2) & 3,
         playback16bit: !!(first & 2),
         playbackStereo: !!(first & 1),
@@ -604,7 +606,7 @@ function decodeDefineSound(r, rawData) {
 function decodeDefineButtonSound(r) {
   const buttonId = r.readUI16();
   const sounds = {};
-  for (const transition of ['overUpToIdle', 'idleToOverUp', 'overUpToOverDown', 'overDownToOverUp']) {
+  for (const transition of BUTTON_SOUND_TRANSITIONS) {
     const soundId = r.readUI16();
     if (soundId) sounds[transition] = { soundId, soundInfo: decodeSoundInfo(r) };
   }

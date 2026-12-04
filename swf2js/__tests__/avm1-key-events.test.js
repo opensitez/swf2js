@@ -35,11 +35,18 @@ describe('AVM1 clip keyboard events', () => {
       clipActions: [{ eventFlags: 0x20000, keyCode: 65, bytecode: Uint8Array.of(0x07, 0x00) }],
     }], new DiagnosticsCollector());
 
-    const clip = new Function(`var FRAME_SCRIPTS = [];\n${compiled.fullJs}\nFRAME_SCRIPTS[0][0].call(root);\nreturn root.keyboardClip;`)();
-    expect(Object.keys(clip._swoofKeyPressHandlers)).toEqual(['65:0:0']);
-    expect(clip._swoofKeyPressHandlers['65:0:0']).toBeTypeOf('function');
-    expect(compiled.fullJs).toContain('_dispatchAvm1ClipKeyEvent(root, _clips');
-    expect(compiled.fullJs).toContain("keyTarget.addEventListener('keydown'");
-    expect(compiled.fullJs).toContain("keyTarget.addEventListener('keyup'");
+    const window = new EventTarget(), canvas = new EventTarget();
+    const document = { activeElement: canvas, getElementById: id => id === 'stage' ? canvas : null };
+    const clip = new Function('window', 'document', `var FRAME_SCRIPTS = [];\n${compiled.fullJs}\nFRAME_SCRIPTS[0][0].call(root);\nreturn root.keyboardClip;`)(window, document);
+    const calls = [];
+    clip.stop = function () { calls.push(['press', this]); };
+    clip.onKeyUp = function () { calls.push(['up', this]); };
+    const send = (type, key) => window.dispatchEvent(Object.assign(new Event(type), { key, keyCode: key.charCodeAt(0) }));
+    send('keydown', 'B');
+    expect(calls).toEqual([]);
+    send('keydown', 'A');
+    send('keyup', 'A');
+    expect(calls.map(([event]) => event)).toEqual(['press', 'up']);
+    expect(calls.every(([, receiver]) => receiver === clip)).toBe(true);
   });
 });

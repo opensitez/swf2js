@@ -1,3 +1,4 @@
+import { MAX_TIMELINE_FRAMES } from './numeric-fields.js';
 import { ensureKeyframe, isElementLocked, poseAt, visibleAt } from './model.js';
 
 export function startTrack(element, frame) {
@@ -12,7 +13,7 @@ export function editTrack(scene, element, frame, operation) {
   const index = keys.findIndex(key => key.frame === frame);
   if (operation === 'duplicate') {
     if (index < 0) throw new Error('Select a keyframe to duplicate');
-    if (frame === 600) throw new Error('A scene can contain up to 600 frames');
+    if (frame >= MAX_TIMELINE_FRAMES) throw new Error(`A scene can contain up to ${MAX_TIMELINE_FRAMES} frames`);
     if (keys.some(key => key.frame === frame + 1)) throw new Error('The next frame already has a keyframe');
     if (frame === scene.durationFrames) scene.durationFrames += 1;
     keys.splice(index + 1, 0, { ...structuredClone(keys[index]), frame: frame + 1 });
@@ -51,8 +52,8 @@ function instanceFrameReferences(project, timeline) {
 }
 
 export function resizeScene(scene, duration, project) {
-  if (!Number.isInteger(duration) || duration < 1 || duration > 600) {
-    throw new Error('Scene duration must be between 1 and 600 frames');
+  if (!Number.isInteger(duration) || duration < 1 || duration > MAX_TIMELINE_FRAMES) {
+    throw new Error(`Scene duration must be between 1 and ${MAX_TIMELINE_FRAMES} frames`);
   }
   if (scene.audioClips?.some(clip => clip.end > duration)) throw new Error('Shorten the audio clips before reducing the timeline duration');
   for (const event of scene.events ?? []) {
@@ -75,6 +76,7 @@ export function resizeScene(scene, duration, project) {
     if (symbol.initAt?.scene === scene.id) symbol.initAt.frame = Math.min(symbol.initAt.frame, duration);
   }
   scene.durationFrames = duration;
+  for (const record of scene.avm2 ?? []) record.frame = Math.min(record.frame, duration);
   scene.startFrame = Math.min(scene.startFrame ?? 1, duration);
 }
 
@@ -82,7 +84,7 @@ export function resizeScene(scene, duration, project) {
 // Navigation targets follow the same content; a deleted destination uses its successor.
 export function editSceneFrame(scene, frame, insert, project) {
   const duration = scene.durationFrames + (insert ? 1 : -1);
-  if (duration < 1 || duration > 600) throw new Error('Scenes must have between 1 and 600 frames');
+  if (duration < 1 || duration > MAX_TIMELINE_FRAMES) throw new Error(`Scenes must have between 1 and ${MAX_TIMELINE_FRAMES} frames`);
   const shift = position => {
     if (position > frame) return position + (insert ? 1 : -1);
     return Math.min(position, duration);
@@ -126,6 +128,7 @@ export function editSceneFrame(scene, frame, insert, project) {
     if (action?.type === 'gotoFrame' && Number.isInteger(action.target)) action.target = shift(action.target);
   }
   scene.durationFrames = duration;
+  for (const record of scene.avm2 ?? []) record.frame = shift(record.frame);
   if (scene.events) {
     scene.events = scene.events.filter(event => insert || event.frame !== frame);
     for (const event of scene.events) {

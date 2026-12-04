@@ -68,14 +68,15 @@ function writeFillStyle(w, fill, report, shapeVersion, hasBitmap) {
 }
 
 /** Line style record: LINESTYLE (DefineShape3) or LINESTYLE2 (DefineShape4). */
-function writeLineStyle(w, stroke, shapeVersion, report) {
+function writeLineStyle(w, stroke, shapeVersion, report, hasBitmap) {
   const width = Math.max(0, Math.min(65535, twips(stroke.width ?? 1)));
   if (shapeVersion < 4) {
+    if (stroke.fill) report?.('Filled strokes (need SWF 8, first color used)');
     if ((stroke.cap && stroke.cap !== 'round') || (stroke.join && stroke.join !== 'round')) {
       report?.('Line caps and joins other than round (need SWF 8)');
     }
     w.writeUI16(width);
-    w.writeRGBA(parseColor(stroke.color, stroke.alpha ?? 1));
+    w.writeRGBA(parseColor(stroke.fill?.stops?.[0]?.color ?? stroke.fill?.color ?? stroke.color, stroke.alpha ?? 1));
     return;
   }
   const cap = typeof stroke.startCap === 'number' ? stroke.startCap : CAPS[stroke.cap] ?? 0;
@@ -84,7 +85,7 @@ function writeLineStyle(w, stroke, shapeVersion, report) {
   w.writeUI16(width);
   w.writeUB(cap, 2);
   w.writeUB(join, 2);
-  w.writeUB(0, 1); // HasFillFlag: strokes are solid colors.
+  w.writeUB(stroke.fill ? 1 : 0, 1);
   w.writeUB(stroke.noHScale ? 1 : 0, 1);
   w.writeUB(stroke.noVScale ? 1 : 0, 1);
   w.writeUB(stroke.pixelHinting ? 1 : 0, 1);
@@ -92,7 +93,8 @@ function writeLineStyle(w, stroke, shapeVersion, report) {
   w.writeUB(stroke.noClose ? 1 : 0, 1);
   w.writeUB(endCap, 2);
   if (join === 2) w.writeFixed8(stroke.miterLimit ?? 3);
-  w.writeRGBA(parseColor(stroke.color, stroke.alpha ?? 1));
+  if (stroke.fill) writeFillStyle(w, stroke.fill, report, shapeVersion, hasBitmap);
+  else w.writeRGBA(parseColor(stroke.color, stroke.alpha ?? 1));
 }
 
 function writeStraightEdge(w, dx, dy) {
@@ -183,6 +185,16 @@ export function encodeShape(characterId, draws, { shapeVersion = 4, report = nul
     const path = draw.path ?? [];
     if (!path.length) continue;
     const isStroke = !!draw.stroke;
+    // A style remains selected across StateNewStyles. Clear the previous selection
+    // while its index widths are still active, especially when switching fill to line.
+    if (fillBits || lineBits) {
+      w.writeUB(0, 2); // Non-edge record without StateNewStyles.
+      w.writeUB(lineBits ? 1 : 0, 1);
+      w.writeUB(fillBits ? 1 : 0, 1);
+      w.writeUB(0, 2); // FillStyle0 and MoveTo.
+      w.writeUB(0, fillBits);
+      w.writeUB(0, lineBits);
+    }
     // StyleChangeRecord with only StateNewStyles: the new arrays, then their index widths.
     w.writeUB(0, 1);
     w.writeUB(1, 1); // StateNewStyles
@@ -190,7 +202,7 @@ export function encodeShape(characterId, draws, { shapeVersion = 4, report = nul
     w.writeUI8(isStroke ? 0 : 1);
     if (!isStroke) writeFillStyle(w, draw.fill, report, shapeVersion, hasBitmap);
     w.writeUI8(isStroke ? 1 : 0);
-    if (isStroke) writeLineStyle(w, draw.stroke, shapeVersion, report);
+    if (isStroke) writeLineStyle(w, draw.stroke, shapeVersion, report, hasBitmap);
     fillBits = isStroke ? 0 : 1;
     lineBits = isStroke ? 1 : 0;
     w.writeUB(fillBits, 4);

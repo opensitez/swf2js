@@ -1,16 +1,17 @@
 #!/usr/bin/env node
 // Serves Swoof Studio over node:http: static editor files and the /api routes for
 // project storage, media uploads, and SWF import.
+import { externalResourcesMode } from '../swf2js/emitter/external-resources.js';
 import { exportProjectSwf } from './server/swf-export.js';
 import { createServer } from 'node:http';
 import { createReadStream } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { HttpError, readBuffer, sendError } from './server/http.js';
+import { HttpError, readJson, sendError, sendJson } from './server/http.js';
 import { createProjectStore } from './server/projects.js';
 import { createApiRoutes } from './server/routes.js';
-import { createPreviewStore } from './server/project-preview.js';
+import { createPreviewStore, exportProjectHtml } from './server/project-preview.js';
 import { checkActionScript } from '../swf2js/compiler/index.js';
 import { decompileAvm1, DecompileError } from '../swf2js/decompiler/avm1-decompiler.js';
 
@@ -48,7 +49,7 @@ function send(res, status, body = '', headers = {}) {
   res.end(body);
 }
 
-async function serveStatic(root, pathname, req, res) {
+async function serveStatic(root, pathname, req, res, extraHeaders = {}) {
   let relative;
   try {
     relative = decodeURIComponent(pathname).replace(/^\/+/, '');
@@ -73,7 +74,7 @@ async function serveStatic(root, pathname, req, res) {
     return res.end();
   }
   const type = TYPES[path.extname(file).toLowerCase()] || 'application/octet-stream';
-  const headers = { 'Content-Type': type, 'Content-Length': info.size, 'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff' };
+  const headers = { ...extraHeaders, 'Content-Type': type, 'Content-Length': info.size, 'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff' };
   let status = 200, range;
   if (type.startsWith('audio/')) {
     // Media elements probe and seek with single byte-range requests.
@@ -146,50 +147,41 @@ export function createStudioServer({ root = studioRoot, swooflibDir = swooflibRo
     store = createProjectStore(resolved, limits);
   }
   const previews = createPreviewStore(projectsDir ?? base);
+  async function readMovieRequest(req) {
+    const body = await readJson(req, limits.jsonLimit);
+    const projectId = typeof body?.projectId === 'string' ? body.projectId : null;
+    const readStoredAsset = store && projectId ? async hash => {
+      const asset = await store.assetFile(projectId, hash).catch(() => null);
+      return asset ? readFile(asset.file) : null;
+    } : null;
+    const name = typeof body?.name === 'string' && body.name.trim() ? body.name.trim() : 'movie';
+    let externalResources;
+    try { externalResources = externalResourcesMode(body?.externalResources); }
+    catch (error) { throw new HttpError(400, 'bad_request', error.message); }
+    return { project: body?.project, readStoredAsset, name, externalResources, projectId };
+  }
   // POST /api/preview builds the posted project (with `projectId` for stored media) on the
   // swf2js runtime; GET /api/preview/<token>/ serves the result.
   const previewRoutes = {
     'POST /api/preview': async (req, res) => {
-      let body;
-      try {
-        body = JSON.parse((await readBuffer(req, 256 * 1024 * 1024)).toString('utf8'));
-      } catch {
-        throw new HttpError(400, 'bad_request', 'Send the project as JSON');
-      }
-      const projectId = typeof body?.projectId === 'string' ? body.projectId : null;
-      const readStoredAsset = store && projectId ? async hash => {
-        const asset = await store.assetFile(projectId, hash).catch(() => null);
-        return asset ? readFile(asset.file) : null;
-      } : null;
-      const { token, notes } = await previews.create(body?.project, readStoredAsset);
-      res.writeHead(201, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ url: `/api/preview/${token}/`, notes }));
+      const { project, readStoredAsset, externalResources } = await readMovieRequest(req);
+      const { token, notes } = await previews.create(project, readStoredAsset, externalResources);
+      return sendJson(res, 201, { url: `/api/preview/${token}/`, notes });
     },
     // POST /api/script/check checks ActionScript while it is edited:
     // `{ code, swfVersion }` → `{ error: null | { message, line, column } }`.
     'POST /api/script/check': async (req, res) => {
-      let body;
-      try {
-        body = JSON.parse((await readBuffer(req, 4 * 1024 * 1024)).toString('utf8'));
-      } catch {
-        throw new HttpError(400, 'bad_request', 'Send the script as JSON');
-      }
+      const body = await readJson(req, 4 * 1024 * 1024);
       if (typeof body?.code !== 'string') throw new HttpError(400, 'bad_request', 'code must be text');
       const swfVersion = Number.isInteger(body.swfVersion) ? body.swfVersion : 8;
       const scenes = Array.isArray(body.scenes) ? Object.fromEntries(body.scenes.map((name, index) => [String(name), index])) : null;
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: checkActionScript(body.code, { swfVersion, scenes }) }));
+      return sendJson(res, 200, { error: checkActionScript(body.code, { swfVersion, scenes }) });
     },
     // POST /api/script/decompile shows an imported script as ActionScript:
     // `{ bytecode (base64), swfVersion }` → `{ code }`, or `{ code: null, reason }` for bytecode
     // that has no ActionScript form (it is then shown read-only).
     'POST /api/script/decompile': async (req, res) => {
-      let body;
-      try {
-        body = JSON.parse((await readBuffer(req, 16 * 1024 * 1024)).toString('utf8'));
-      } catch {
-        throw new HttpError(400, 'bad_request', 'Send the script as JSON');
-      }
+      const body = await readJson(req, 16 * 1024 * 1024);
       if (typeof body?.bytecode !== 'string') throw new HttpError(400, 'bad_request', 'bytecode must be base64');
       const swfVersion = Number.isInteger(body.swfVersion) ? body.swfVersion : 8;
       let result;
@@ -199,33 +191,38 @@ export function createStudioServer({ root = studioRoot, swooflibDir = swooflibRo
         if (!(error instanceof DecompileError)) throw error;
         result = { code: null, reason: error.reason ?? error.message };
       }
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify(result));
+      return sendJson(res, 200, result);
+    },
+    'POST /api/export/html': async (req, res) => {
+      const { project, readStoredAsset, name, externalResources, projectId } = await readMovieRequest(req);
+      const { bytes, notes } = await exportProjectHtml(project, { readStoredAsset, name, externalResources, projectId });
+      const filename = Buffer.from(name.slice(0, 128)).toString().replace(/[\\/:*?"<>|\x00-\x1f\x7f]+/g, '-') + '.html';
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8', 'Content-Length': bytes.length,
+        'Content-Disposition': "attachment; filename*=UTF-8''" + encodeURIComponent(filename).replace(/'/g, '%27'),
+        'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
+        'X-Swoof-Notes': encodeURIComponent(JSON.stringify(notes)),
+      });
+      res.end(bytes);
     },
     // POST /api/export/swf exports the posted project (unsaved edits included) as a SWF file:
     // `{ name, swf (base64), version, report }`.
     'POST /api/export/swf': async (req, res) => {
-      let body;
-      try {
-        body = JSON.parse((await readBuffer(req, 256 * 1024 * 1024)).toString('utf8'));
-      } catch {
-        throw new HttpError(400, 'bad_request', 'Send the project as JSON');
-      }
-      const projectId = typeof body?.projectId === 'string' ? body.projectId : null;
-      const readStoredAsset = store && projectId ? async hash => {
-        const asset = await store.assetFile(projectId, hash).catch(() => null);
-        return asset ? readFile(asset.file) : null;
-      } : null;
-      const name = typeof body?.name === 'string' && body.name.trim() ? body.name.trim() : 'movie';
-      const { bytes, version, report } = await exportProjectSwf(body?.project, { readStoredAsset, name });
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ name: `${name.replace(/[\\/:*?"<>|]+/g, '-')}.swf`, version, swf: Buffer.from(bytes).toString('base64'), report }));
+      const { project, readStoredAsset, name } = await readMovieRequest(req);
+      const { bytes, version, report } = await exportProjectSwf(project, { readStoredAsset, name });
+      return sendJson(res, 200, { name: `${name.replace(/[\\/:*?"<>|]+/g, '-')}.swf`, version, swf: Buffer.from(bytes).toString('base64'), report });
     },
   };
   const compiled = compileRoutes({ ...(store ? createApiRoutes(store, limits) : {}), ...previewRoutes, ...routes });
   const server = createServer(async (req, res) => {
     try {
       const url = new URL(req.url, 'http://localhost');
+      // Opaque sandboxed movies can read packaged files. Editor API writes belong to the editor origin.
+      if (url.pathname.startsWith('/api/') && !['GET', 'HEAD'].includes(req.method) && req.headers.origin) {
+        let originHost;
+        try { originHost = new URL(req.headers.origin).host; } catch {}
+        if (originHost !== req.headers.host) throw new HttpError(403, 'forbidden', 'Studio requires a same-origin request');
+      }
       const found = matchRoute(compiled, req.method, url.pathname);
       if (found?.route) return await found.route.handler(req, res, url, found.params);
       const preview = /^\/api\/preview\/([0-9a-f]+)(\/.*)?$/.exec(url.pathname);
@@ -236,15 +233,25 @@ export function createStudioServer({ root = studioRoot, swooflibDir = swooflibRo
           res.writeHead(301, { Location: `${url.pathname}/` });
           return res.end();
         }
-        return await serveStatic(folder, preview[2], req, res);
+        return await serveStatic(folder, preview[2], req, res, {
+          'Access-Control-Allow-Origin': 'null',
+          'Content-Security-Policy': 'sandbox allow-scripts allow-forms allow-popups',
+        });
       }
       if (found?.error === 405) return sendError(res, new HttpError(405, 'method_not_allowed', 'Method not allowed'));
       if (url.pathname.startsWith('/api/')) {
-        res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
-        return res.end(JSON.stringify({ error: { code: 'not_found', message: 'Unknown API route' } }));
+        return sendJson(res, 404, { error: { code: 'not_found', message: 'Unknown API route' } });
       }
       if (req.method !== 'GET' && req.method !== 'HEAD') {
         return send(res, 405, 'Method not allowed', { Allow: 'GET, HEAD' });
+      }
+      if (url.pathname === '/vendor/clipper.js') {
+        const file = fileURLToPath(import.meta.resolve('clipper-lib'));
+        return await serveStatic(path.dirname(file), path.basename(file), req, res);
+      }
+      if (url.pathname === '/swf2js/compiler/as2-parser.js') {
+        const parser = fileURLToPath(new URL('../swf2js/compiler/as2-parser.js', import.meta.url));
+        return await serveStatic(path.dirname(parser), path.basename(parser), req, res);
       }
       if (url.pathname.startsWith('/swooflib/')) {
         return await serveStatic(swooflib, url.pathname.slice('/swooflib'.length), req, res);

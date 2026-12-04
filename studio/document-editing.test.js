@@ -21,7 +21,7 @@ test('invalid numeric inspector edits preserve the base pose and all exposures',
   const element = doc.scenes[0].elements[0];
   for (const [property, value] of [['x', NaN], ['x', -100001], ['y', 100001], ['width', 0], ['height', Infinity],
     ['scaleX', 0], ['scaleY', 101], ['rotation', -36001], ['skew', 86], ['opacity', -0.1], ['opacity', 1.1],
-    ['strokeWidth', 33], ['fontSize', 5]]) {
+    ['strokeWidth', 3276.8], ['fontSize', 5]]) {
     rejectsUnchanged(doc, () => setNumericPoseAtFrame(element, 5, property, value, stage), /must be/);
   }
   const original = element.x;
@@ -41,17 +41,17 @@ test('timing and stage edits reject invalid numbers and protect dependent frames
   const [first, second] = doc.scenes;
   const [symbol] = doc.symbols;
   for (const value of [NaN, 0, 10.5, 11]) rejectsUnchanged(doc, () => setStartFrame(first, value), /Start frame/);
-  for (const value of [NaN, 0, 9.5, 601, 8]) rejectsUnchanged(doc, () => resizeScene(second, value, doc), /duration|keyframe/);
-  for (const [field, value] of [['width', 159], ['height', 1601], ['frameRate', 0], ['frameRate', 4.5]]) {
+  for (const value of [NaN, 0, 9.5, 65536, 8]) rejectsUnchanged(doc, () => resizeScene(second, value, doc), /duration|keyframe/);
+  for (const [field, value] of [['width', 159], ['height', 1601], ['frameRate', 0], ['frameRate', 256]]) {
     rejectsUnchanged(doc, () => setStageNumber(doc, first, field, value), /range|between|integer/);
   }
   setStageNumber(doc, first, 'width', 750);
   setStageNumber(doc, symbol, 'width', 160);
-  setStageNumber(doc, symbol, 'frameRate', 60);
+  setStageNumber(doc, symbol, 'frameRate', 80.125);
   setStartFrame(first, 10);
   resizeScene(first, 7, doc);
   assert.equal(first.startFrame, 7);
-  assert.deepEqual([doc.stage.width, symbol.width, doc.stage.frameRate], [750, 160, 60]);
+  assert.deepEqual([doc.stage.width, symbol.width, doc.stage.frameRate], [750, 160, 80.125]);
   assert.deepEqual(parseProjectJson(serializeProject(doc)), doc);
 });
 

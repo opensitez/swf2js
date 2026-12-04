@@ -11,11 +11,15 @@ import { createProjectsUi } from './projects-dialog.js';
 import { createPreviewAudio } from './preview-audio.js';
 import { decodeAsset } from './media-assets.js';
 import { createEventEditor } from './event-editor.js';
-import { createScriptEditor } from './script-editor.js';
+import { applyScriptDrafts, createScriptEditor, editAttachedScript } from './script-editor.js';
+import { scriptReferenceWarnings } from './script-references.js';
+import { editorFieldFont, fieldText, isEditableText, materializeHtmlText, syncEmbeddedFonts } from './text-fields.js';
+import { createHandlerEditor } from './handler-editor.js';
 import { createEventDispatcher, objectAction } from './frame-events.js';
 import { maskCandidates } from './masks.js';
 import { createAppearanceInspector } from './appearance-inspector.js';
-import { readAppearance } from './vector-style.js';
+import { paintHints, anchor, isVector, eraseArtwork, fillEnclosedArea, gradientDrag, paintStroke } from './paint-tools.js';
+import { hasVectorFill, readAppearance, shapePropertyValue } from './vector-style.js';
 import { groupMembers, groupElements, ungroupElements, reorderElements, groupTransformSources, transformMembers } from './groups.js';
 import { createSymbolLibrary } from './symbol-library.js';
 import { scopedId } from './symbols.js';
@@ -34,6 +38,7 @@ import { createComponentInspector } from './component-inspector.js';
 import { startTrack, editTrack, keyLayer, resizeScene, editSceneFrame } from './frame-editing.js';
 import { advancePlayhead } from './playback.js';
 import {
+  projectDocument,
   serializeProject,
   parseProjectJson,
   nextIdSequenceForProject,
@@ -66,6 +71,12 @@ for (const kind of CONTROL_KINDS) {
   button.textContent = controlDefinitions[kind].label;
   controlMenu.append(button);
 }
+const paintOptions = document.querySelector('#paint-options');
+const paintColor = document.querySelector('#paint-color');
+const paintSize = document.querySelector('#paint-size');
+let sampledGradient = null;
+paintColor.addEventListener('input', () => { sampledGradient = null; });
+
 const history = createHistory();
 const DEFAULT_DURATION = 120;
 const project = {
@@ -308,6 +319,10 @@ const renderSymbolLibrary = createSymbolLibrary({
     elements.sceneName.select();
   },
   edit: enterSymbol,
+  scripts(id) {
+    const symbol = project.symbols.find(item => item.id === id);
+    if (symbol) openHandlers(symbol, symbol.button ? 'button' : 'symbol');
+  },
   place(id) {
     const symbol = project.symbols.find(item => item.id === id);
     if (!symbol) return;
@@ -341,12 +356,15 @@ function formatNumber(value) {
 }
 
 function updatePoseProperty(element, property, value) {
+  if (property === 'text') materializeHtmlText(element);
   setPoseAtFrame(element, playhead, property, value);
 }
 
 function showStatus(message, isError = false) {
   window.clearTimeout(statusTimeout);
+  document.querySelector('#preview-error-script').hidden = true;
   elements.status.textContent = message;
+  elements.status.title = message;
   const status = document.getElementById('status-announcement');
   const alert = document.getElementById('error-announcement');
   (isError ? status : alert).replaceChildren();
@@ -358,11 +376,38 @@ function showStatus(message, isError = false) {
   }, 2200);
 }
 
-const openEventEditor = createEventEditor({ project, commit: () => renderAll(), editScript: createScriptEditor({ project }), makeId });
+const scriptEditorContext = { project, commit: () => renderAll(), editScript: createScriptEditor({ project }), makeId };
+const openEventEditor = createEventEditor(scriptEditorContext);
+const openHandlers = createHandlerEditor(scriptEditorContext);
+
+function movieBuildError(response, body) {
+  const error = new Error(body.error?.message ?? body.message ?? `The server answered ${response.status}`);
+  if (body.error?.code === 'script_error') error.diagnostic = body.error;
+  return error;
+}
+
+function showScriptErrorLink(selector, diagnostic) {
+  const index = project.scripts?.findIndex(script => script.id === diagnostic?.script);
+  if (index == null || index < 0) return;
+  const script = project.scripts[index];
+  const button = document.querySelector(selector);
+  button.hidden = false;
+  button.onclick = async () => {
+    if (project.scripts?.[index] !== script) { button.hidden = true; return; }
+    if (elements.projectIoDialog.open) elements.projectIoDialog.close();
+    const edit = await scriptEditorContext.editScript(script, script.name || script.id, diagnostic);
+    if (edit && project.scripts[index] === script) {
+      project.scripts[index] = { ...script, code: edit.code };
+      renderAll();
+      showStatus('Script updated');
+      button.hidden = true;
+    }
+  };
+}
 
 const previewAudio = createPreviewAudio(message => showStatus(message, true));
 const projectSession = createProjectSession({
-  getDocument: () => JSON.parse(serializeProject(project)),
+  getDocument: () => JSON.parse(serializeProject(project, 0)),
   liveAssets: () => project.assets,
   report: showStatus,
   onState({ name, dirty, saving, served, journalFailed }) {
@@ -376,7 +421,7 @@ const projectSession = createProjectSession({
   },
 });
 const mediaLibrary = createMediaLibrary({ project, makeId, report: showStatus, commit: () => renderAll(),
-  upload: file => projectSession.upload(file),
+  upload: (file, onProgress) => projectSession.upload(file, onProgress),
   dropTargets: [
     { element: document.getElementById('library-panel') },
     { element: document.getElementById('stage'), onDrop(assets, event) {
@@ -509,7 +554,8 @@ let swfPlayer = null;
 let previewRequest = 0;
 let previewKeepAlive;
 function usesSwfPlayer() {
-  return hasScripts(project);
+  return hasScripts(project) || [...project.scenes, ...(project.symbols ?? [])].some(timeline =>
+    timeline.scalingGrid || timeline.trackAsMenu || timeline.buttonSounds || timeline.audioClips?.some(clip => clip.soundInfo));
 }
 async function showSwfPlayer() {
   const request = ++previewRequest;
@@ -522,10 +568,11 @@ async function showSwfPlayer() {
   try {
     const response = await fetch('/api/preview', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ project: JSON.parse(serializeProject(project)), projectId: projectSession.served ? projectSession.id : null }),
+      body: JSON.stringify({ project: projectDocument(project), projectId: projectSession.served ? projectSession.id : null,
+        externalResources: document.querySelector('#preview-network').value }),
     });
     const body = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(body.error?.message ?? body.message ?? `The server answered ${response.status}`);
+    if (!response.ok) throw movieBuildError(response, body);
     url = body.url;
     notes = Array.isArray(body.notes) ? body.notes.filter(note => typeof note === 'string') : [];
   } catch (error) {
@@ -534,6 +581,7 @@ async function showSwfPlayer() {
     clearPreviewState();
     renderAll();
     showStatus(`Preview could not be built: ${error.message}`, true);
+    showScriptErrorLink('#preview-error-script', error.diagnostic);
     return false;
   }
   if (request !== previewRequest || !previewMode) {
@@ -841,7 +889,7 @@ function updateTextEditorPosition() {
   input.style.width = `${(pose.width / workingStage().width) * canvasRect.width}px`;
   input.style.height = `${(pose.height / workingStage().height) * canvasRect.height}px`;
   input.style.transform = `translate(-50%, -50%) matrix(${a}, ${b}, ${c}, ${d}, 0, 0)`;
-  input.style.fontFamily = pose.fontFamily;
+  input.style.fontFamily = editorFieldFont(element, pose);
   input.style.fontSize = `${pose.fontSize * canvasRect.width / workingStage().width}px`;
   input.style.fontWeight = pose.bold ? '700' : '400';
   input.style.textAlign = pose.textAlign;
@@ -861,8 +909,8 @@ function openTextEditor(element) {
   selectedElementIds = [element.id];
   activeTool = 'select';
   editingTextElementId = element.id;
-  originalTextDuringEdit = { text: element.text, keyframes: structuredClone(element.keyframes) };
-  elements.textEditInput.value = poseAt(element, playhead).text;
+  originalTextDuringEdit = { text: element.text, keyframes: structuredClone(element.keyframes), field: structuredClone(element.field) };
+  elements.textEditInput.value = fieldText(element, poseAt(element, playhead));
   renderAll();
   updateTextEditorPosition();
   elements.textEditInput.focus();
@@ -903,21 +951,20 @@ function finishPendingPath(closed = false) {
   }
   pendingPath = null;
 
-  const extents = [];
-  for (const point of drawing.points) {
-    extents.push(point);
-    extents.push({ x: point.x + point.handleOut.x, y: point.y + point.handleOut.y });
-    extents.push({ x: point.x + point.handleIn.x, y: point.y + point.handleIn.y });
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const contour of [drawing.points, ...(drawing.subpaths ?? [])]) {
+    for (const point of contour) {
+      minX = Math.min(minX, point.x, point.x + point.handleIn.x, point.x + point.handleOut.x);
+      maxX = Math.max(maxX, point.x, point.x + point.handleIn.x, point.x + point.handleOut.x);
+      minY = Math.min(minY, point.y, point.y + point.handleIn.y, point.y + point.handleOut.y);
+      maxY = Math.max(maxY, point.y, point.y + point.handleIn.y, point.y + point.handleOut.y);
+    }
   }
-  const minX = Math.min(...extents.map(point => point.x));
-  const maxX = Math.max(...extents.map(point => point.x));
-  const minY = Math.min(...extents.map(point => point.y));
-  const maxY = Math.max(...extents.map(point => point.y));
   const centerX = (minX + maxX) / 2;
   const centerY = (minY + maxY) / 2;
   const element = {
     id: makeId('element'),
-    name: `${drawing.kind === 'polygon' ? 'Polygon' : 'Path'} ${(scene?.elements.length ?? 0) + 1}`,
+    name: `${({ polygon: 'Polygon', brush: 'Brush', pencil: 'Pencil', bucket: 'Fill' })[drawing.kind] ?? 'Path'} ${(scene?.elements.length ?? 0) + 1}`,
     type: 'path',
     layerId: layer.id,
     points: drawing.points.map(point => ({
@@ -948,9 +995,17 @@ function finishPendingPath(closed = false) {
     buttonAction: null,
     keyframes: [],
   };
+  if (['brush', 'pencil', 'bucket'].includes(drawing.kind)) {
+    element.stroke = drawing.color;
+    element.fill = drawing.color;
+    element.strokeWidth = drawing.kind === 'pencil' ? drawing.size : 0;
+    if (drawing.gradient) element.gradient = structuredClone(drawing.gradient);
+    if (drawing.subpaths?.length) element.subpaths = drawing.subpaths.map(ring => ring.map(point =>
+      ({ ...point, x: point.x - centerX, y: point.y - centerY })));
+  }
   startTrack(element, playhead);
   scene.elements.push(element);
-  activeTool = 'select';
+  if (!['brush', 'pencil', 'bucket'].includes(drawing.kind)) activeTool = 'select';
   selectedElementIds = [element.id];
   renderAll();
   showStatus(`${element.name} created`);
@@ -975,7 +1030,13 @@ function removeSelectedElement() {
   removeObjects(scene, selectedElementIds);
   selectedElementIds = [];
   renderAll();
-  showStatus(members.length === 1 ? 'Element deleted' : `${members.length} elements deleted`);
+  reportObjectEdit(members.length === 1 ? 'Element deleted' : `${members.length} elements deleted`, members);
+}
+
+function reportObjectEdit(message, previousObjects) {
+  const references = scriptReferenceWarnings(project, previousObjects);
+  showStatus([message, ...references].join('. '), references.length > 0);
+  if (references.length) window.clearTimeout(statusTimeout);
 }
 
 function selectScene(sceneId) {
@@ -1029,7 +1090,7 @@ function deleteScene() {
   editingLayerId = null;
   selectedElementIds = [];
   stopPlayback(true);
-  showStatus(`${removed.name} deleted`);
+  reportObjectEdit(`${removed.name} deleted`, removed.elements);
 }
 
 function renderSceneList() {
@@ -1087,9 +1148,9 @@ const collapsedLayers = new WeakSet();
 // author expands, or one holding the selection, shows its lanes.
 const LARGE_SCENE = 200;
 const expandedLayers = new WeakSet();
-function isLayerCollapsed(scene, layer) {
+function isLayerCollapsed(scene, layer, largeTimeline) {
   if (collapsedLayers.has(layer)) return true;
-  if (scene.elements.length <= LARGE_SCENE || expandedLayers.has(layer)) return false;
+  if (!largeTimeline || expandedLayers.has(layer)) return false;
   return !selectedElementIds.some(id => scene.elements.find(element => element.id === id)?.layerId === layer.id);
 }
 
@@ -1108,6 +1169,7 @@ function renderLayerList() {
   selectedLayerId = currentLayer?.id ?? null;
   const lockedUi = isInteractivePreview();
   const layersTopDown = [...orderedSceneLayers(scene)].reverse();
+  const largeTimeline = scene.elements.length > LARGE_SCENE || scene.elements.some(element => element.keyframes.length > LARGE_SCENE);
 
   layersTopDown.forEach((layer, topIndex) => {
     const row = document.createElement('div');
@@ -1127,7 +1189,7 @@ function renderLayerList() {
     fold.type = 'button';
     fold.setAttribute('aria-controls', tracks.id);
     function updateFold() {
-      tracks.hidden = isLayerCollapsed(scene, layer);
+      tracks.hidden = isLayerCollapsed(scene, layer, largeTimeline);
       fold.setAttribute('aria-expanded', String(!tracks.hidden));
       fold.title = (tracks.hidden ? 'Expand ' : 'Collapse ') + layer.name;
       fold.setAttribute('aria-label', fold.title);
@@ -1373,9 +1435,9 @@ function arrangeObjects(operation) {
 
 function renderButtonInspector(element, scene, locked) {
   const action = element.buttonAction;
-  elements.inputText.checked = Boolean(element.inputText);
+  elements.inputText.checked = isEditableText(element);
   elements.inputText.disabled = locked || Boolean(action);
-  elements.elementIsButton.disabled = locked || Boolean(element.inputText);
+  elements.elementIsButton.disabled = locked || isEditableText(element);
   elements.elementIsButton.checked = Boolean(action);
   elements.buttonActionFields.hidden = !action;
   if (!action) {
@@ -1389,6 +1451,9 @@ function renderButtonInspector(element, scene, locked) {
   elements.buttonSwipe.closest('label').hidden = action.trigger !== 'swipe';
   elements.buttonSwipe.value = action.direction ?? 'left';
   elements.buttonActionType.value = action.type;
+  const scriptButton = document.querySelector('#button-edit-script');
+  scriptButton.hidden = action.type !== 'script';
+  scriptButton.disabled = locked;
   elements.buttonTargetSceneWrap.hidden = action.type !== 'gotoScene';
   elements.buttonTargetFrameWrap.hidden = action.type !== 'gotoFrame';
   const editsInput = action.type === 'editInput';
@@ -1416,7 +1481,7 @@ function renderButtonInspector(element, scene, locked) {
   }
 
   if (action.type === 'gotoFrame') {
-    elements.buttonTargetFrame.max = String(scene?.durationFrames ?? 600);
+    elements.buttonTargetFrame.max = String(scene.durationFrames);
     elements.buttonTargetFrame.value = action.target == null ? '' : String(action.target);
   }
 
@@ -1528,7 +1593,7 @@ function renderInspector() {
   });
   elements.elementLayer.value = element.layerId;
   const candidates = maskCandidates(scene, element);
-  elements.maskSource.replaceChildren(new Option(candidates.length ? 'None' : 'Add a closed shape first', ''),
+  elements.maskSource.replaceChildren(new Option(candidates.length ? 'None' : 'Add a closed shape or symbol first', ''),
     ...candidates.map(source => new Option(`${source.name} · ${findElementLayer(scene, source).name}`, source.id)));
   elements.maskSource.value = element.maskId ?? '';
   const masked = scene.elements.filter(item => item.maskId === element.id);
@@ -1542,11 +1607,18 @@ function renderInspector() {
       input.value = typeof value === 'number' ? formatNumber(value) : String(value);
     }
   }
+  for (const input of elements.elementForm.querySelectorAll('[data-shape-property]')) {
+    const name = input.dataset.shapeProperty;
+    const corner = name === 'cornerRadius';
+    input.parentElement.hidden = element.type !== (corner ? 'roundedRectangle' : 'star');
+    if (!input.parentElement.hidden) input.value = formatNumber(shapePropertyValue(name, pose));
+  }
   const boldInput = elements.elementForm.querySelector('[data-property="bold"]');
   boldInput.checked = Boolean(pose.bold);
   const isText = element.type === 'text';
   elements.instanceSettings.hidden = element.type !== 'symbol';
   if (element.type === 'symbol') {
+    document.querySelector('#instance-scripts').disabled = formLocked;
     const definition = project.symbols.find(item => item.id === element.symbolId);
     elements.instanceMode.value = element.symbolMode ?? '';
     elements.instanceFirst.value = element.firstFrame ?? '';
@@ -1574,7 +1646,19 @@ function renderInspector() {
   if (!elements.vectorStyleFields.hidden) renderAppearance(element, pose);
   elements.textStyleFields.hidden = element.type === 'symbol' || !isText && !element.buttonAction && !pose.text;
   elements.inputText.closest('label').hidden = !isText;
-  elements.textContentLabel.textContent = isText ? 'Text' : 'Label';
+  const settings = document.querySelector('#text-field-settings');
+  settings.hidden = !isText;
+  if (isText) {
+    const field = element.field ?? {};
+    for (const input of settings.querySelectorAll('[data-text-field]')) {
+      const name = input.dataset.textField;
+      if (input.type === 'checkbox') {
+        input.checked = field[name] ?? (name === 'selectable' ? isEditableText(element) : ['multiline', 'wordWrap'].includes(name));
+      } else input.value = field[name] ?? (name === 'maxLength' ? 0 : '');
+    }
+    elements.elementForm.querySelector('[data-property="text"]').value = fieldText(element, pose);
+  }
+  elements.textContentLabel.textContent = isText ? (element.field?.html ? 'HTML source' : 'Text') : 'Label';
   const keyframes = [...element.keyframes].sort((a, b) => a.frame - b.frame);
   const tweenKeyframe = [...keyframes].reverse().find(keyframe => keyframe.frame <= playhead);
   const nextKeyframe = keyframes.find(key => key.frame > playhead);
@@ -1644,6 +1728,9 @@ function renderControls() {
   const currentEl = selectedElement();
   const currentLocked = currentEl ? isElementLocked(activeScene(), currentEl) : false;
   elements.editText.disabled = locked || currentLocked || currentEl?.type !== 'text' || !visibleAt(currentEl, playhead) || !!editingTextElementId;
+  paintOptions.hidden = locked || !['pencil', 'brush', 'eraser', 'bucket', 'ink'].includes(activeTool);
+  paintColor.parentElement.hidden = activeTool === 'eraser';
+  paintSize.parentElement.hidden = activeTool === 'bucket';
   elements.canvas.dataset.tool = activeTool;
   for (const button of elements.toolButtons) {
     const active = button.dataset.tool === activeTool;
@@ -1654,6 +1741,7 @@ function renderControls() {
 }
 
 function showToolHint(tool) {
+  if (paintHints[tool]) return showStatus(paintHints[tool]);
   if (Object.hasOwn(controlDefinitions, tool)) {
     showStatus(`Click to place a ${controlDefinitions[tool].label.toLowerCase()}, or drag to set its size.`);
   } else if (tool === 'pen') {
@@ -1710,6 +1798,7 @@ function moveHistory(direction) {
 }
 
 function renderAll() {
+  syncEmbeddedFonts(project.scripts, renderCanvas);
   renderSceneList();
   document.querySelector('#timeline-kind').textContent = returnViews.length ? 'Symbol definition' : 'Active scene';
   document.querySelector('#artboard-title').textContent = returnViews.length ? 'Symbol artboard' : 'Stage';
@@ -1750,7 +1839,11 @@ function setPoseFromInput(input) {
       renderAll();
       return;
     }
-    element.name = name;
+    if (name !== element.name) {
+      const previous = { name: element.name };
+      element.name = name;
+      reportObjectEdit(`Renamed to ${name}`, [previous]);
+    }
   } else if (property === 'bold') {
     updatePoseProperty(element, 'bold', input.checked);
   } else if (['fill', 'stroke', 'text', 'fontFamily', 'textColor', 'textAlign'].includes(property)) {
@@ -2075,12 +2168,67 @@ elements.stageMat.addEventListener('pointerdown', event => {
       return;
     }
   }
-  if (!['select', 'scale', 'rotate'].includes(activeTool)) {
+  if (!['select', 'scale', 'rotate', 'eyedropper', 'bucket', 'ink', 'gradientTransform'].includes(activeTool)) {
     const layer = activeLayer();
     if (layer.locked || !layer.visible) {
       showStatus(`${layer.locked ? 'Unlock' : 'Show'} ${layer.name} before drawing on it`, true);
       return;
     }
+  }
+  if (Object.hasOwn(paintHints, activeTool)) {
+    const size = paintSize.valueAsNumber;
+    if (['pencil', 'brush', 'eraser', 'ink'].includes(activeTool) && (!paintSize.validity.valid || !Number.isFinite(size))) {
+      paintSize.reportValidity();
+      return;
+    }
+    if (['pencil', 'brush', 'eraser'].includes(activeTool)) {
+      dragState = { mode: 'paint', type: activeTool, pointerId: event.pointerId, points: [point], size, color: paintColor.value };
+    } else {
+      const target = elementAt(scene, point);
+      if (activeTool === 'eyedropper') {
+        const pose = target && poseAt(target, playhead);
+        if (isVector(target) && !target.bitmapFill) {
+          const stroke = event.shiftKey || !hasVectorFill(target);
+          paintColor.value = stroke ? pose.stroke : pose.fill;
+          sampledGradient = stroke ? null : structuredClone(pose.gradient ?? null);
+          if (stroke) paintSize.value = Math.max(1, pose.strokeWidth);
+          activeTool = stroke ? 'ink' : 'bucket';
+        } else {
+          const rgb = elements.canvas.getContext('2d').getImageData(Math.floor(point.x), Math.floor(point.y), 1, 1).data;
+          paintColor.value = '#' + Array.from(rgb.slice(0, 3), channel => channel.toString(16).padStart(2, '0')).join('');
+          sampledGradient = null;
+          activeTool = 'bucket';
+        }
+        renderAll();
+        return;
+      }
+      if (!target && activeTool === 'bucket') {
+        const layer = activeLayer();
+        if (!layer || layer.locked || !layer.visible) return showStatus('Choose an unlocked, visible layer.');
+        const [main, ...subpaths] = fillEnclosedArea(scene, layer, playhead, point);
+        if (!main) return showStatus('Click inside an area enclosed by strokes on the active layer.');
+        pendingPath = { kind: 'bucket', points: main, subpaths, color: paintColor.value, gradient: sampledGradient };
+        finishPendingPath(true);
+        return;
+      }
+      if (!isVector(target) || isElementLocked(scene, target)) return showStatus('Choose vector artwork on an unlocked layer.');
+      if (activeTool === 'ink') {
+        updatePoseProperty(target, 'stroke', paintColor.value);
+        updatePoseProperty(target, 'strokeWidth', size);
+      } else if (!hasVectorFill(target) || target.bitmapFill) {
+        return showStatus('Choose a closed shape with a solid or gradient fill.');
+      } else if (activeTool === 'bucket') {
+        updatePoseProperty(target, 'fill', paintColor.value);
+        updatePoseProperty(target, 'gradient', structuredClone(sampledGradient));
+      } else {
+        if (!poseAt(target, playhead).gradient) return showStatus('Choose a shape with a gradient fill.');
+        dragState = { mode: 'paint', type: activeTool, pointerId: event.pointerId, points: [point], target, translate: event.shiftKey };
+      }
+      selectObjects([target], false);
+    }
+    if (dragState) elements.canvas.setPointerCapture(event.pointerId);
+    renderAll();
+    return;
   }
   if (activeTool === 'pen' || activeTool === 'polygon') {
     if (!pendingPath) pendingPath = { kind: activeTool, points: [], pointerId: null, dragOrigin: null, cursor: point };
@@ -2194,6 +2342,15 @@ elements.stageMat.addEventListener('pointermove', event => {
     if (['select', 'scale', 'rotate'].includes(activeTool)) updateSelectionCursor(point);
     return;
   }
+  if (dragState.mode === 'paint') {
+    if (event.pointerId !== dragState.pointerId) return;
+    const last = dragState.points.at(-1);
+    if (Math.hypot(point.x - last.x, point.y - last.y) >= .5 * stageUnitsPerCssPixel(elements.canvas)) {
+      dragState.points.push(point);
+      renderCanvas();
+    }
+    return;
+  }
   if (dragState.mode === 'draw') {
     dragState.current = point;
     renderCanvas();
@@ -2272,6 +2429,7 @@ function endDrag(event, cancelled = false) {
     return;
   }
   if (!dragState) return;
+  if (dragState.mode === 'paint' && event.pointerId !== dragState.pointerId) return;
   const finishedDrag = dragState;
   dragState = null;
   if (cancelled && finishedDrag.mode === 'selection') {
@@ -2279,6 +2437,28 @@ function endDrag(event, cancelled = false) {
   }
   if (elements.canvas.hasPointerCapture(event.pointerId)) {
     elements.canvas.releasePointerCapture(event.pointerId);
+  }
+  if (finishedDrag.mode === 'paint' && !cancelled) {
+    const { type, points, size, color, target, translate } = finishedDrag;
+    const end = pointerToStage(event);
+    if (end.x !== points.at(-1).x || end.y !== points.at(-1).y) points.push(end);
+    if (type === 'gradientTransform') {
+      try {
+        const gradient = gradientDrag(target, poseAt(target, playhead), points[0], end, translate);
+        if (gradient) updatePoseProperty(target, 'gradient', gradient);
+      } catch (error) { showStatus(error.message, true); }
+    } else if (type === 'eraser') {
+      eraseArtwork(activeScene(), activeLayer(), playhead, points, size, updatePoseProperty);
+    } else {
+      const [main, ...subpaths] = type === 'brush' ? paintStroke(points, size) : [points.map(anchor)];
+      if (main?.length >= (type === 'brush' ? 3 : 2)) {
+        pendingPath = { kind: type, points: main, subpaths, size, color };
+        finishPendingPath(type === 'brush');
+        return;
+      }
+    }
+    renderAll();
+    return;
   }
   if (finishedDrag.mode === 'draw' && !cancelled) {
     commitDrawnObject(finishedDrag.type, finishedDrag.start, finishedDrag.current, event.shiftKey);
@@ -2328,44 +2508,85 @@ function closeProjectIoDialog() {
   elements.projectIoError.textContent = '';
 }
 
-// SWF export (studiospec/file-support.md §7): the server writes the project as Preview builds
-// it, unsaved edits included, and returns the file with its conversion report.
-async function downloadSwf() {
-  const button = document.querySelector('#download-swf');
+function downloadFile(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+async function downloadMovie(format) {
+  const button = document.querySelector(`#download-${format}`);
   if (button.disabled) return;
   button.disabled = true;
-  const stop = startBusy('Exporting SWF…');
+  const stop = startBusy(`Exporting ${format.toUpperCase()}…`);
+  const notice = document.querySelector('#project-io-notice');
+  notice.textContent = '';
+  elements.projectIoError.hidden = true;
+  document.querySelector('#export-error-script').hidden = true;
   try {
     const name = projectSession.name || 'movie';
-    const response = await fetch('/api/export/swf', {
+    const response = await fetch(`/api/export/${format}`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ project: JSON.parse(serializeProject(project)), projectId: projectSession.served ? projectSession.id : null, name }),
+      body: JSON.stringify({ project: projectDocument(project), projectId: projectSession.served ? projectSession.id : null, name,
+        externalResources: format === 'html' ? document.querySelector('#export-network').value : undefined }),
     });
-    const body = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(body.error?.message ?? body.message ?? `The server answered ${response.status}`);
-    const bytes = Uint8Array.from(atob(body.swf), char => char.charCodeAt(0));
-    const url = URL.createObjectURL(new Blob([bytes], { type: 'application/x-shockwave-flash' }));
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = body.name;
-    document.body.append(link);
-    link.click();
-    link.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 10000);
-    showStatus(`Exported ${body.name} (SWF ${body.version})`);
-    if (body.report?.entries?.length) {
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({}));
+      throw movieBuildError(response, body);
+    }
+    let blob, filename, version, report;
+    if (format === 'html') {
+      blob = await response.blob();
+      const encoded = response.headers.get('Content-Disposition')?.match(/filename\*=UTF-8''([^;]+)/i)?.[1];
+      filename = encoded ? decodeURIComponent(encoded) : 'movie.html';
+      const notes = JSON.parse(decodeURIComponent(response.headers.get('X-Swoof-Notes') ?? '[]'));
+      notice.textContent = notes.join('. ');
+    } else {
+      const body = await response.json();
+      const bytes = Uint8Array.from(atob(body.swf), char => char.charCodeAt(0));
+      blob = new Blob([bytes], { type: 'application/x-shockwave-flash' });
+      filename = body.name;
+      version = body.version;
+      report = body.report;
+    }
+    downloadFile(blob, filename);
+    showStatus(`Exported ${filename}${version ? ` (SWF ${version})` : ''}`);
+    if (report?.entries?.length) {
       elements.projectIoDialog.close();
-      projectsUi.showReport(body.report);
+      projectsUi.showReport(report);
     }
   } catch (error) {
-    elements.projectIoError.textContent = `Could not export the SWF: ${error.message}`;
+    elements.projectIoError.textContent = `Could not export ${format.toUpperCase()}: ${error.message}`;
     elements.projectIoError.hidden = false;
+    showScriptErrorLink('#export-error-script', error.diagnostic);
   } finally {
     stop();
     button.disabled = false;
   }
 }
-document.querySelector('#download-swf').addEventListener('click', downloadSwf);
+for (const format of ['swf', 'html']) {
+  document.querySelector(`#download-${format}`).addEventListener('click', () => downloadMovie(format));
+}
+
+let exportJsonRequest;
+let compactExportJson = false;
+
+function exportJsonText() {
+  if (elements.projectIoTextarea.value) return Promise.resolve(elements.projectIoTextarea.value);
+  const indent = compactExportJson ? 0 : 2;
+  return exportJsonRequest ??= projectSession.exportDocument().then(doc => JSON.stringify(doc, null, indent));
+}
+
+function showExportJsonError(error) {
+  exportJsonRequest = undefined;
+  elements.projectIoError.textContent = `Could not export project JSON: ${error.message}`;
+  elements.projectIoError.hidden = false;
+}
 
 function openProjectIoDialog(mode) {
   if (sceneTransition.active) leavePreview();
@@ -2376,6 +2597,7 @@ function openProjectIoDialog(mode) {
   if (pendingPath) cancelPendingPath();
   elements.projectIoError.hidden = true;
   elements.projectIoError.textContent = '';
+  document.querySelector('#export-error-script').hidden = true;
   document.querySelector('#project-io-notice').replaceChildren();
 
   const isExport = mode === 'export';
@@ -2386,46 +2608,78 @@ function openProjectIoDialog(mode) {
     ? 'Download your project or copy its JSON.'
     : isExamples ? 'Choose an editable project to open in Studio.' : 'Open a project file or paste its JSON.';
   elements.projectIoExamples.hidden = isExport;
-  elements.projectIoTextarea.hidden = isExamples;
+  // A game can contain hundreds of megabytes of formatted JSON. The HTML and
+  // SWF buttons need neither the text layout nor a second embedded media copy.
+  const mediaLength = isExport ? project.assets.reduce((total, asset) => total + (asset.data?.length ?? asset.bytes ?? 0), 0) : 0;
+  compactExportJson = isExport && projectSession.savedDocumentLength + mediaLength > 1024 * 1024;
+  exportJsonRequest = undefined;
+  elements.projectIoTextarea.hidden = isExamples || compactExportJson;
   elements.projectIoTextarea.readOnly = isExport;
   elements.projectIoTextarea.placeholder = isExport
     ? ''
     : '{"format":"swoof-studio","version":1,"stage":{...},"scenes":[...]}';
-  elements.projectIoTextarea.value = isExport ? serializeProject(project) : '';
-  if (isExport && project.assets.some(asset => asset.data === undefined)) {
-    elements.projectIoTextarea.value = '';
+  elements.projectIoTextarea.value = '';
+  if (isExport && !compactExportJson && project.assets.every(asset => asset.data !== undefined)) {
+    elements.projectIoTextarea.value = serializeProject(project);
+  } else if (isExport && !compactExportJson) {
     elements.projectIoTextarea.placeholder = 'Embedding media…';
     const version = mediaImportVersion;
-    projectSession.exportDocument().then(document => {
+    exportJsonText().then(json => {
       if (version !== mediaImportVersion || !elements.projectIoDialog.open) return;
-      elements.projectIoTextarea.value = JSON.stringify(document, null, 2);
+      elements.projectIoTextarea.value = json;
       elements.projectIoTextarea.select();
     }, error => {
-      elements.projectIoError.textContent = `Could not embed media: ${error.message}`;
-      elements.projectIoError.hidden = false;
+      if (version === mediaImportVersion && elements.projectIoDialog.open) showExportJsonError(error);
     });
   }
+  document.querySelector('#export-network-field').hidden = !isExport;
+  if (isExport) document.querySelector('#export-network').value = document.querySelector('#preview-network').value;
   elements.projectIoCopy.hidden = !isExport;
   document.querySelector('#download-swf').hidden = !isExport;
+  document.querySelector('#download-html').hidden = !isExport;
   elements.projectIoSubmit.hidden = isExport || isExamples;
   elements.projectIoCancel.hidden = isExport || isExamples;
   elements.projectIoDialog.showModal();
   if (isExamples) elements.projectIoExamples.querySelector('button')?.focus();
+  else if (compactExportJson) document.querySelector('#download-project').focus();
   else elements.projectIoTextarea.focus();
-  if (isExport) elements.projectIoTextarea.select();
+  if (isExport && !compactExportJson) elements.projectIoTextarea.select();
 }
 
 async function copyExportedProject() {
+  const version = mediaImportVersion;
+  let json;
+  try { json = await exportJsonText(); }
+  catch (error) { if (version === mediaImportVersion) showExportJsonError(error); return; }
+  if (version !== mediaImportVersion || !elements.projectIoDialog.open) return;
   try {
     if (!navigator.clipboard?.writeText) throw new Error('Clipboard API unavailable');
-    await navigator.clipboard.writeText(elements.projectIoTextarea.value);
+    await navigator.clipboard.writeText(json);
     document.querySelector('#project-io-notice').textContent = 'Animation JSON copied';
   } catch {
+    elements.projectIoTextarea.hidden = false;
+    elements.projectIoTextarea.value = json;
     elements.projectIoTextarea.focus();
     elements.projectIoTextarea.select();
     document.querySelector('#project-io-notice').textContent = 'Press Cmd/Ctrl+C to copy the selected JSON';
   }
 }
+
+document.querySelector('#download-project').addEventListener('click', async () => {
+  const version = mediaImportVersion;
+  try {
+    const json = await exportJsonText();
+    if (version === mediaImportVersion && elements.projectIoDialog.open) downloadFile(new Blob([json], { type: 'application/json' }), 'swoof-project.json');
+  } catch (error) {
+    if (version === mediaImportVersion) showExportJsonError(error);
+  }
+});
+elements.projectIoDialog.addEventListener('close', () => {
+  if (!elements.projectIoDialog.open) {
+    exportJsonRequest = undefined;
+    elements.projectIoTextarea.value = '';
+  }
+});
 
 let mediaImportVersion = 0;
 function confirmDiscard() {
@@ -2445,7 +2699,7 @@ async function importProjectFromDialog(name) {
     }
     closeProjectIoDialog();
     applyProjectDocument(imported);
-    projectSession.detach(JSON.parse(serializeProject(project)));
+    projectSession.detach(JSON.parse(serializeProject(project, 0)));
     projectsUi.resetReports();
     showStatus(name ? `Opened ${name}` : `Imported ${project.scenes.length} scene${project.scenes.length === 1 ? '' : 's'}`);
   } catch (error) {
@@ -2490,7 +2744,7 @@ function prepareForDialog() {
 const projectsUi = createProjectsUi({
   session: projectSession,
   app: {
-    getDocument: () => JSON.parse(serializeProject(project)),
+    getDocument: () => JSON.parse(serializeProject(project, 0)),
     report: showStatus,
     confirmDiscard,
     beforeDialog: prepareForDialog,
@@ -2499,7 +2753,7 @@ const projectsUi = createProjectsUi({
       applyProjectDocument(imported);
     },
     async mergeLibrary({ symbols, assets, scripts = [] }) {
-      const current = JSON.parse(serializeProject(project));
+      const current = JSON.parse(serializeProject(project, 0));
       const merged = parseProjectJson(JSON.stringify({
         ...current,
         symbols: [...current.symbols ?? [], ...symbols],
@@ -2544,7 +2798,8 @@ function updateElementButtonFromInspector() {
     const raw = Number(elements.buttonTargetFrame.value);
     target = Number.isInteger(raw) ? raw : null;
   }
-  const action = { ...inspectorTrigger(), type, target };
+  const action = type === 'script' ? { ...inspectorTrigger(), type, script: element.buttonAction.script }
+    : { ...inspectorTrigger(), type, target };
   if (['gotoScene', 'gotoFrame'].includes(type) && elements.jumpPlay.checked) action.play = true;
   if (type === 'editInput') {
     action.operation = elements.inputOperation.value;
@@ -2585,6 +2840,7 @@ elements.layerDeleteAll.addEventListener('click', () => {
   if (!scene || !pendingLayerDeleteId) return;
   try {
     const deletedId = pendingLayerDeleteId;
+    const removed = scene.elements.filter(item => item.layerId === deletedId);
     removeSceneLayer(scene, deletedId, 'delete');
     selectedElementIds = selectedMembers(scene).map(item => item.id);
     if (selectedLayerId === deletedId) {
@@ -2593,7 +2849,7 @@ elements.layerDeleteAll.addEventListener('click', () => {
     pendingLayerDeleteId = null;
     renderAll();
     elements.layerList.querySelector('.is-active .layer-select-btn')?.focus();
-    showStatus('Layer and its elements deleted');
+    reportObjectEdit('Layer and its elements deleted', removed);
   } catch (error) {
     showStatus(error.message, true);
   }
@@ -2760,6 +3016,15 @@ elements.instanceSettings.addEventListener('change', event => {
   renderAll();
 });
 elements.elementForm.addEventListener('change', event => {
+  if (event.target.dataset.shapeProperty) {
+    const input = event.target, element = selectedElement();
+    if (element && !input.disabled && input.validity.valid && Number.isFinite(input.valueAsNumber)) {
+      updatePoseProperty(element, input.dataset.shapeProperty, input.valueAsNumber);
+    }
+    renderAll();
+    return;
+  }
+
   if (
     (event.target instanceof HTMLInputElement ||
     event.target instanceof HTMLSelectElement ||
@@ -2771,6 +3036,19 @@ elements.inputText.addEventListener('change', () => {
   const element = selectedElement();
   if (element?.type !== 'text' || element.buttonAction) return;
   element.inputText = elements.inputText.checked;
+  if (element.field?.editable !== undefined) element.field.editable = element.inputText;
+  renderAll();
+});
+document.querySelector('#text-field-settings').addEventListener('change', event => {
+  const input = event.target;
+  const element = selectedElement();
+  if (element?.type !== 'text' || !input.dataset.textField || input.disabled) return;
+  if (!input.validity.valid || input.type === 'number' && input.value === '') { renderAll(); return; }
+  const name = input.dataset.textField;
+  const field = element.field ??= {};
+  if (name === 'variable' && !input.value.trim()) delete field.variable;
+  else if (input.type === 'checkbox') field[name] = input.checked;
+  else field[name] = input.type === 'number' ? input.valueAsNumber : input.value.trim();
   renderAll();
 });
 elements.elementIsButton.addEventListener('change', () => {
@@ -2785,11 +3063,25 @@ elements.elementIsButton.addEventListener('change', () => {
   }
   renderAll();
 });
+async function editButtonScript(element) {
+  const id = element.buttonAction?.type === 'script' ? element.buttonAction.script : null;
+  const trigger = inspectorTrigger();
+  const drafts = new Map();
+  const changed = await editAttachedScript(scriptEditorContext, drafts, id, `${element.name} ${trigger.trigger}`);
+  if (changed) {
+    applyScriptDrafts(project, drafts, new Set([changed]));
+    element.buttonAction = { ...trigger, type: 'script', script: changed };
+  }
+  renderAll();
+}
+document.querySelector('#button-edit-script').onclick = () => editButtonScript(selectedElement());
+document.querySelector('#instance-scripts').onclick = () => openHandlers(selectedElement(), 'clip');
 elements.buttonActionType.addEventListener('change', () => {
   const element = selectedElement();
   const scene = activeScene();
   if (!element || !scene) return;
   const type = elements.buttonActionType.value;
+  if (type === 'script') { editButtonScript(element); return; }
   let target = null;
   if (type === 'gotoScene') target = (project.scenes.find(item => item.id !== scene.id) ?? scene).id;
   else if (type === 'gotoFrame') target = 1;
@@ -2960,7 +3252,7 @@ document.addEventListener('keydown', event => {
 project.scenes.push(makeScene('Scene 1'));
 selectedSceneId = project.scenes[0].id;
 selectedLayerId = project.scenes[0].layers[0].id;
-projectSession.detach(JSON.parse(serializeProject(project)));
+projectSession.detach(JSON.parse(serializeProject(project, 0)));
 renderAll();
 
 window.addEventListener('beforeunload', event => {

@@ -3,8 +3,9 @@
  * for a transpiled SWF.
  */
 
-import { cpSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'fs';
-import { basename, dirname, join } from 'path';
+import { chooseMovieNetwork, externalResourcesMode } from './external-resources.js';
+import { cpSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { basename, dirname, join, extname } from 'path';
 import { fileURLToPath } from 'url';
 import { createHash } from 'node:crypto';
 import esbuild from 'esbuild';
@@ -78,7 +79,7 @@ export function backgroundFromTags(tags) {
  * @param {string} swfPath
  * @param {string} outputDir - parent directory (bundle goes in a basename subfolder)
  * @param {DiagnosticsCollector} diagnostics
- * @param {{ usedNames?: Set<string>, externalTimelineData?: boolean, timelineDataMode?: 'plain'|'auto'|'packed', omitEmbeddedSwfBytes?: boolean, minify?: boolean, compactAudio?: boolean, beforePlayerScripts?: string[] }} [opts]
+ * @param {{ usedNames?: Set<string>, externalTimelineData?: boolean, timelineDataMode?: 'plain'|'auto'|'packed', omitEmbeddedSwfBytes?: boolean, minify?: boolean, compactAudio?: boolean, beforePlayerScripts?: string[], title?: string, inlineClassicScripts?: boolean }} [opts]
  * @returns {{ bundleDir: string, assetCount: number, htmlPath: string, jsPath: string, swflibPath: string, movieDataPath: string|null, binaryDataPath: string|null, packedTimelineData: boolean }}
  */
 export function emit(input, swfPath, outputDir, diagnostics, opts = {}) {
@@ -101,6 +102,13 @@ export function emit(input, swfPath, outputDir, diagnostics, opts = {}) {
     sharedAvm1Runtime: true, swfVersion: header.version, legacyButtonScripts: actionScript.legacyButtonScripts,
   });
   const assetManifest = input.assetManifest ?? writeMovieAssets(tags, symbolTable, displayList, assetsDir, 'assets', diagnostics, !!opts.compactAudio);
+  const assetUrl = opts.inlineClassicScripts ? (name, mime) => dataFileUrl(join(bundleDir, name), mime) : name => name;
+  if (input.libraryDisplay) {
+    const nativeAssets = writeMovieAssets(tags.filter(tag => tag.type !== 'ShowFrame'), symbolTable, input.libraryDisplay,
+      assetsDir, 'assets', diagnostics, false, displayList.characters);
+    setAssetUrls(nativeAssets, assetUrl);
+    assetManifest.push(...nativeAssets);
+  }
   const symbolClasses = buildSymbolClasses(tags);
   const binaryPayloads = [];
   const binaryIndices = new Map();
@@ -115,7 +123,7 @@ export function emit(input, swfPath, outputDir, diagnostics, opts = {}) {
   const exportAssets = buildExportAssets(tags);
   const externalTimelineData = !!opts.externalTimelineData;
   const childMovies = emitEmbeddedMovies([...(input.embeddedSwfs || []), ...(input.companionSwfs || [])],
-    symbolClasses, assetsDir, 'assets', diagnostics, indexBinaryPayload, { minify: !!opts.minify, compactAudio: !!opts.compactAudio });
+    symbolClasses, assetsDir, 'assets', diagnostics, indexBinaryPayload, { minify: !!opts.minify, compactAudio: !!opts.compactAudio, assetUrl });
   bindImportedSounds(tags, symbolTable, symbolClasses, assetManifest, displayList, childMovies.companionSounds);
   const retainFontLayout = !!(actionScript.needsSwflib || actionScript.avm2Blocks?.length);
   const timelineData = serializeTimelineData(displayList, { frameCount, retainFontLayout, geometry: opts.compactGeometry !== false });
@@ -135,13 +143,11 @@ export function emit(input, swfPath, outputDir, diagnostics, opts = {}) {
   // CLI bundles keep all movie data in movie-data.js; bundle.js then holds only code.
   const timelineDataScript = externalTimelineData ? encodeMovieDataScript(movie, timelineData, opts.timelineDataMode) : null;
 
-  const title = basename(swfPath).replace(/\.swf$/i, '');
+  const title = opts.title ?? basename(swfPath).replace(/\.swf$/i, '');
   const swoof = opts.swoof === 'split' ? 'split' : 'file';
   // A shared player lives once in the output folder, beside the movie folders, so every movie
   // converted there runs the same copy. Standalone movies carry their own copy.
   const sharedPlayer = !!opts.sharedPlayer;
-  const html = buildHtml({ title, stageW, stageH, backgroundColor, externalTimelineData, externalBinaryData,
-    packedTimelineData: !!timelineDataScript?.packed, swoof, sharedPlayer, beforePlayerScripts: opts.beforePlayerScripts });
   const bundleJs = buildBundleJs({
     movie,
     swfVersion: header.version,
@@ -155,7 +161,6 @@ export function emit(input, swfPath, outputDir, diagnostics, opts = {}) {
   const jsPath = join(bundleDir, 'bundle.js');
   const movieDataPath = externalTimelineData ? join(bundleDir, 'movie-data.js') : null;
   const binaryDataPath = externalBinaryData ? join(bundleDir, 'binary-data.js') : null;
-  writeFileSync(htmlPath, html, 'utf8');
   writeFileSync(jsPath, finish(bundleJs, !!opts.minify), 'utf8');
   rmSync(join(bundleDir, 'swflib.js'), { force: true });
   const swflibPath = swoof === 'split'
@@ -168,6 +173,9 @@ export function emit(input, swfPath, outputDir, diagnostics, opts = {}) {
   } else {
     rmSync(join(bundleDir, 'binary-data.js'), { force: true });
   }
+  const movieSaveId = opts.movieSaveId ?? createHash('sha256').update(title).update(bundleJs).digest('hex');
+  writeFileSync(htmlPath, buildHtml({ movieSaveId, externalResources: opts.externalResources, standalone: opts.inlineClassicScripts, title, stageW, stageH, backgroundColor, externalTimelineData, externalBinaryData,
+    packedTimelineData: !!timelineDataScript?.packed, swoof, sharedPlayer, beforePlayerScripts: opts.beforePlayerScripts, scriptUrl: assetUrl }), 'utf8');
 
   return {
     bundleDir,
@@ -322,8 +330,20 @@ export function minifyScript(source) {
 
 const finish = (source, minify) => (minify ? minifyScript(source) : source);
 
+function dataFileUrl(file, mime) {
+  const type = extname(file) === '.js' ? 'text/javascript' : mime;
+  return `data:${type};base64,${readFileSync(file).toString('base64')}`;
+}
+
+function setAssetUrls(assets, resolve) {
+  for (const asset of assets) {
+    if (asset.path) asset.path = resolve(asset.path, asset.mimeType);
+    if (asset.alphaPath) asset.alphaPath = resolve(asset.alphaPath, 'image/png');
+  }
+}
+
 function emitEmbeddedMovies(movies, parentSymbolClasses, parentAssetsDir, parentAssetPrefix, diagnostics, indexBinaryPayload, output = {}) {
-  const { minify = false, compactAudio = false } = output;
+  const { minify = false, compactAudio = false, assetUrl } = output;
   const registrations = [];
   const companionSounds = new Map();
   const usedFolders = new Set();
@@ -344,7 +364,7 @@ function emitEmbeddedMovies(movies, parentSymbolClasses, parentAssetsDir, parent
     if (movie.factorySource != null) {
       mkdirSync(assetsDir, { recursive: true });
       writeFileSync(join(assetsDir, fileName), finish(movie.factorySource, minify), 'utf8');
-      registrations.push([null, script, 0, 0, movie.companionUrl]);
+      registrations.push([null, assetUrl(script), 0, 0, movie.companionUrl]);
       continue;
     }
     const { header, tags, symbolTable, actionScript } = movie;
@@ -356,6 +376,7 @@ function emitEmbeddedMovies(movies, parentSymbolClasses, parentAssetsDir, parent
       sharedAvm1Runtime: true, swfVersion: header.version, legacyButtonScripts: actionScript.legacyButtonScripts,
     });
     const assetManifest = writeMovieAssets(tags, symbolTable, displayList, assetsDir, assetPrefix, diagnostics, compactAudio);
+    setAssetUrls(assetManifest, assetUrl);
     assetCount += assetManifest.filter(asset => asset.path).length;
     const symbolClasses = buildSymbolClasses(tags);
     const exportAssets = buildExportAssets(tags);
@@ -382,7 +403,7 @@ function emitEmbeddedMovies(movies, parentSymbolClasses, parentAssetsDir, parent
     writeFileSync(join(assetsDir, fileName), finish(`document.currentScript._swoofMovieFactory = ${factory};\n`, minify), 'utf8');
     const registration = [
       movie.bytes ? indexBinaryPayload(Buffer.from(movie.bytes).toString('base64')) : null,
-      script, movie.bytes?.length ?? 0, header.version,
+      assetUrl(script), movie.bytes?.length ?? 0, header.version,
     ];
     if (movie.companionUrl) registration.push(movie.companionUrl);
     registrations.push(registration);
@@ -417,12 +438,12 @@ function writeSoundFile(assetsDir, baseName, encoded, compactAudio) {
   return { fileName };
 }
 
-function writeMovieAssets(tags, symbolTable, displayList, assetsDir, assetPrefix, diagnostics, compactAudio = false) {
+function writeMovieAssets(tags, symbolTable, displayList, assetsDir, assetPrefix, diagnostics, compactAudio = false, textCharacters = displayList.characters) {
   mkdirSync(assetsDir, { recursive: true });
   const jpegTablesTag = tags.find(t => t.type === 'JPEGTables');
   const jpegTables = jpegTablesTag ? jpegTablesTag.data : null;
 
-  const outlineFonts = new Set(Object.values(displayList.characters)
+  const outlineFonts = new Set(Object.values(textCharacters)
     .filter(character => character.kind === 'edit' && character.outlineFontId != null)
     .map(character => character.outlineFontId));
   const bitmapLeaves = new Set();
@@ -564,11 +585,35 @@ function buildHtml(opts) {
       ...(externalTimelineData ? ['movie-data.js'] : []),
       ...(packedTimelineData ? [] : ['bundle.js'])].map(src => ({ src, module: false }));
   scriptFiles.unshift(...(opts.beforePlayerScripts ?? []).map(src => ({ src })));
-  const scripts = scriptFiles.map(file => `  <script${file.module ? ' type="module"' : ''} src="${escapeHtml(file.src)}"></script>`).join('\n');
+  const mode = externalResourcesMode(opts.externalResources);
+  const prompt = mode === 'prompt';
+  const bootstrap = prompt ? '(' + chooseMovieNetwork.toString() + ')();' : '';
+  const hash = prompt ? " 'sha256-" + createHash('sha256').update(bootstrap).digest('base64') + "'" : '';
+  const resources = "'self' data: blob:";
+  const localPolicy = external => [
+    "default-src 'none'", "base-uri 'none'", "object-src 'none'",
+    `script-src ${opts.standalone ? 'data:' : "'self'"}${hash}`, "style-src 'unsafe-inline'",
+    `img-src ${resources}${external}`, `media-src ${resources}${external}`, `font-src ${resources}`,
+    `connect-src 'self' data: blob:${external}`, `form-action 'self'${external}`,
+  ].join('; ');
+  const policy = localPolicy(mode === 'disallow' ? '' : ' http: https:');
+  let scripts = scriptFiles.map(file => `  <script${file.module ? ' type="module"' : ''} src="${escapeHtml(opts.scriptUrl(file.src))}"></script>`).join('\n');
+  if (prompt) scripts = `<dialog class="movie-permission" id="external-prompt" aria-labelledby="external-title">
+    <h2 id="external-title">Allow external resources?</h2>
+    <p>This movie can contact other websites to send or load data.</p>
+    <button type="button" value="disallow" autofocus>Play offline</button>
+    <button type="button" value="allow">Allow external resources</button>
+  </dialog>
+  <template id="movie-scripts" data-local-policy="${escapeHtml(localPolicy(''))}">${scripts}</template>
+  <script>${bootstrap}</script>`;
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="${escapeHtml(policy)}">
+  <meta name="referrer" content="no-referrer">
+  <meta name="swoof-save-id" content="${escapeHtml(opts.movieSaveId)}">
+  <meta name="swoof-external-resources" content="${mode}">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>${escapeHtml(title)}</title>
   <style>
@@ -581,6 +626,11 @@ function buildHtml(opts) {
       justify-content: center;
       overflow: hidden;
     }
+    .movie-permission { margin: auto; padding: 1.4rem; max-width: 26rem; border: 0; border-radius: .5rem; font: 1rem/1.5 system-ui, sans-serif; }
+    .movie-permission p { margin: .6rem 0 1rem; }
+    .movie-permission bdi { display: block; max-height: 5rem; overflow: auto; overflow-wrap: anywhere; font-weight: 600; }
+    .movie-permission button { padding: .5rem .75rem; cursor: pointer; }
+    .movie-permission::backdrop { background: #000b; }
     #stage-wrap {
       position: relative;
       aspect-ratio: ${stageW} / ${stageH};
@@ -644,6 +694,13 @@ function buildHtml(opts) {
     <canvas id="stage" width="${stageW}" height="${stageH}" aria-label="${escapeHtml(title)}"></canvas>
     <div id="stage-hud" aria-hidden="false"></div>
   </div>
+  <dialog class="movie-permission" id="movie-link-prompt" aria-labelledby="movie-link-title" aria-describedby="movie-link-description movie-link-destination">
+    <h2 id="movie-link-title">Allow this movie to open external links?</h2>
+    <p id="movie-link-description">Your choice applies to all websites for this playback. The first link opens in a new tab.</p>
+    <p><bdi id="movie-link-destination" dir="ltr"></bdi></p>
+    <button type="button" value="block" autofocus>Block links</button>
+    <button type="button" value="allow">Allow links</button>
+  </dialog>
 ${scripts}
 </body>
 </html>

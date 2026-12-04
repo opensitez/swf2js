@@ -1,8 +1,11 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { decodeTag } from '../decoder/tag-decoder.js';
+import { decode, decodeTag } from '../decoder/tag-decoder.js';
 import { TAG } from '../decoder/tag-types.js';
+import { parse } from '../parser/swf-parser.js';
 import { transpileActionScript } from '../transpiler/actionscript.js';
 import { OP } from '../transpiler/avm1/avm1-opcodes.js';
+import { AVM1_RUNTIME_STUB } from '../transpiler/avm1/avm1-transpiler.js';
 import { DiagnosticsCollector } from '../util/diagnostics.js';
 
 function assign(name, value) {
@@ -40,6 +43,48 @@ function execute(tags, spriteId) {
 }
 
 describe('AVM1 prefixed frame actions', () => {
+  it('stops Carbon Auto Theft on its menu screens and initializes its ten levels', async () => {
+    const movie = readFileSync('archive/Kongregate-Archiver/carbon-auto-theft.swf');
+    const { doc, diagnostics } = await parse(movie);
+    const { tags } = decode(doc, diagnostics);
+    const rootTimeline = tags.filter(tag => ['DoAction', 'ShowFrame', 'FrameLabel'].includes(tag.type));
+    const { fullJs } = transpileActionScript(rootTimeline, diagnostics, { swfVersion: doc.header.version });
+    const run = new Function(`
+      var FRAME_SCRIPTS = [];
+      ${fullJs}
+      let stops = 0;
+      root.stop = () => { stops++; };
+      root.score = 99;
+      return frame => {
+        for (const action of FRAME_SCRIPTS[frame - 1]) action.call(root);
+        return { stops, score: root.score, level: root.level };
+      };
+    `)();
+    expect(run(6).stops).toBe(1); // Sponsor intro
+    expect(run(8).stops).toBe(2); // Main menu
+    expect(run(11)).toMatchObject({ stops: 3, score: 0 }); // Mode selection
+    for (let level = 1; level <= 10; level++) {
+      expect(run(11 + level)).toMatchObject({ stops: 3 + level, level });
+    }
+    expect(diagnostics.all().filter(item => item.message?.includes('Unsupported AVM1 opcode'))).toEqual([]);
+  });
+
+  it('resolves bare names from the movie globals when a button handles a release', () => {
+    const name = [...Buffer.from('Shell'), 0];
+    const body = [OP.Push, 7, 0, 0, ...name, OP.GetVariable, OP.Trace, OP.End];
+    const button = decodeTag({ code: TAG.DefineButton2, data: Uint8Array.of(9, 0, 0, 3, 0, 0, 0, 0, 8, 0, ...body) });
+    const result = transpileActionScript([button], new DiagnosticsCollector(), { swfVersion: 6 });
+    const source = result.legacyButtonScripts.get(9)[0];
+    const output = [];
+    new Function('console', `${AVM1_RUNTIME_STUB}
+      globals.Shell = 'global';
+      var release = function () { ${source} };
+      release.call(root);
+      root.Shell = 'local';
+      release.call(root);`)({ log: value => output.push(value) });
+    expect(output).toEqual(['global', 'local']);
+  });
+
   it('enters the root and nested DoAction before following the two-way bridge', () => {
     const { prefix, bytecode } = actionFixture();
     const extension = { type: 'Unknown', code: 253, data: prefix };

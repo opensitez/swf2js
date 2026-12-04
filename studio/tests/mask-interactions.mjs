@@ -139,4 +139,10 @@ export async function verifyMasks({ click, change, js, scrub, pixel, drag, expor
   await scrub(3);
   assert.deepEqual(await pixel(300, 225), red, 'Nothing in the slot: unmasked, as in Flash');
   assert.deepEqual(await pixel(500, 225), red);
+  await load({ stage, symbols: [blob], scenes: [{ elements: [
+    box('onlyMask', 500, 225, 100, 100, { type: 'symbol', symbolId: 'blob', depth: 3, clipDepth: 5 }),
+    box('body', 400, 225, 300, 200, { fill: '#ff0000', depth: 4, maskId: 'onlyMask' }),
+  ] }] });
+  assert.deepEqual(await pixel(500, 225), red);
+  assert.deepEqual(await pixel(300, 225), black, 'A sprite can be the sole mask at its depth');
 }

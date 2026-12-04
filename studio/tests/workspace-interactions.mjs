@@ -42,7 +42,6 @@ export async function verifyWorkspace({ call, js, click, change, key, drag, expo
   await clickVisible('#project-io-submit');
 
   const rulerImage = () => js("document.querySelector('#ruler-x').toDataURL()");
-  const fitRuler = await rulerImage();
   assert.ok((await bounds('#ruler-x')).height >= 15);
   const ungridded = await js("document.querySelector('#stage').toDataURL()");
   await clickVisible('#stage-grid');
@@ -140,6 +139,8 @@ export async function verifyWorkspace({ call, js, click, change, key, drag, expo
   assert.ok(Math.abs(await checkAnchor(beforeMin) - 80) < 1, 'Minimum wheel zoom');
   await change('stage-zoom', 'fit');
   assert.ok(Math.abs(await stageWidth() - fitStage.width) < 1, 'Fit restores the original scale');
+  await js('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))');
+  const fitRuler = await rulerImage();
   await change('stage-zoom', '2');
   assert.ok(Math.abs(await stageWidth() - 1600) < 2);
   await js('new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))');

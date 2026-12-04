@@ -1,15 +1,16 @@
+import { copyCompactRecord, writeCompactGeometry, readCompactGeometry } from './imported-paths.js';
 import { readPlacementFilters } from './placement-effects.js';
 import { readTrigger } from './interaction-triggers.js';
 import { readTransition } from './scene-transition.js';
-import { readNumber, readInteger, stageRanges, numericPoseRange } from './numeric-fields.js';
+import { readNumber, readInteger, stageRanges, numericPoseRange, MAX_TIMELINE_FRAMES } from './numeric-fields.js';
 import { readColorTransform } from './color-transform.js';
-import { imageFits, readAssets, readClips } from './media-assets.js';
+import { imageFits, readAssets, readClips, readSoundInfo } from './media-assets.js';
 import { normalizeEvents } from './frame-events.js';
 import { validateMasks } from './masks.js';
 import { appearanceKinds, hasVectorFill, readAppearance } from './vector-style.js';
 import { validateSymbolReferences } from './symbols.js';
 import { displayUnits, pruneGroups } from './groups.js';
-import { readScriptEvents, readScripts, referencedScripts, validateScriptReferences } from './scripts.js';
+import { readAvm2Records, readScriptEvents, readScripts, referencedScripts, validateScriptReferences } from './scripts.js';
 import { controlDefinitions } from '../../swooflib/control-definitions.js';
 import { readControl } from './authored-controls.js';
 import { readComponent, readComponentSymbol } from './components.js';
@@ -39,7 +40,7 @@ export const ELEMENT_TYPES = new Set([
 
 export const TWEEN_TYPES = new Set(['linear', 'easeIn', 'easeOut', 'easeInOut', 'hold']);
 export const TEXT_ALIGNS = new Set(['left', 'center', 'right']);
-export const ACTION_TYPES = new Set(['gotoScene', 'gotoFrame', 'play', 'stop', 'toggleVisibility', 'editInput']);
+export const ACTION_TYPES = new Set(['gotoScene', 'gotoFrame', 'play', 'stop', 'toggleVisibility', 'editInput', 'script']);
 const INPUT_OPERATIONS = new Set(['insert', 'clear', 'backspace', 'evaluate']);
 
 const HEX_COLOR_RE = /^#[0-9a-f]{6}$/i;
@@ -116,6 +117,10 @@ function normalizeButtonAction(raw, label) {
   if (typeof raw.type !== 'string' || !ACTION_TYPES.has(raw.type)) {
     throw new Error(`${label}.buttonAction.type "${raw.type}" is not supported`);
   }
+  if (raw.type === 'script') {
+    if (typeof raw.script !== 'string' || !raw.script.trim()) throw new Error(`${label}.buttonAction.script must be a script id`);
+    return { ...readTrigger(raw), type: 'script', script: raw.script };
+  }
   let target = null;
   if (raw.type === 'gotoScene' || raw.type === 'toggleVisibility' || raw.type === 'editInput') {
     target = typeof raw.target === 'string' && raw.target.trim() ? raw.target.trim() : '';
@@ -144,6 +149,10 @@ export function validateButtonAction(action, scene, project) {
   if (!action) return { valid: true, message: '' };
   if (!ACTION_TYPES.has(action.type)) {
     return { valid: false, message: `Unsupported action "${action.type}"` };
+  }
+  if (action.type === 'script') {
+    return project?.scripts?.some(script => script.id === action.script)
+      ? { valid: true, message: '' } : { valid: false, message: 'Choose a script for this button' };
   }
   if (action.type === 'play' || action.type === 'stop') {
     return { valid: true, message: '' };
@@ -177,6 +186,24 @@ export function validateButtonAction(action, scene, project) {
 }
 
 function normalizeVectorStyle(raw, target, element, label) {
+  if (raw.starPoints !== undefined || raw.starRadius !== undefined) {
+    if (element.type !== 'star') throw new Error(`${label} requires a star`);
+    if (raw.starPoints !== undefined) target.starPoints = readInteger(raw.starPoints, 'Star points', 3, 64);
+    if (raw.starRadius !== undefined) target.starRadius = readNumber(raw.starRadius, 'Star inner radius', 1, 99);
+  }
+  if (raw.cornerRadius !== undefined) {
+    if (element.type !== 'roundedRectangle') throw new Error(`${label} requires a rounded rectangle`);
+    target.cornerRadius = readNumber(raw.cornerRadius, 'Corner radius', 0, 5000);
+  }
+  if (raw.erasures !== undefined) {
+    if (['text', 'symbol', 'bitmap', 'control'].includes(element.type) || !Array.isArray(raw.erasures)) {
+      throw new Error(`${label}.erasures requires vector contours`);
+    }
+    target.erasures = raw.erasures.map(ring => {
+      if (!Array.isArray(ring) || ring.length < 3) throw new Error(`${label} needs a closed eraser contour`);
+      return ring.map(p => ({ x: readNumber(p?.x, 'Cut x', -1e8, 1e8), y: readNumber(p?.y, 'Cut y', -1e8, 1e8) }));
+    });
+  }
   for (const property of Object.keys(appearanceKinds)) {
     if (raw[property] === undefined) continue;
     if (['text', 'symbol', 'bitmap', 'control'].includes(element.type) || (property === 'gradient' && !hasVectorFill(element))) {
@@ -240,6 +267,11 @@ function normalizeKeyframes(rawKeyframes, basePose, stage, durationFrames, label
       ...normalizePoseFields(raw, basePose, stage, kfLabel),
       tween,
     };
+    if (raw.pointStream !== undefined || raw.contourStreams !== undefined) {
+      if (element.type !== 'path') throw new Error(`${kfLabel} geometry requires a path element`);
+      readCompactGeometry(raw, normalized, element.closed, kfLabel);
+      element.compactGeometry = true;
+    }
     if (raw.points !== undefined) {
       if (element.type !== 'path') throw new Error(`${kfLabel}.points requires a path element`);
       normalized.points = normalizePathPoints(raw.points, element.closed, kfLabel);
@@ -293,6 +325,12 @@ function readTextField(raw, label) {
   const field = {};
   if (raw.variable !== undefined) field.variable = readNonEmptyString(raw.variable, `${label}.field.variable`, 256);
   if (raw.htmlText !== undefined) field.htmlText = String(raw.htmlText);
+  if (raw.fontId !== undefined) {
+    field.fontId = readInteger(raw.fontId, `${label}.field.fontId`, 1, 65535);
+    if (raw.fontLibrary) field.fontLibrary = readNonEmptyString(raw.fontLibrary, `${label}.field.fontLibrary`);
+    field.fontFamily = readNonEmptyString(raw.fontFamily, `${label}.field.fontFamily`, 80);
+    field.useOutlines = readBoolean(raw.useOutlines, `${label}.field.useOutlines`);
+  }
   for (const flag of ['html', 'multiline', 'wordWrap', 'editable', 'selectable', 'password', 'border']) {
     if (raw[flag] !== undefined) field[flag] = readBoolean(raw[flag], `${label}.field.${flag}`);
   }
@@ -393,14 +431,18 @@ function normalizeElement(raw, index, stage, durationFrames, layerIds, defaultLa
     if (scriptEvents) element.scriptEvents = scriptEvents;
   }
 
-  if (raw.bitmapFill !== undefined) {
-    if (raw.type !== 'path' || !raw.closed) throw new Error(`${label}.bitmapFill requires a closed path`);
-    const { matrix, repeat, smoothed } = raw.bitmapFill;
-    if (!matrix || !['a', 'b', 'c', 'd', 'tx', 'ty'].every(key => Number.isFinite(matrix[key]))) {
-      throw new Error(`${label}.bitmapFill requires a finite placement matrix`);
+  for (const key of ['bitmapFill', 'bitmapStroke']) {
+    if (raw[key] === undefined) continue;
+    if (raw.type !== 'path' || (key === 'bitmapFill' && !raw.closed) || !isPlainObject(raw[key])) {
+      throw new Error(`${label} has an invalid ${key} path`);
     }
-    element.assetId = readNonEmptyString(raw.assetId, `${label}.assetId`);
-    element.bitmapFill = { matrix: { ...matrix }, repeat: readBoolean(repeat, label), smoothed: readBoolean(smoothed, label) };
+    const { matrix, repeat, smoothed } = raw[key];
+    if (!matrix || !['a', 'b', 'c', 'd', 'tx', 'ty'].every(key => Number.isFinite(matrix[key]))) {
+      throw new Error(`${label}.${key} requires a finite placement matrix`);
+    }
+    element[key] = { matrix: { ...matrix }, repeat: readBoolean(repeat, label), smoothed: readBoolean(smoothed, label) };
+    if (key === 'bitmapFill') element.assetId = readNonEmptyString(raw.assetId, `${label}.assetId`);
+    else element[key].assetId = readNonEmptyString(raw[key].assetId, `${label}.bitmapStroke.assetId`);
   }
   if (raw.type === 'bitmap') {
     element.assetId = readNonEmptyString(raw.assetId, `${label}.assetId`);
@@ -426,11 +468,12 @@ function normalizeElement(raw, index, stage, durationFrames, layerIds, defaultLa
       if (!['loop', 'once', 'single'].includes(raw.symbolMode)) throw new Error(`${label}.symbolMode is invalid`);
       element.symbolMode = raw.symbolMode;
     }
-    if (raw.firstFrame !== undefined) element.firstFrame = readInteger(raw.firstFrame, `${label}.firstFrame`, 1, 600);
+    if (raw.firstFrame !== undefined) element.firstFrame = readInteger(raw.firstFrame, `${label}.firstFrame`, 1, MAX_TIMELINE_FRAMES);
   }
   if (raw.maskId !== undefined) element.maskId = readNonEmptyString(raw.maskId, `${label}.maskId`);
   if (raw.groupId !== undefined) element.groupId = readNonEmptyString(raw.groupId, `${label}.groupId`);
-  if (readBoolean(raw.inputText, `${label}.inputText`)) {
+  const inputText = readBoolean(raw.inputText, `${label}.inputText`);
+  if (element.field?.editable ?? inputText) {
     if (!isText || element.buttonAction) throw new Error(`${label}.inputText requires a text field without a button action`);
     element.inputText = true;
   }
@@ -438,7 +481,9 @@ function normalizeElement(raw, index, stage, durationFrames, layerIds, defaultLa
     const closed = raw.closed === undefined ? false : raw.closed;
     if (typeof closed !== 'boolean') throw new Error(`${label}.closed must be a boolean`);
     element.closed = closed;
-    element.points = normalizePathPoints(raw.points, closed, label);
+    if (raw.pointStream !== undefined || raw.contourStreams !== undefined) element.compactGeometry = true;
+    readCompactGeometry(raw, element, closed, label);
+    if (raw.pointStream === undefined) element.points = normalizePathPoints(raw.points, closed, label);
     if (raw.subpaths !== undefined) {
       if (!closed) throw new Error(`${label}.subpaths requires a closed path`);
       element.subpaths = normalizeSubpaths(raw.subpaths, label);
@@ -450,7 +495,7 @@ function normalizeElement(raw, index, stage, durationFrames, layerIds, defaultLa
   return element;
 }
 
-function serializeTimeline(scene) {
+export function serializeTimeline(scene, { expandPaths = false } = {}) {
   const layers = orderedSceneLayers(scene);
   const fallbackLayerId = layers[0]?.id;
   return {
@@ -465,9 +510,15 @@ function serializeTimeline(scene) {
     scriptEvents: scene.scriptEvents?.length ? structuredClone(scene.scriptEvents) : undefined,
     initScript: scene.initScript,
     initAt: scene.initAt,
+    avm2: scene.avm2?.length ? scene.avm2 : undefined,
     labels: scene.labels?.length ? scene.labels.map(item => ({ ...item })) : undefined,
+    nativeMorph: scene.nativeMorph,
+    compoundShape: scene.compoundShape || undefined,
     origin: scene.origin ? { ...scene.origin } : undefined,
     button: scene.button || undefined,
+    scalingGrid: scene.scalingGrid,
+    trackAsMenu: scene.trackAsMenu,
+    buttonSounds: scene.buttonSounds,
     linkage: scene.linkage,
     component: scene.component ? { ...scene.component } : undefined,
     layers: layers.length > 0
@@ -503,11 +554,15 @@ function serializeTimeline(scene) {
         textColor: element.textColor,
         textAlign: element.textAlign,
         bold: element.bold,
-        keyframes: element.keyframes.map(keyframe => ({ ...keyframe })),
+        keyframes: element.keyframes.map(keyframe => {
+          if (!element.compactGeometry || expandPaths) return { ...keyframe };
+          return copyCompactRecord(keyframe);
+        }),
       };
-      for (const property of Object.keys(appearanceKinds)) {
+      for (const property of [...Object.keys(appearanceKinds), 'starPoints', 'starRadius', 'cornerRadius', 'erasures']) {
         if (element[property] !== undefined) copy[property] = structuredClone(element[property]);
       }
+      if (element.bitmapStroke) copy.bitmapStroke = structuredClone(element.bitmapStroke);
       if (element.bitmapFill) Object.assign(copy, { assetId: element.assetId, bitmapFill: structuredClone(element.bitmapFill) });
       if (element.type === 'bitmap') {
         if (element.smoothed !== undefined) copy.smoothed = element.smoothed;
@@ -537,6 +592,9 @@ function serializeTimeline(scene) {
       if (element.field) copy.field = { ...element.field };
       if (element.type === 'path') {
         copy.closed = Boolean(element.closed);
+        if (element.compactGeometry && !expandPaths) {
+          return writeCompactGeometry(element, copy);
+        }
         copy.points = element.points.map(point => ({
           x: point.x,
           y: point.y,
@@ -551,9 +609,9 @@ function serializeTimeline(scene) {
 }
 
 /**
- * Serialize the current editor project into formatted Swoof Studio JSON.
+ * Collect the current editor project in the portable Studio document format.
  */
-export function serializeProject(project) {
+export function projectDocument(project) {
   const payload = {
     format: PROJECT_FORMAT,
     version: PROJECT_VERSION,
@@ -563,7 +621,7 @@ export function serializeProject(project) {
       frameRate: project.stage.frameRate,
       background: project.stage.background,
     },
-    scenes: project.scenes.map(serializeTimeline),
+    scenes: project.scenes.map(scene => serializeTimeline(scene)),
   };
   if (project.assets?.length) payload.assets = project.assets;
   if (project.symbols?.length) {
@@ -575,7 +633,11 @@ export function serializeProject(project) {
   const used = referencedScripts(project);
   const scripts = (project.scripts ?? []).filter(script => used.has(script.id));
   if (scripts.length) payload.scripts = scripts;
-  return JSON.stringify(payload, null, 2);
+  return payload;
+}
+
+export function serializeProject(project, indent = 2) {
+  return JSON.stringify(projectDocument(project), null, indent);
 }
 
 /**
@@ -610,7 +672,7 @@ export function parseProjectJson(jsonText) {
   const stage = {
     width: readInteger(raw.stage.width, 'stage.width', ...stageRanges.width),
     height: readInteger(raw.stage.height, 'stage.height', ...stageRanges.height),
-    frameRate: readInteger(raw.stage.frameRate, 'stage.frameRate', ...stageRanges.frameRate),
+    frameRate: readNumber(raw.stage.frameRate, 'stage.frameRate', ...stageRanges.frameRate),
     background: readHexColor(raw.stage.background, 'stage.background', '#101820'),
   };
 
@@ -655,7 +717,7 @@ export function parseProjectJson(jsonText) {
     const name = rawScene.name === undefined
       ? `${isSymbol ? 'Symbol' : 'Scene'} ${index + 1}`
       : readNonEmptyString(rawScene.name, `${label}.name`, 48);
-    const durationFrames = readInteger(rawScene.durationFrames, `${label}.durationFrames`, 1, 600, 120);
+    const durationFrames = readInteger(rawScene.durationFrames, `${label}.durationFrames`, 1, MAX_TIMELINE_FRAMES, 120);
     const startFrame = readInteger(rawScene.startFrame, `${label}.startFrame`, 1, durationFrames, 1);
     const loop = readBoolean(rawScene.loop, `${label}.loop`);
     const layers = normalizeLayers(rawScene.layers, label, usedLayerIds, allocateId);
@@ -674,6 +736,9 @@ export function parseProjectJson(jsonText) {
     );
     const scene = { id, name, durationFrames, startFrame, loop, layers, elements };
     for (const item of elements) {
+      if (item.bitmapStroke && !assets.some(asset => asset.kind === 'image' && asset.id === item.bitmapStroke.assetId)) {
+        throw new Error(`Missing stroke image for ${item.name}`);
+      }
       if ((item.type === 'bitmap' || item.bitmapFill) && !assets.some(asset => asset.kind === 'image' && asset.id === item.assetId)) {
         throw new Error(`Missing image for ${item.name}`);
       }
@@ -687,16 +752,51 @@ export function parseProjectJson(jsonText) {
       if (clips.length) scene.audioClips = clips;
     }
     if (rawScene.events !== undefined) scene.events = rawScene.events;
+    if (rawScene.avm2 !== undefined) scene.avm2 = readAvm2Records(rawScene.avm2, durationFrames, label);
     if (rawScene.labels !== undefined) {
       const labels = readFrameLabels(rawScene.labels, durationFrames, label);
       if (labels.length) scene.labels = labels;
     }
     if (isSymbol) Object.assign(scene, dimensions);
+    if (isSymbol && rawScene.compoundShape !== undefined) scene.compoundShape = readBoolean(rawScene.compoundShape, `${label}.compoundShape`);
+    if (isSymbol && rawScene.nativeMorph !== undefined) {
+      const m = rawScene.nativeMorph;
+      if (!m || typeof m.source !== 'string' || !m.source || ![1, 2].includes(m.version) ||
+          !Number.isInteger(m.ratio) || m.ratio < 0 || m.ratio > 65535 || !/^[a-f0-9]{64}$/.test(m.fingerprint) ||
+          !Array.isArray(m.bitmaps) || m.bitmaps.some(item => !Number.isInteger(item?.id) || typeof item.asset !== 'string'))
+        throw new Error('Invalid Flash morph artwork');
+      scene.nativeMorph = { source: m.source, version: m.version, ratio: m.ratio, fingerprint: m.fingerprint,
+        bitmaps: m.bitmaps.map(({ id, asset }) => ({ id, asset })) };
+    }
     if (isSymbol && rawScene.origin !== undefined) {
       if (!isPlainObject(rawScene.origin)) throw new Error(`${label}.origin must be a point`);
       scene.origin = { x: readNumber(rawScene.origin.x, `${label}.origin.x`, -1e6, 1e6, 0), y: readNumber(rawScene.origin.y, `${label}.origin.y`, -1e6, 1e6, 0) };
     }
     if (isSymbol && rawScene.button !== undefined) scene.button = readBoolean(rawScene.button, `${label}.button`);
+    if (rawScene.scalingGrid !== undefined) {
+      if (!isSymbol || !isPlainObject(rawScene.scalingGrid)) throw new Error(`${label}.scalingGrid requires a symbol rectangle`);
+      const grid = rawScene.scalingGrid;
+      const limit = (2 ** 30 - 1) / 20; // SWF RECT holds up to 31 signed bits in twips.
+      scene.scalingGrid = {
+        x: readNumber(grid.x, 'scalingGrid.x', -limit - .05, limit),
+        y: readNumber(grid.y, 'scalingGrid.y', -limit - .05, limit),
+        w: readNumber(grid.w, 'scalingGrid.w', .05, limit - grid.x),
+        h: readNumber(grid.h, 'scalingGrid.h', .05, limit - grid.y),
+      };
+    }
+    if (rawScene.trackAsMenu !== undefined) {
+      if (!scene.button) throw new Error(`${label}.trackAsMenu requires a button symbol`);
+      scene.trackAsMenu = readBoolean(rawScene.trackAsMenu, label);
+    }
+    if (rawScene.buttonSounds !== undefined) {
+      if (!scene.button || !isPlainObject(rawScene.buttonSounds)) throw new Error('Button transition sounds require a button symbol');
+      scene.buttonSounds = {};
+      for (const [transition, cue] of Object.entries(rawScene.buttonSounds)) {
+        if (!['overUpToIdle', 'idleToOverUp', 'overUpToOverDown', 'overDownToOverUp'].includes(transition) ||
+          !assets.some(asset => asset.kind === 'audio' && asset.id === cue?.assetId)) throw new Error('Invalid button transition sound');
+        scene.buttonSounds[transition] = { assetId: cue.assetId, soundInfo: readSoundInfo(cue.soundInfo) };
+      }
+    }
     // Linkage name scripts use to create the symbol (attachMovie).
     if (isSymbol && rawScene.linkage !== undefined) scene.linkage = readNonEmptyString(rawScene.linkage, `${label}.linkage`, 256);
     if (isSymbol && rawScene.component !== undefined) scene.component = readComponentSymbol(rawScene.component, label);

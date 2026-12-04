@@ -72,7 +72,7 @@ describe('Flash context menus', () => {
     timeline.gotoAndPlay = frame => { timeline.frame = frame - 1; timeline.playing = true; };
     open(20, 20);
     menu().children[3].dispatch('click');
-    expect(timeline).toMatchObject({ loop: true, frame: 0, playing: true });
+    expect(timeline).toMatchObject({ loop: true, overrideFinalStop: true, frame: 0, playing: true });
 
     commands.hideBuiltInItems();
     open(20, 20);

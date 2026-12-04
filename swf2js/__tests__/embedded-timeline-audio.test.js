@@ -79,6 +79,8 @@ describe('embedded timeline audio', () => {
         setTimeout, requestAnimationFrame: () => 1, testScriptAudio: [],
         document: {
           readyState: 'complete',
+          querySelector: selector => selector === 'meta[name="swoof-external-resources"]'
+            ? { content: 'allow' } : null,
           getElementById: () => null,
           createElement: tag => tag === 'script' ? { remove() {} } : { getContext: () => null },
           head: {

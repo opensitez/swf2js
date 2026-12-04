@@ -263,12 +263,32 @@ export function createProjectStore(root, { assetLimit = 50 * 1024 * 1024, assetG
       }
     },
 
-    async load(id) {
+    async part(id, hash) {
+      if (!HASH.test(hash)) throw notFound('Project part not found');
+      const dir = dirOf(id);
+      for (const kind of PART_KINDS) {
+        try {
+          const bytes = await readFile(path.join(dir, kind, hash + '.json'));
+          if (sha256(bytes) !== hash) throw new HttpError(500, 'corrupt_project', `A part in ${id} is damaged`);
+          return bytes;
+        } catch (error) {
+          if (error.code !== 'ENOENT') throw error;
+        }
+      }
+      throw notFound('Project part not found');
+    },
+
+    async load(id, { manifestOnly = false } = {}) {
       return locked(id, async () => {
         const manifest = await readManifest(id);
-        const { document, parts } = await assemble(id, manifest);
         const journal = (await readJournal(id)).filter(entry => entry.base === manifest.revision);
-        return { ...summary(id, manifest), project: document, parts, journal, reports: await readReports(id) };
+        const info = { ...summary(id, manifest), journal, reports: await readReports(id) };
+        if (manifestOnly) {
+          const { stage, assets, scenes, symbols = [], scripts = [] } = manifest;
+          return { ...info, manifest: { format: PROJECT_FORMAT, version: PROJECT_VERSION, stage, assets, scenes, symbols, scripts } };
+        }
+        const { document, parts } = await assemble(id, manifest);
+        return { ...info, project: document, parts };
       });
     },
 

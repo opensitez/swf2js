@@ -11,6 +11,32 @@ export async function verifyAppearance({ click, change, js, scrub, pixel, drag, 
     rotation: 90, fill: '#ff0000', strokeWidth: 0, buttonAction: { type: 'gotoFrame', target: 7 },
     keyframes: [{ frame: 1 }, { frame: 7 }] };
   await click('#stop-button');
+  const ink = await js(`(() => {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 1;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#12ab34';
+    ctx.fillRect(0, 0, 1, 1);
+    return canvas.toDataURL();
+  })()`);
+  await load({ stage: { width: 800, height: 450, frameRate: 24, background: '#000000' },
+    assets: [{ id: 'ink', kind: 'image', name: 'Ink', data: ink }],
+    scenes: [{ name: 'Bitmap line', elements: [{ type: 'path', x: 250, y: 180, width: 100, height: 1,
+      points: [{ x: -50, y: 0 }, { x: 50, y: 0 }], strokeWidth: 320.05,
+      bitmapStroke: { assetId: 'ink', matrix: { a: 1, d: 1, b: 0, c: 0, tx: 0, ty: 0 }, repeat: true, smoothed: false } }] }] });
+  for (let i = 0; i < 100 && await field('scene-name') !== 'Bitmap line'; i++) {
+    await new Promise(resolve => setTimeout(resolve, 30));
+  }
+  assert.deepEqual(await pixel(250, 325), [18, 171, 52, 255], 'The canvas paints the full imported bitmap line width');
+  assert.deepEqual(await pixel(250, 345), [0, 0, 0, 255]);
+  await load({ stage: { width: 800, height: 450, frameRate: 24, background: '#000000' },
+    scenes: [{ elements: [{ type: 'line', x: 250, y: 180, width: 100, height: 20, stroke: '#ff0000', strokeWidth: 12 }] }] });
+  await click('.timeline-lane-label');
+  await change('stroke-gradient-type', 'linear');
+  await change('strokeGradient-endColor', '#0000ff');
+  const leftStroke = await pixel(210, 182), rightStroke = await pixel(290, 182);
+  assert.ok(leftStroke[0] > 200 && rightStroke[2] > 200, 'Stroke gradient changes color across its path');
+  assert.equal((await exportProject()).scenes[0].elements[0].strokeGradient.endColor, '#0000ff');
   await load({ stage: { width: 800, height: 450, frameRate: 24, background: '#000000' },
     scenes: [{ durationFrames: 7, elements: [art] }] });
   await click('.timeline-lane-label');

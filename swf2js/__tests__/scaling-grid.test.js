@@ -102,7 +102,7 @@ describe('DefineScalingGrid', () => {
     const engine = generateTimelineEngine({ frames: [{ places: [] }], characters }, { frameCount: 1 });
 
     let transform = [1, 0, 0, 1, 0, 0];
-    const stack = [], slices = [];
+    const stack = [], slices = [], sliceAlphas = [];
     let rect;
     const gradient = () => ({ addColorStop() {} });
     const ctx = {
@@ -122,7 +122,7 @@ describe('DefineScalingGrid', () => {
       restore() { [transform, this.globalAlpha] = stack.pop(); },
       beginPath() {}, fill() {}, stroke() {},
       rect(...points) { rect = points; },
-      clip() { slices.push({ rect, transform }); },
+      clip() { slices.push({ rect, transform }); sliceAlphas.push(this.globalAlpha); },
       createLinearGradient: gradient, createRadialGradient: gradient,
     };
     class Path2D { moveTo() {} lineTo() {} quadraticCurveTo() {} closePath() {} }
@@ -170,8 +170,10 @@ describe('DefineScalingGrid', () => {
     custom.width = 117;
     expect([custom.width, custom.scaleX]).toEqual([117, 1]);
 
+    skin.getChildAt(0).alpha = 0.5;
     draw(0);
     expect(slices).toHaveLength(9);
+    expect(sliceAlphas).toEqual(Array(9).fill(0.5));
     expect(slices[0]).toEqual({ rect: [0, 0, 2.25, 0.05], transform: [0, 2, -3, 0, 10, 20] });
     expect(slices[4].transform[1]).toBeCloseTo(2 * 155.75 / 75.75);
     slices.length = 0;

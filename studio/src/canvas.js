@@ -2,13 +2,14 @@
 import '../swooflib/flash.js';
 import { Shape, Sprite } from '../swooflib/graphics.js';
 import { Control } from '../swooflib/controls.js';
-import { drawVectorGeometry, regularPolygonPoints } from './vector-geometry.js';
+import { paintVectorGeometry, regularPolygonPoints } from './vector-geometry.js';
 import { bitmapLayout, decodedAsset } from './media-assets.js';
-import { gradientPlacement, gradientStops, hasVectorFill } from './vector-style.js';
+import { beginVectorFill, hasVectorFill } from './vector-style.js';
 import { BlurFilter, DropShadowFilter, GlowFilter } from '../swooflib/filters.js';
 import { ColorTransform, Matrix } from '../swooflib/geom.js';
 import { scopedId } from './symbols.js';
 import { buildDisplayFrame } from './display-frame.js';
+import { editorFieldFont, fieldText } from './text-fields.js';
 import { TextField } from '../swooflib/text-field.js';
 import { SimpleButton } from '../swooflib/loader.js';
 import { TextFormat } from '../swooflib/text.js';
@@ -75,6 +76,29 @@ function drawPendingPath(ctx, pendingPath, unit) {
   ctx.restore();
 }
 
+function drawPaintGesture(ctx, gesture, unit) {
+  if (gesture?.mode !== 'paint') return;
+  const { points, type, size, color } = gesture;
+  const first = points[0];
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(first.x, first.y);
+  if (type === 'gradientTransform') {
+    ctx.lineTo(points.at(-1).x, points.at(-1).y);
+    ctx.strokeStyle = '#60d4b0';
+    ctx.lineWidth = 2 * unit;
+    ctx.setLineDash([4 * unit, 3 * unit]);
+  } else {
+    for (const p of points.slice(1)) ctx.lineTo(p.x, p.y);
+    ctx.strokeStyle = type === 'eraser' ? '#aaa' : color;
+    ctx.globalAlpha = type === 'eraser' ? .65 : 1;
+    ctx.lineWidth = size;
+    ctx.lineJoin = ctx.lineCap = 'round';
+  }
+  ctx.stroke();
+  ctx.restore();
+}
+
 function drawPendingShape(ctx, dragState, unit) {
   if (dragState?.mode !== 'draw') return;
   const { type, start, current } = dragState;
@@ -105,7 +129,7 @@ function drawPendingShape(ctx, dragState, unit) {
     polygon.slice(1).forEach(point => ctx.lineTo(left + width / 2 + point.x, top + height / 2 + point.y));
     ctx.closePath();
   } else if (type === 'roundedRectangle' && typeof ctx.roundRect === 'function') {
-    ctx.roundRect(left, top, Math.max(width, unit), Math.max(height, unit), Math.min(20, width * 0.15, height * 0.15));
+    ctx.roundRect(left, top, Math.max(width, unit), Math.max(height, unit), Math.min(10, width * .075, height * .075));
   } else {
     ctx.rect(left, top, Math.max(width, unit), Math.max(height, unit));
   }
@@ -221,23 +245,6 @@ function drawButtonFeedback(ctx, pose, isPressed, unit) {
   ctx.restore();
 }
 
-function beginVectorFill(graphics, pose) {
-  const start = parseHexColor(pose.fill);
-  const gradient = pose.gradient;
-  if (!gradient) return graphics.beginFill(start);
-  const placed = gradientPlacement(pose);
-  const box = placed ? new Matrix(placed.a, placed.b, placed.c, placed.d, placed.tx, placed.ty) : new Matrix();
-  if (!placed && gradient.type === 'linear') {
-    const angle = gradient.angle * Math.PI / 180;
-    const span = pose.width * Math.abs(Math.cos(angle)) + pose.height * Math.abs(Math.sin(angle));
-    box.createGradientBox(span, span, angle, -span / 2, -span / 2);
-  } else if (!placed) {
-    box.createGradientBox(pose.width, pose.height, 0, -pose.width / 2, -pose.height / 2);
-  }
-  const { colors, alphas, ratios } = gradientStops(pose);
-  graphics.beginGradientFill(gradient.type, colors, alphas, ratios, box, 'pad', 'rgb', gradient.focus ?? 0);
-}
-
 function makeFilter(effect) {
   if (effect.type === 'blur') return new BlurFilter(effect.blurX, effect.blurY);
   const color = parseHexColor(effect.color);
@@ -268,20 +275,24 @@ function makeArtwork(element, pose, assets) {
       const { matrix: m, repeat, smoothed } = element.bitmapFill;
       if (image) artwork.graphics.beginBitmapFill(image, new Matrix(m.a, m.b, m.c, m.d, m.tx, m.ty), repeat, smoothed);
     } else if (filled) beginVectorFill(artwork.graphics, pose);
-    if (pose.strokeWidth > 0) artwork.graphics.lineStyle(pose.strokeWidth, parseHexColor(pose.stroke));
-    drawVectorGeometry(artwork.graphics, element, pose);
-    if (filled) artwork.graphics.endFill();
+    const strokeBitmap = element.bitmapStroke && decodedAsset(assets.find(item => item.id === element.bitmapStroke.assetId));
+    paintVectorGeometry(artwork.graphics, element, pose, filled, strokeBitmap);
     if (pose.effect) artwork.filters = [makeFilter(pose.effect)];
   }
   if (isText || pose.text) {
     const text = new TextField();
     text.name = `${element.name} text`;
-    text.text = pose.text;
     text.textColor = parseHexColor(pose.textColor);
-    text.defaultTextFormat = new TextFormat(pose.fontFamily, pose.fontSize, text.textColor,
+    text.defaultTextFormat = new TextFormat(editorFieldFont(element, pose), pose.fontSize, text.textColor,
       pose.bold, false, false, null, null, pose.textAlign);
     text.selectable = false;
-    text.wordWrap = true;
+    const field = element.field ?? {};
+    if (field.html) text.htmlText = fieldText(element, pose);
+    else text.text = pose.text;
+    text.wordWrap = field.wordWrap ?? true;
+    text.multiline = field.multiline ?? true;
+    text.displayAsPassword = !!field.password;
+    text.border = !!field.border;
     text.width = pose.width;
     text.height = pose.height;
     text.x = -pose.width / 2;
@@ -356,6 +367,7 @@ export function createCanvasRenderer(canvas, surface) {
     preview.finish(inPreview);
     const unit = stageUnitsPerCssPixel(canvas);
     drawPendingShape(ctx, dragState, unit);
+    drawPaintGesture(ctx, dragState, unit);
     if (inPreview) {
       const activeButtonId = pressedButtonId || hoveredButtonId;
       const entry = activeButtonId && frame.entries.get(activeButtonId);

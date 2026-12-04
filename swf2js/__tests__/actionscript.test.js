@@ -1184,6 +1184,7 @@ describe('swflib display controls', () => {
     const previousPath2D = globalThis.Path2D;
     const previousDocument = globalThis.document;
     const listeners = Object.create(null);
+    const stateSize = 20;
     const canvas = {
       width: 100, height: 100, style: {},
       addEventListener(type, listener) { listeners[type] = listener; },
@@ -1192,7 +1193,10 @@ describe('swflib display controls', () => {
     globalThis.document = {
       readyState: 'complete',
       getElementById(id) { return id === 'stage' ? canvas : null; },
-      createElement() { return { getContext: () => ({ isPointInPath: () => true }) }; },
+      // The fixture uses a single filled square for all four states.
+      createElement() {
+        return { getContext: () => ({ isPointInPath: (_path, x, y) => x >= 0 && y >= 0 && x < stateSize && y < stateSize }) };
+      },
     };
     globalThis.Path2D = class {
       moveTo() {} lineTo() {} quadraticCurveTo() {} bezierCurveTo() {} arc() {} closePath() {}
@@ -1204,7 +1208,7 @@ describe('swflib display controls', () => {
       const makeState = (color) => {
         const shape = new builtins.Shape();
         shape.graphics.beginFill(color);
-        shape.graphics.drawRect(0, 0, 20, 20);
+        shape.graphics.drawRect(0, 0, stateSize, stateSize);
         shape.graphics.endFill();
         return shape;
       };

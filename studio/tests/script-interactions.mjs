@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { compileActionScript } from '../../swf2js/compiler/index.js';
 
 // The Actions dialog opens scripts as ActionScript (studiospec/actionscript.md §4).
-export async function verifyScriptEditing({ click, change, js, exportProject }) {
+export async function verifyScriptEditing({ click, change, js, key, exportProject, game }) {
   const stage = { width: 800, height: 450, frameRate: 24, background: '#000000' };
   const base64 = bytes => Buffer.from(bytes).toString('base64');
   // A value read, then a statement, then the value used: no ActionScript form.
@@ -18,9 +18,9 @@ export async function verifyScriptEditing({ click, change, js, exportProject }) 
     events: [{ trigger: 'frameEnter', frame: 1, actions: [{ type: 'script', script: 'hello' }, { type: 'script', script: 'opaque' }] },
       { trigger: 'frameEnter', frame: 3, actions: [{ type: 'script', script: 'hello' }] }],
   };
-  const until = async (expression, message) => {
+  const until = async (expression, message, evaluate = js) => {
     for (let tries = 0; tries < 100; tries++) {
-      if (await js(expression)) return;
+      if (await evaluate(expression)) return;
       await new Promise(resolve => setTimeout(resolve, 30));
     }
     assert.fail(message);
@@ -83,6 +83,92 @@ export async function verifyScriptEditing({ click, change, js, exportProject }) 
   const created = added.scripts.at(-1);
   assert.deepEqual({ ...created, id: undefined }, { id: undefined, name: 'Main frame 1', language: 'actionscript', swfVersion: 8, code: 'stop();' });
   assert.deepEqual(added.scenes[0].events[0].actions.at(-1), { type: 'script', script: created.id });
+
+  const scriptsProject = { stage, scripts: [scripts[0]], scenes: [{ id: 'main', durationFrames: 2, elements: [
+    { id: 'art', name: 'starButton', type: 'star', x: 100, y: 100 },
+    { id: 'clip', name: 'clip', type: 'symbol', symbolId: 'panel', x: 300, y: 100,
+      scriptEvents: [{ on: ['load'], script: 'hello' }] },
+    { id: 'btn', name: 'button', type: 'symbol', symbolId: 'buttonDef', x: 450, y: 100 },
+  ] }], symbols: [{ id: 'panel', name: 'Panel', elements: [] }, { id: 'buttonDef', name: 'Button', button: true,
+    elements: [{ id: 'skin', type: 'ellipse' }], scriptEvents: [{ on: ['rollOver', 'keyPress'], key: 32, script: 'hello' }] }] };
+  await click('#import-project');
+  await change('project-io-textarea', JSON.stringify(scriptsProject));
+  await click('#project-io-submit');
+  const editCode = async code => {
+    await until("document.querySelector('#script-editor').open && !document.querySelector('#script-code').readOnly", 'code editor opens');
+    await typeCode(code);
+    await click('#script-done');
+  };
+  await click('[data-focus-key="object:art"]');
+  await click('#element-is-button');
+  await change('button-trigger', 'keyDown');
+  await change('button-key', 'A');
+  await change('button-action-type', 'script');
+  await editCode('_root.artRan = 7;');
+  await click('[data-focus-key="object:clip"]');
+  await click('#instance-scripts');
+  await click('#handler-list button');
+  await editCode('_root.clipRan = 1;');
+  await click('#handler-save');
+  await change('symbol-library', 'panel');
+  await click('#symbol-scripts');
+  await click('#handler-add-init');
+  await editCode('_root.initRan = 2;');
+  await click('#handler-save');
+  await change('symbol-library', 'buttonDef');
+  await click('#symbol-scripts');
+  await click('#handler-list button');
+  await editCode('_root.buttonRan = 3;');
+  await click('#handler-save');
+  const scripted = await exportProject();
+  assert.deepEqual(scripted.symbols[1].scriptEvents[0].on, ['rollOver', 'keyPress']);
+  assert.equal(scripted.symbols[1].scriptEvents[0].key, 32);
+  assert.notEqual(scripted.symbols[1].scriptEvents[0].script, scripted.scenes[0].elements[1].scriptEvents[0].script);
+  await click('#preview-button');
+  await until('globalThis.__swoof?.root?.clipRan === 1', 'edited clip handler runs in Preview', game);
+  assert.equal(await game('__swoof.root.initRan'), 2);
+  await js("document.querySelector('#swf-player').focus()");
+  await key('a', 'KeyA', 65);
+  await key(' ', 'Space', 32);
+  assert.deepEqual(await game("[__swoof.root.artRan, __swoof.root.buttonRan]"), [7, 3]);
+  await click('#stop-button');
+
+  const faulty = { id: 'fault', name: 'Player controller', language: 'actionscript', swfVersion: 8,
+    code: 'trace(hero);\ntrace(' };
+  await click('#import-project');
+  await change('project-io-textarea', JSON.stringify({ stage, scripts: [faulty], scenes: [{ id: 'main', durationFrames: 2,
+    elements: [{ id: 'player', name: 'hero', type: 'rectangle' }],
+    events: [{ trigger: 'frameEnter', frame: 1, actions: [{ type: 'script', script: 'fault' }] }] }] }));
+  await click('#project-io-submit');
+  await click('[data-focus-key="object:player"]');
+  await change('element-name', 'runner');
+  assert.match(await js("document.querySelector('#status-message').textContent"), /Player controller refers to hero/);
+  await click('#undo');
+  await click('[data-focus-key="object:player"]');
+  await click('#delete-element');
+  assert.match(await js("document.querySelector('#status-message').textContent"), /Player controller refers to hero/);
+  await click('#preview-button');
+  await until("!document.querySelector('#preview-error-script').hidden", 'Preview offers to open the faulty script');
+  await click('#preview-error-script');
+  assert.equal(await js("document.querySelector('#script-code').selectionStart"), faulty.code.length);
+  await click('#script-cancel');
+  for (const format of ['swf', 'html']) {
+    await click('#export-project');
+    await click('#download-' + format);
+    await until("!document.querySelector('#export-error-script').hidden", format + ' export locates its compile error');
+    await click('#export-error-script');
+    assert.equal(await js("document.querySelector('#script-editor h2').textContent"), faulty.name);
+    assert.equal(await js("document.querySelector('#script-code').selectionStart"), faulty.code.length);
+    if (format === 'swf') await click('#script-cancel');
+  }
+  const classSource = 'class game.Player { function score() { return 33; } }\nifFrameLoaded(1) _root.result = new game.Player().score();';
+  await js(`{ const transfer = new DataTransfer(); transfer.items.add(new File([${JSON.stringify(classSource)}], 'Player.as'));
+    const input = document.querySelector('#script-source-file'); input.files = transfer.files; input.dispatchEvent(new Event('change')); }`);
+  await until("document.querySelector('#script-check').textContent === 'No errors.'", 'class file checks successfully');
+  await click('#script-done');
+  await click('#preview-button');
+  await until('globalThis.__swoof?.root?.result === 33', 'the class loaded from a file runs in Preview', game);
+  await click('#stop-button');
 
   // Leave a project without scripts for the tests that follow.
   await click('#import-project');

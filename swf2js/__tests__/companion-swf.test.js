@@ -44,6 +44,11 @@ function mountExport(bundle, omit, globals = {}, failedScript) {
     addEventListener() {}, removeEventListener() {}, requestAnimationFrame() { return 1; },
     document: {
       baseURI: href,
+      querySelector(selector) {
+        if (selector !== 'meta[name="swoof-external-resources"]') return null;
+        const html = readFileSync(join(bundle, 'index.html'), 'utf8');
+        return { content: html.match(/name="swoof-external-resources" content="([^"]*)"/)[1] };
+      },
       getElementById() { return null; },
       createElement(tag) { return tag === 'script' ? { remove() {} } : { getContext: () => ctx, style: {} }; },
       head: { appendChild(script) {
@@ -263,8 +268,8 @@ it.each(['other/mapped.swf', 'http://ads.example.test/mapped.swf'])(
     expect(requests).toEqual([
       'assets/companion-local-intro/companion-local-intro.js', 'assets/companion-mapped/companion-mapped.js',
     ]);
-    expect(outlinedRects).toContainEqual([5.5, 4.5, 17, 11]);
-    expect(rotations.some(angle => Math.abs(angle) > 0.05)).toBe(true);
+    expect(outlinedRects).toEqual([]);
+    expect(rotations.every(angle => Math.abs(angle) <= 0.05)).toBe(true);
   } finally {
     rmSync(path, { recursive: true, force: true });
   }
@@ -477,7 +482,7 @@ it.each([false, true])('loads a CLI-declared companion URL without an SWF reques
       const beforeLastTick = fallbackClip.currentFrame;
       __swoof_swflib.pulseFrameEvents();
       __swoof_swflib.pulseFrameEvents();
-      const image = await load('sample.png', stage);
+      const image = await load('https://images.example.test/sample.png', stage);
       const cancelled = new Loader();
       let cancelledEvents = 0;
       for (const type of ['progress', 'init', 'complete', 'ioError']) {
@@ -516,11 +521,11 @@ it.each([false, true])('loads a CLI-declared companion URL without an SWF reques
         events: [['open', 0, 0], ['progress', 0, 0], ['init', 0, 0], ['complete', 0, 0]],
         bytes: 0, parameter: 'yes', size: [28, 20, 28, 20], playback: [1, 1, 2, 2, false], relativeLoaded: true,
       },
-      imageWidth: 3, cancelledEvents: 0,
+      imageWidth: 1, cancelledEvents: 0,
     });
     expect(loaded.parameters).toEqual({ fromContext: 'yes' });
     expect(requests).toEqual(['assets/companion-child-one/companion-child-one.js',
-      'assets/companion-child-two/companion-child-two.js', 'sample.png']);
+      'assets/companion-child-two/companion-child-two.js']);
   } finally {
     rmSync(path, { recursive: true, force: true });
   }

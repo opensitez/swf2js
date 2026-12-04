@@ -67,6 +67,42 @@ function event(extra = {}) {
 }
 
 describe('AS3 SimpleButton pointer input', () => {
+  it('sizes a button from its visible state and picks the transformed children of its separate hit state', () => {
+    const harness = createHarness(true);
+    try {
+      const { stage, builtins: { SimpleButton, Shape, Sprite }, canvasListeners, windowListeners } = harness;
+      const state = (left, width) => {
+        const container = new Sprite();
+        const shape = container.addChild(new Shape());
+        shape.x = left;
+        shape.graphics.beginFill(0x224466);
+        shape.graphics.drawRect(0, 0, width, 10);
+        shape.graphics.endFill();
+        return container;
+      };
+      const up = state(2, 30), over = state(2, 20), hit = state(4, 9);
+      hit.x = 3;
+      const button = stage.addChild(new SimpleButton(up, over, null, hit));
+      button.x = 30;
+      button.y = 30;
+      button.scaleX = 2;
+      expect([button.width, button.height]).toEqual([60, 10]);
+      expect(button.hitTestPoint(40, 35, true)).toBe(false);
+      expect(button.hitTestPoint(50, 35, true)).toBe(true);
+      const presses = [];
+      button.addEventListener('mouseDown', e => presses.push(e.currentTarget));
+      const pointer = event({ clientX: 50, clientY: 35, pointerId: 1, pointerType: 'mouse' });
+      canvasListeners.pointermove[0](pointer);
+      expect(button.width).toBe(40);
+      canvasListeners.pointerdown[0](pointer);
+      windowListeners.pointerup[0]({ ...pointer, buttons: 0 });
+      expect(presses).toEqual([button]);
+      expect(hit.parent).toBeNull();
+    } finally {
+      harness.restore();
+    }
+  });
+
   it('drags an AS3 Sprite in parent coordinates until stopped or replaced', () => {
     const harness = createHarness(true);
     try {

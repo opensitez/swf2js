@@ -46,15 +46,16 @@ export function decodeShape(rawData, version = 1) {
 }
 
 /** Decode the paired geometry and styles stored by DefineMorphShape/2. */
-export function decodeMorphShape(rawData, version = 1) {
+export function decodeMorphShape(rawData, version = 1, bitmapReferences) {
   const r = new BitReader(rawData);
   const characterId = r.readUI16();
   const startBounds = r.readRect();
   r.align();
   const endBounds = r.readRect();
   r.align();
+  let startEdgeBounds;
   if (version >= 2) {
-    r.readRect(); r.align(); r.readRect(); r.align();
+    startEdgeBounds = r.readRect(); r.align(); r.readRect(); r.align();
     r.readUB(6); r.readUB(1); r.readUB(1);
   }
   const offset = r.readUI32();
@@ -64,19 +65,25 @@ export function decodeMorphShape(rawData, version = 1) {
   const startFills = [], endFills = [];
   const fillCount = readStyleCount(r);
   for (let i = 0; i < fillCount; i++) {
-    const pair = readMorphFillStyle(r);
+    const pair = readMorphFillStyle(r, bitmapReferences);
     startFills.push(pair.start); endFills.push(pair.end);
   }
   const startLines = [], endLines = [];
   const lineCount = readStyleCount(r);
   for (let i = 0; i < lineCount; i++) {
-    const pair = readMorphLineStyle(r, version >= 2);
+    const pair = readMorphLineStyle(r, version >= 2, bitmapReferences);
     startLines.push(pair.start); endLines.push(pair.end);
   }
 
   const startRecords = readMorphEdges(r, false);
-  if (r.bytePos > endEdgesPos) throw new Error('Morph StartEdges crossed EndEdges offset');
-  r.seek(endEdgesPos);
+  // Some empty DefineMorphShape placeholders omit the offset. Both SHAPE records
+  // are still present in sequence. Keep enforcing the boundary for drawable art.
+  const emptyPlaceholder = offset === 0 && !fillCount && !lineCount && !startRecords.edges.length &&
+    [startBounds, endBounds].every(box => box.xMin === box.xMax && box.yMin === box.yMax);
+  if (!emptyPlaceholder) {
+    if (r.bytePos > endEdgesPos) throw new Error('Morph StartEdges crossed EndEdges offset');
+    r.seek(endEdgesPos);
+  }
   const endRecords = readMorphEdges(r, true);
   if (startRecords.edges.length !== endRecords.edges.length) {
     throw new Error(`Morph edge count mismatch (${startRecords.edges.length}/${endRecords.edges.length})`);
@@ -85,7 +92,8 @@ export function decodeMorphShape(rawData, version = 1) {
   const start = parsedMorphDraws(startRecords, startFills, startLines);
   const end = parsedMorphDraws(endRecords, endFills, endLines, startRecords.styles);
   const paired = alignMorphDraws(start, end);
-  return { characterId, version, startBounds, endBounds, startDraws: paired.start, endDraws: paired.end };
+  return { characterId, version, startBounds, endBounds, ...(startEdgeBounds && { startEdgeBounds }),
+    startDraws: paired.start, endDraws: paired.end };
 }
 
 /** Normalize compatible paired contours to a shared, linearly interpolable path topology. */
@@ -208,7 +216,7 @@ function readStyleCount(r) {
   return count;
 }
 
-function readMorphFillStyle(r) {
+function readMorphFillStyle(r, bitmapReferences) {
   const type = r.readUI8();
   if (type === 0) {
     const a = colorToCss(r.readRGBA()), b = colorToCss(r.readRGBA());
@@ -232,14 +240,16 @@ function readMorphFillStyle(r) {
     return { start, end };
   }
   if (type >= 0x40 && type <= 0x43) {
+    const position = r.bytePos;
     const bitmapId = r.readUI16(), startMatrix = r.readMatrix(), endMatrix = r.readMatrix();
+    bitmapReferences?.push({ id: bitmapId, position });
     const base = { type: 'bitmap', bitmapId, repeat: type === 0x40 || type === 0x42, smoothed: type === 0x40 || type === 0x41 };
     return { start: { ...base, matrix: startMatrix }, end: { ...base, matrix: endMatrix } };
   }
   throw new Error(`Unsupported morph fill style ${type}`);
 }
 
-function readMorphLineStyle(r, v2) {
+function readMorphLineStyle(r, v2, bitmapReferences) {
   const startWidth = r.readUI16(), endWidth = r.readUI16();
   if (v2) {
     const startCap = r.readUB(2), join = r.readUB(2), hasFill = r.readUB(1);
@@ -249,7 +259,7 @@ function readMorphLineStyle(r, v2) {
     r.align();
     const common = { noClose, startCap, endCap, joinStyle: join, miterLimit, noHScale, noVScale, pixelHinting };
     if (hasFill) {
-      const fill = readMorphFillStyle(r);
+      const fill = readMorphFillStyle(r, bitmapReferences);
       return {
         start: { ...common, width: startWidth, color: fill.start.color, fill: fill.start },
         end: { ...common, width: endWidth, color: fill.end.color, fill: fill.end },

@@ -7,7 +7,7 @@ export function createMediaLibrary({ project, makeId, state, placeBitmap, commit
   const el = id => document.getElementById(id);
   const files = el('media-files'), library = el('media-library'), clips = el('timeline-audio');
   const start = el('audio-start'), end = el('audio-end'), loop = el('audio-loop');
-  let loading = false;
+  let loading = 0;
   function selectedAsset() { return project.assets.find(asset => asset.id === library.value); }
   function selectedClip() { return state().timeline.audioClips?.find(clip => clip.id === clips.value); }
   function options(select, items, placeholder) {
@@ -24,7 +24,7 @@ export function createMediaLibrary({ project, makeId, state, placeBitmap, commit
     const assets = project.assets;
     options(library, assets.map(asset => [asset.id, asset.name]), 'No media imported');
     options(clips, (timeline.audioClips ?? []).map(clip => [clip.id,
-      `${assets.find(asset => asset.id === clip.assetId).name} · ${clip.start}–${clip.end}`]), 'No sound clips');
+      `${assets.find(asset => asset.id === clip.assetId).name} · ${clip.soundInfo?.syncStop ? 'Stop at ' + clip.start : clip.start + '–' + clip.end}`]), 'No sound clips');
     const asset = selectedAsset(), clip = selectedClip();
     files.disabled = locked || loading;
     el('media-import').disabled = files.disabled;
@@ -36,6 +36,7 @@ export function createMediaLibrary({ project, makeId, state, placeBitmap, commit
     el('audio-settings').disabled = locked;
     if (clip) {
       start.max = end.max = timeline.durationFrames;
+      end.disabled = loop.disabled = !!clip.soundInfo?.syncStop;
       start.value = clip.start; end.value = clip.end; loop.checked = clip.loop;
     }
     const image = el('media-thumbnail');
@@ -52,12 +53,21 @@ export function createMediaLibrary({ project, makeId, state, placeBitmap, commit
   el('media-import').onclick = () => files.click();
   // Store one file: on the server for saved projects, embedded in the document otherwise.
   async function readFile(file) {
-    const stored = await upload(file);
-    if (!stored) return importAsset(file, makeId('asset'));
-    const asset = { id: makeId('asset'), name: stored.name, kind: stored.kind, type: stored.type,
-      hash: stored.hash, bytes: stored.bytes, src: stored.src };
-    await decodeAsset(asset);
-    return asset;
+    const label = document.createElement('label');
+    const meter = document.createElement('progress');
+    meter.max = Math.max(1, file.size);
+    meter.value = 0;
+    label.append(file.name, meter);
+    el('media-transfers').append(label);
+    const update = bytes => { meter.value = bytes; };
+    try {
+      const stored = await upload(file, update);
+      if (!stored) return await importAsset(file, makeId('asset'), update);
+      const asset = { id: makeId('asset'), name: stored.name, kind: stored.kind, type: stored.type,
+        hash: stored.hash, bytes: stored.bytes, src: stored.src };
+      await decodeAsset(asset);
+      return asset;
+    } finally { label.remove(); }
   }
 
   async function importFiles(batch, { onImported } = {}) {
@@ -65,7 +75,7 @@ export function createMediaLibrary({ project, makeId, state, placeBitmap, commit
     if (!batch.length) return report('Choose image or audio files', true);
     if (state().locked) return;
     const owner = project.assets;
-    loading = true;
+    loading++;
     render();
     const imported = [], failed = [];
     let next = 0, done = 0;
@@ -94,7 +104,7 @@ export function createMediaLibrary({ project, makeId, state, placeBitmap, commit
       }
       if (failed.length) report(failed.join('. '), true);
       else report(`Imported ${imported.map(item => item.name).join(', ')}`);
-    } finally { loading = false; render(); }
+    } finally { loading--; render(); }
   }
   files.onchange = () => {
     const batch = [...files.files];
@@ -143,7 +153,8 @@ export function createMediaLibrary({ project, makeId, state, placeBitmap, commit
     const asset = selectedAsset();
     if (!asset || state().locked) return;
     const owner = [...project.scenes, ...project.symbols].find(timeline =>
-      timeline.elements.some(item => item.assetId === asset.id) || timeline.audioClips?.some(clip => clip.assetId === asset.id));
+      timeline.elements.some(item => item.assetId === asset.id || item.bitmapStroke?.assetId === asset.id) || timeline.audioClips?.some(clip => clip.assetId === asset.id) ||
+      Object.values(timeline.buttonSounds ?? {}).some(cue => cue.assetId === asset.id));
     if (owner) return report(`Remove the placements in ${owner.name} before removing ${asset.name}`, true);
     project.assets = project.assets.filter(item => item !== asset);
     commit();
@@ -153,7 +164,14 @@ export function createMediaLibrary({ project, makeId, state, placeBitmap, commit
     const clip = selectedClip();
     if (!clip || locked) return;
     try {
-      const [next] = readClips([{ ...clip, start: start.valueAsNumber, end: end.valueAsNumber, loop: loop.checked }], timeline, project.assets);
+      const [next] = readClips([{ ...clip, start: start.valueAsNumber, end: clip.soundInfo?.syncStop ? start.valueAsNumber : end.valueAsNumber, loop: loop.checked }], timeline, project.assets);
+      if (next.soundInfo && !next.soundInfo.syncStop) {
+        if (clip.end !== next.end) next.cutAtEnd = true;
+        if (clip.loop !== next.loop) {
+          next.soundInfo.loopCount = next.loop ? 65535 : null;
+          next.cutAtEnd = true;
+        }
+      }
       Object.assign(clip, next);
       commit();
     } catch (error) { report(error.message, true); render(); }

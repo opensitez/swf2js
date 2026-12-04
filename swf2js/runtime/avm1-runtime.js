@@ -1,6 +1,8 @@
-import { avm1KeyPressCode, buttonRecordsFor, compareDisplayDepthPaths, drawPathBounds, findTimelineLabel, frameHasLabel, hasAvm1ButtonHandlers, morphBoundsFor, morphDrawsFor as getMorphDraws, pixelHintPath, pointInStrokePlan as mapStrokePoint, pointOnStroke as strokeContainsPoint, prepareStrokeOutput as planStrokeOutput, transformFillToOutputPixels, transformPathToOutputPixels } from '../transpiler/timeline/timeline-codegen.js';
+import { createXMLNodeClass } from '../../swooflib/xml-node.js';
+import { avm1KeyPressCode, buttonRecordsFor as getButtonRecords, compareDisplayDepthPaths, drawPathBounds, findTimelineLabel, frameHasLabel, hasAvm1ButtonHandlers, morphBoundsFor, morphDrawsFor as getMorphDraws, pixelHintPath, pointInStrokePlan as mapStrokePoint, pointOnStroke as strokeContainsPoint, prepareStrokeOutput as planStrokeOutput, transformFillToOutputPixels, transformPathToOutputPixels } from '../transpiler/timeline/timeline-codegen.js';
 
 // Keep these local names stable when the hit-test functions are emitted as source.
+const buttonRecordsFor = getButtonRecords;
 const pointOnStroke = strokeContainsPoint;
 const pointInStrokePlan = mapStrokePoint;
 const prepareStrokeOutput = planStrokeOutput;
@@ -1040,6 +1042,26 @@ if (typeof STAGE_WIDTH === 'number' && typeof STAGE_HEIGHT === 'number') {
     }
   }
 }
+var Avm1XMLNode = (${createXMLNodeClass.toString()})();
+function avm1TextFieldClass(builtins) {
+  if (!builtins?.TextField || !builtins.StyleSheet) return builtins?.TextField;
+  function LegacyTextField(...args) { return Reflect.construct(builtins.TextField, args); }
+  LegacyTextField.prototype = builtins.TextField.prototype;
+  Object.setPrototypeOf(LegacyTextField, builtins.TextField);
+  LegacyTextField.StyleSheet = class extends builtins.StyleSheet {
+    getStyleNames() { return this.styleNames; }
+    parseCSS(source) { return this._parseCSSRules(source); }
+    load(url) {
+      if (url == null || String(url) === '') return false;
+      return requestAvm1Xml(this, _avm1URLRequest(String(url), 0));
+    }
+    onData(source) {
+      this.loaded = source !== undefined && this.parseCSS(source);
+      this.onLoad?.(this.loaded);
+    }
+  };
+  return LegacyTextField;
+}
 function avm1MoviePackages() {
   var library = avm1FlashPackages && typeof avm1FlashPackages === 'object' ? avm1FlashPackages : null;
   var swoof = library ? Object.create(library) : {};
@@ -1070,7 +1092,7 @@ var globals = {
   Color: Color,
   ColorTransform: typeof ColorTransform !== 'undefined' ? ColorTransform : undefined,
   MovieClip: Avm1MovieClip,
-  TextField: typeof __swoof_swflib !== 'undefined' ? __swoof_swflib.builtins?.TextField : undefined,
+  TextField: typeof __swoof_swflib !== 'undefined' ? avm1TextFieldClass(__swoof_swflib.builtins) : undefined,
   MovieClipLoader: MovieClipLoader,
   XML: Avm1XML,
   XMLNode: Avm1XMLNode,
@@ -1504,7 +1526,18 @@ function _avm1URLRequest(url, method, entries) {
   return { url: url, method: 'GET', body: null };
 }
 
+var _avm1RequestPolicy = typeof __swoof_swflib !== 'undefined' && __swoof_swflib.allowMovieRequest;
+function _avm1AllowsRequest(url, kind) {
+  return !_avm1RequestPolicy || _avm1RequestPolicy(url, kind);
+}
 function _avm1Fetch(request, signal, onStatus) {
+  if (!_avm1AllowsRequest(request.url, 'data request')) {
+    return Promise.resolve().then(function () {
+      signal?.throwIfAborted?.();
+      onStatus?.(200);
+      return { ok: true, status: 200, text: async () => '', arrayBuffer: async () => new ArrayBuffer(0) };
+    });
+  }
   var options = { method: request.method };
   if (signal) options.signal = signal;
   if (request.body != null) {
@@ -1523,54 +1556,6 @@ function _avm1Fetch(request, signal, onStatus) {
     return response;
   });
 }
-
-function Avm1XMLNode(type, value) {
-  this.nodeType = type | 0;
-  this.nodeName = this.nodeType === 1 && value != null ? String(value) : null;
-  this.nodeValue = this.nodeType === 3 && value != null ? String(value) : null;
-  this.childNodes = [];
-  this.attributes = Object.create(null);
-  this.parentNode = null;
-}
-function avm1XmlSibling(node, delta) {
-  var siblings = node.parentNode?.childNodes;
-  return siblings?.[siblings.indexOf(node) + delta] || null;
-}
-Object.defineProperties(Avm1XMLNode.prototype, {
-  firstChild: { get: function () { return this.childNodes[0] || null; } },
-  lastChild: { get: function () { return this.childNodes[this.childNodes.length - 1] || null; } },
-  previousSibling: { get: function () { return avm1XmlSibling(this, -1); } },
-  nextSibling: { get: function () { return avm1XmlSibling(this, 1); } },
-});
-Avm1XMLNode.prototype.appendChild = function (child) {
-  if (!(child instanceof Avm1XMLNode) || this.nodeType !== 1) return;
-  for (var ancestor = this; ancestor; ancestor = ancestor.parentNode) {
-    if (ancestor === child) return;
-  }
-  child.removeNode();
-  child.parentNode = this;
-  this.childNodes.push(child);
-};
-Avm1XMLNode.prototype.removeNode = function () {
-  var siblings = this.parentNode?.childNodes;
-  var index = siblings ? siblings.indexOf(this) : -1;
-  if (index >= 0) siblings.splice(index, 1);
-  this.parentNode = null;
-};
-Avm1XMLNode.prototype.hasChildNodes = function () { return !!this.childNodes.length; };
-function avm1XmlEscape(value) {
-  return String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-}
-Avm1XMLNode.prototype.toString = function () {
-  if (this.nodeType === 3) return avm1XmlEscape(this.nodeValue);
-  var content = this.childNodes.join('');
-  if (!this.nodeName) return content;
-  var start = '<' + this.nodeName;
-  for (var name of Object.keys(this.attributes)) {
-    start += ' ' + name + '="' + avm1XmlEscape(this.attributes[name]).replace(/"/g, '&quot;') + '"';
-  }
-  return content ? start + '>' + content + '</' + this.nodeName + '>' : start + ' />';
-};
 
 function Avm1XML(source) {
   Avm1XMLNode.call(this, 1, null);
@@ -1781,12 +1766,18 @@ function _avm1Navigate(request, target, entries) {
   if (request.method !== 'POST') {
     var navigate = typeof __swoof_swflib !== 'undefined' && __swoof_swflib?.builtins?.navigateToURL;
     if (typeof navigate === 'function') navigate(request, target);
-    else if (typeof window.open === 'function') window.open(request.url, target);
+    else if (typeof window.open === 'function' && _avm1AllowsRequest(request.url, 'navigation')) window.open(request.url, target);
     return;
   }
-  if (typeof document === 'undefined' || !document?.body) return;
+  if (typeof document === 'undefined' || !document?.body || !_avm1AllowsRequest(request.url, 'form submission')) return;
+  if (typeof __swoof_swflib !== 'undefined' && __swoof_swflib.requestMovieNavigation) {
+    __swoof_swflib.requestMovieNavigation(request.url, function (href) { _avm1SubmitForm(href, '_blank', entries); });
+  } else _avm1SubmitForm(request.url, target, entries);
+}
+function _avm1SubmitForm(url, target, entries) {
   var form = document.createElement('form');
-  form.method = 'post'; form.action = request.url; form.target = target; form.hidden = true;
+  form.rel = 'noopener noreferrer';
+  form.method = 'post'; form.action = url; form.target = target; form.hidden = true;
   for (var [name, value] of entries) {
     var input = document.createElement('input');
     input.type = 'hidden'; input.name = name; input.value = value;
@@ -1983,6 +1974,7 @@ function _avm1LoadMovie(clip, request, notify) {
   function load(src) {
     if (!current()) return;
     var image = active.image = new globalThis.Image();
+    if (typeof __swoof_swflib !== 'undefined' && __swoof_swflib.needsMovieAssetCors?.(src)) image.crossOrigin = 'anonymous';
     image.onload = function () {
       if (!current()) return;
       start();
@@ -2032,7 +2024,24 @@ function _avm1LoadMovie(clip, request, notify) {
   var http = /^(?:https?:)?\\/\\//i.test(request.url) ||
     !/^[a-z][a-z\\d+.-]*:/i.test(request.url) && /^https?:$/.test(globalThis.location?.protocol);
   var fetchBytes = request.method !== 'GET' || notify && http;
-  if (fetchBytes && typeof globalThis.fetch === 'function' && globalThis.URL?.createObjectURL) {
+  if (!_avm1AllowsRequest(request.url, 'image')) {
+    Promise.resolve().then(function () {
+      if (!current()) return;
+      start();
+      if (!current()) return;
+      active.status = 200;
+      notify?.('onLoadProgress', [0, 0]);
+      if (!current()) return;
+      var canvas = globalThis.document.createElement('canvas');
+      canvas.width = canvas.height = 1;
+      notify?.('onLoadComplete', statusArgs());
+      if (!current()) return;
+      _avm1CancelMovieLoad(clip);
+      _avm1ReplaceMovie(clip, canvas, request.url);
+      if (typeof clip.onData === 'function') runClipScript(clip, clip.onData);
+      if (avm1MovieProgress.get(clip) === progress) notify?.('onLoadInit', []);
+    });
+  } else if (fetchBytes && typeof globalThis.fetch === 'function' && globalThis.URL?.createObjectURL) {
     if (typeof globalThis.AbortController === 'function') active.controller = new globalThis.AbortController();
     _avm1Fetch(request, active.controller?.signal, function (status) { active.status = status; })
       .then(readImage).catch(fail);
@@ -2711,7 +2720,7 @@ function _avm1HasDrawingSize(clip) {
     !clip._swoofLoadedImage && !clip._swoofMovieUnloaded && !clip._swoofAttachedBitmap;
 }
 
-function _clipBounds(mc, includeBitmapChildren = true) {
+function _clipBounds(mc, includeBitmapChildren = true, mode = 'shape') {
   if (!mc) return { x: 0, y: 0, w: 0, h: 0 };
   var w = +_clipStoredDimension(mc, 'width') || 0;
   var h = +_clipStoredDimension(mc, 'height') || 0;
@@ -2719,8 +2728,8 @@ function _clipBounds(mc, includeBitmapChildren = true) {
   if ((!w || !h) && mc._swoofCharacterId != null && typeof CHARACTERS !== 'undefined') {
     var id = mc._swoofCharacterId;
     var info = CHARACTERS[String(id)];
-    var bounds = info?.morph ? morphBoundsFor(info, mc._swoofMaskRatio) :
-      info?.bounds || (typeof authoredSpriteBounds === 'function' && authoredSpriteBounds(id, mc));
+    var bounds = info?.morph && mode === 'live' ? morphBoundsFor(info, mc._swoofMaskRatio) :
+      info?.bounds || (typeof authoredSpriteBounds === 'function' && authoredSpriteBounds(id, mc, 0, undefined, undefined, mode));
     if (bounds) {
       if (!w) w = bounds.w;
       if (!h) h = bounds.h;
@@ -2754,7 +2763,7 @@ function _mcGetBounds(coordinateSpace) {
   return _avm1GeometryBounds(this, matrix) || { xMin: 0, yMin: 0, xMax: 0, yMax: 0 };
 }
 
-function _avm1GeometryBounds(clip, matrix) {
+function _avm1GeometryBounds(clip, matrix, mode = 'shape') {
   var xMin = Infinity, yMin = Infinity, xMax = -Infinity, yMax = -Infinity;
   function include(bounds, transform) {
     if (!bounds || !(bounds.w || bounds.h)) return;
@@ -2764,7 +2773,7 @@ function _avm1GeometryBounds(clip, matrix) {
   }
   function visit(clip, transform, includeSymbol, depth) {
     if (depth > 24) return;
-    if (includeSymbol) include(_clipBounds(clip, false), transform);
+    if (includeSymbol) include(_clipBounds(clip, false, mode), transform);
     for (var draw of clip._swoofDraws || []) include(drawPathBounds(draw), transform);
     for (var child of Object.values(clip._swoofChildren || {})) {
       if (child?.parent === clip && !child._swoofDetached) visit(child, composeAvm1HitMatrix(transform, _clipMatrix(child)), true, depth + 1);
@@ -2856,16 +2865,16 @@ function _hitTestImpl(mc, a, b, c, visibleOnly, pointIsStage) {
     );
     if (shapeHit != null) return shapeHit;
   }
-  var bounds = _clipHitBounds(mc);
+  var bounds = _clipHitBounds(mc, 'live');
   return bounds.right > bounds.left && bounds.bottom > bounds.top &&
     x >= bounds.left && x <= bounds.right && y >= bounds.top && y <= bounds.bottom;
 }
 
-function _clipHitBounds(clip) {
+function _clipHitBounds(clip, mode = 'shape') {
   var matrix = _clipWorldMatrix(clip);
-  var bounds = _avm1GeometryBounds(clip, matrix);
+  var bounds = _avm1GeometryBounds(clip, matrix, mode);
   return bounds ? { left: bounds.xMin, top: bounds.yMin, right: bounds.xMax, bottom: bounds.yMax } :
-    _avm1TransformBounds(_clipBounds(clip), matrix);
+    _avm1TransformBounds(_clipBounds(clip, true, mode), matrix);
 }
 
 function _clipWorldBounds(mc) {
@@ -5076,6 +5085,18 @@ export const AVM1_RUNTIME_FACTORY_SOURCE = `function createAvm1Runtime(_avm1Host
   } : undefined;
   if (Sound) {
     Sound.prototype = Object.create(HostSound.prototype, { constructor: { value: Sound } });
+    var avm1UrlSounds = new WeakSet();
+    Sound.prototype.loadSound = function (url, streaming) {
+      if (url == null || this._avm1SoundInvalidTarget || this._avm1SoundTarget?._swoofDetached) return;
+      var sound = this;
+      if (!avm1UrlSounds.has(sound)) {
+        avm1UrlSounds.add(sound);
+        sound.addEventListener('complete', function () { sound.onLoad?.(true); });
+        sound.addEventListener('ioError', function () { sound.onLoad?.(false); });
+      }
+      sound.load({ url: String(url) });
+      if (streaming) sound.start();
+    };
     Sound.prototype.play = function () {
       if (this._avm1SoundInvalidTarget || this._avm1SoundTarget?._swoofDetached) return;
       var target = this._avm1SoundTarget, id = this._audio ? null : this._id;

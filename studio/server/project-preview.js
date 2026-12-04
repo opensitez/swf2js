@@ -4,24 +4,29 @@
 import { build } from 'esbuild';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdir, mkdtemp, readdir, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { SymbolTable } from '../../swf2js/decoder/symbol-table.js';
 import { transpileActionScript } from '../../swf2js/transpiler/actionscript.js';
-import { emit } from '../../swf2js/emitter/bundle-emitter.js';
+import { buildDisplayList } from '../../swf2js/transpiler/timeline/display-list.js';
+import { precompileEmbeddedSwfs } from '../../swf2js/emitter/embedded-swf.js';
+import { emit, resolveBundleDir } from '../../swf2js/emitter/bundle-emitter.js';
 import { DiagnosticsCollector } from '../../swf2js/util/diagnostics.js';
 import { parseProjectJson } from '../src/project-io.js';
 import { badRequest, HttpError } from './http.js';
+import { archivedCompanions } from './archive-companions.js';
 import { buildProjectMovie } from './project-movie.js';
 
 const EXTENSIONS = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp', 'audio/mpeg': 'mp3', 'audio/wav': 'wav' };
 
 /** Convert and emit `document`. Returns the folder that holds index.html. */
-export async function buildPreview(document, { readStoredAsset, outDir }) {
-  let project;
+export async function buildPreview(document, { readStoredAsset, outDir, standalone = false, title, externalResources, projectId }) {
+  let project, movieSaveId;
   try {
-    project = parseProjectJson(JSON.stringify(document));
+    const json = JSON.stringify(document);
+    project = parseProjectJson(json);
+    movieSaveId = createHash('sha256').update(projectId ? 'studio-project:' + projectId : 'studio-document:' + json).digest('hex');
   } catch (error) {
     throw badRequest(error.message);
   }
@@ -39,24 +44,52 @@ export async function buildPreview(document, { readStoredAsset, outDir }) {
   };
   const movie = await buildProjectMovie(project, { readAsset });
   const diagnostics = new DiagnosticsCollector();
-  const actionScript = transpileActionScript(movie.tags, diagnostics, {
+  const tags = [...(movie.nativeLibrary?.tags ?? []), ...movie.tags];
+  const actionScript = transpileActionScript(tags, diagnostics, {
     sharedAvm1Runtime: true, sharedAvm2Runtime: true, swfVersion: movie.header.version,
   });
   const hasControls = Object.values(movie.displayList.characters).some(character => character.studioControl);
-  const result = emit({
-    header: movie.header, tags: movie.tags, symbolTable: new SymbolTable(), actionScript,
-    displayList: movie.displayList, assetManifest: movie.assetManifest,
-    embeddedSwfs: [], companionSwfs: [], backgroundColor: movie.backgroundColor,
-  }, path.join(outDir, 'movie.swf'), outDir, diagnostics, { usedNames: new Set(), externalTimelineData: true,
-    beforePlayerScripts: hasControls ? ['controls.js'] : [] });
+  const moviePath = path.join(outDir, 'movie.swf');
   if (hasControls) {
     await build({ entryPoints: [fileURLToPath(new URL('../src/scripted-controls.js', import.meta.url))],
-      outfile: path.join(result.bundleDir, 'controls.js'), bundle: true, format: 'iife', globalName: 'swoofStudioControls' });
+      outfile: path.join(resolveBundleDir(moviePath, outDir), 'controls.js'), bundle: true, format: 'iife', globalName: 'swoofStudioControls' });
   }
-  const assets = path.join(result.bundleDir, 'assets');
-  await mkdir(assets, { recursive: true });
-  for (const file of movie.files) await writeFile(path.join(assets, file.name), file.bytes);
+  if (standalone) {
+    const files = new Map(movie.files.map(file => [`assets/${file.name}`, file.bytes]));
+    for (const asset of movie.assetManifest) {
+      asset.path = `data:${asset.mimeType};base64,${Buffer.from(files.get(asset.path)).toString('base64')}`;
+    }
+  }
+  const symbolTable = movie.nativeLibrary?.symbolTable ?? new SymbolTable();
+  const libraryDisplay = movie.nativeLibrary && buildDisplayList(tags, symbolTable, diagnostics,
+    { sharedAvm1Runtime: true, swfVersion: movie.header.version, legacyButtonScripts: actionScript.legacyButtonScripts });
+  if (libraryDisplay) movie.displayList.characters = { ...libraryDisplay.characters, ...movie.displayList.characters };
+  for (const tag of movie.tags) {
+    if (tag.type === 'DefineBinaryData') symbolTable.set(tag.characterId, tag);
+  }
+  const result = emit({
+    header: movie.header, tags, symbolTable, actionScript, libraryDisplay,
+    displayList: movie.displayList, assetManifest: movie.assetManifest,
+    embeddedSwfs: await precompileEmbeddedSwfs(symbolTable, diagnostics),
+    companionSwfs: await archivedCompanions(movie.nativeLibrary?.sourceHash, diagnostics), backgroundColor: movie.backgroundColor,
+  }, moviePath, outDir, diagnostics, { title, externalResources, movieSaveId, inlineClassicScripts: standalone, externalTimelineData: true,
+    beforePlayerScripts: hasControls ? ['controls.js'] : [] });
+  if (!standalone) {
+    const assets = path.join(result.bundleDir, 'assets');
+    for (const file of movie.files) await writeFile(path.join(assets, file.name), file.bytes);
+  }
   return { folder: result.bundleDir, notes: movie.report };
+}
+
+/** Publish the current project, including its runtime and media, in one HTML file. */
+export async function exportProjectHtml(document, { readStoredAsset, name, externalResources, projectId }) {
+  const outDir = await mkdtemp(path.join(tmpdir(), 'swoof-html-'));
+  try {
+    const { folder, notes } = await buildPreview(document, { readStoredAsset, outDir, standalone: true, title: name, externalResources, projectId });
+    return { bytes: await readFile(path.join(folder, 'index.html')), notes };
+  } finally {
+    await rm(outDir, { recursive: true, force: true });
+  }
 }
 
 const STALE_MS = 24 * 60 * 60 * 1000;
@@ -81,12 +114,12 @@ export function createPreviewStore(scope) {
   }
 
   return {
-    async create(document, readStoredAsset) {
+    async create(document, readStoredAsset, externalResources) {
       await mkdir(cache, { recursive: true, mode: 0o700 });
       await sweep();
       const outDir = await mkdtemp(path.join(cache, 'building-'));
       try {
-        const { folder, notes } = await buildPreview(document, { readStoredAsset, outDir });
+        const { folder, notes } = await buildPreview(document, { readStoredAsset, outDir, externalResources });
         const token = randomBytes(16).toString('hex');
         await rename(folder, path.join(cache, token));
         return { token, notes };

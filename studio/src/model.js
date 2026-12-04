@@ -58,8 +58,16 @@ function readKeyframeValue(keyframe, element, field) {
   return keyframe[field] !== undefined ? keyframe[field] : element[field];
 }
 
+function copyGeometrySettings(pose, key, element) {
+  for (const field of ['starPoints', 'starRadius', 'cornerRadius', 'erasures']) {
+    const value = readKeyframeValue(key, element, field);
+    if (value !== undefined) pose[field] = value;
+  }
+}
+
 function buildKeyframePose(keyframe, element) {
   const pose = { frame: keyframe.frame };
+  copyGeometrySettings(pose, keyframe, element);
   if (keyframe.filters) pose.filters = keyframe.filters;
   if (keyframe.blendMode) pose.blendMode = keyframe.blendMode;
   if (element.type === 'path') {
@@ -95,11 +103,21 @@ function supportedStyleSet(element) {
     : new Set(['stroke', 'strokeWidth', ...labelFields]);
 }
 
+// Project loading and timeline editing keep exposure keys in frame order.
+function keyIndexAt(keys, frame) {
+  let low = 0, high = keys.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (keys[mid].frame <= frame) low = mid + 1;
+    else high = mid;
+  }
+  return Math.max(0, low - 1);
+}
+
 /**
  * Evaluate an element's transform and appearance properties at a 1-based frame.
  */
-export function poseAt(element, frame) {
-  const keys = [...(element.keyframes || [])].sort((a, b) => a.frame - b.frame);
+export function poseAt(element, frame, keys = [...(element.keyframes || [])].sort((a, b) => a.frame - b.frame)) {
   if (keys.length === 0) {
     return buildKeyframePose({ frame }, element);
   }
@@ -107,81 +125,79 @@ export function poseAt(element, frame) {
   if (frame <= keys[0].frame) return buildKeyframePose(keys[0], element);
   if (frame >= keys[keys.length - 1].frame) return buildKeyframePose(keys[keys.length - 1], element);
 
+  const index = keyIndexAt(keys, frame);
+  const from = keys[index];
+  const to = keys[index + 1];
+  if (frame === from.frame || from.blank || to.blank) return buildKeyframePose(from, element);
   const supported = supportedStyleSet(element);
-  for (let index = 0; index < keys.length - 1; index += 1) {
-    const from = keys[index];
-    const to = keys[index + 1];
-    if (frame > to.frame) continue;
-    if (frame === to.frame) return buildKeyframePose(to, element);
-    if (from.blank || to.blank) return buildKeyframePose(from, element);
 
-    const span = to.frame - from.frame;
-    const rawT = span > 0 ? (frame - from.frame) / span : 1;
-    const tween = from.tween || 'linear';
-    const t = applyEasing(tween, rawT);
-    const discreteStep = tween === 'hold' ? 0 : rawT;
+  const span = to.frame - from.frame;
+  const rawT = span > 0 ? (frame - from.frame) / span : 1;
+  const tween = from.tween || 'linear';
+  const t = applyEasing(tween, rawT);
+  const discreteStep = tween === 'hold' ? 0 : rawT;
 
-    const pose = { frame };
-    if (from.filters) pose.filters = from.filters;
-    if (from.blendMode) pose.blendMode = from.blendMode;
-    if (element.type === 'path') {
-      pose.points = from.points ?? element.points;
-      const subpaths = from.subpaths ?? element.subpaths;
-      if (subpaths) pose.subpaths = subpaths;
-    }
-    for (const field of POSE_NUMERIC_FIELDS) {
-      const a = readKeyframeValue(from, element, field);
-      const b = readKeyframeValue(to, element, field);
-      pose[field] = a + (b - a) * t;
-    }
-
-    for (const field of STYLE_COLOR_FIELDS) {
-      const a = readKeyframeValue(from, element, field);
-      const b = readKeyframeValue(to, element, field);
-      const bothSupported = supported.has(field) && from[field] !== undefined && to[field] !== undefined;
-      pose[field] = bothSupported ? lerpHexColor(a, b, t) : (discreteStep >= 1 ? b : a);
-    }
-
-    for (const field of STYLE_NUMERIC_FIELDS) {
-      const a = readKeyframeValue(from, element, field);
-      const b = readKeyframeValue(to, element, field);
-      const bothSupported = supported.has(field) && typeof from[field] === 'number' && typeof to[field] === 'number';
-      pose[field] = bothSupported ? a + (b - a) * t : (discreteStep >= 1 ? b : a);
-    }
-
-    for (const field of STYLE_DISCRETE_FIELDS) {
-      const a = readKeyframeValue(from, element, field);
-      const b = readKeyframeValue(to, element, field);
-      pose[field] = discreteStep >= 1 ? b : a;
-    }
-    if (readKeyframeValue(discreteStep >= 1 ? to : from, element, 'mirror')) pose.mirror = true;
-    const colorTransform = tween === 'hold'
-      ? readKeyframeValue(from, element, 'colorTransform')
-      : lerpColorTransform(readKeyframeValue(from, element, 'colorTransform'), readKeyframeValue(to, element, 'colorTransform'), t);
-    if (colorTransform) pose.colorTransform = colorTransform;
-
-    for (const field of Object.keys(appearanceKinds)) {
-      const a = readKeyframeValue(from, element, field);
-      const b = readKeyframeValue(to, element, field);
-      if (a === undefined) continue;
-      if (!a || a.type !== b?.type || t === 0) {
-        pose[field] = a;
-        continue;
-      }
-      const value = { type: a.type };
-      for (const name of appearanceKinds[field][a.type].fields) {
-        value[name] = typeof a[name] === 'number'
-          ? a[name] + (b[name] - a[name]) * t
-          : lerpHexColor(a[name], b[name], t);
-      }
-      if (a.stops) value.stops = a.stops;
-      if (a.matrix) value.matrix = a.matrix;
-      pose[field] = value;
-    }
-    return pose;
+  const pose = { frame };
+  copyGeometrySettings(pose, from, element);
+  if (from.filters) pose.filters = from.filters;
+  if (from.blendMode) pose.blendMode = from.blendMode;
+  if (element.type === 'path') {
+    pose.points = from.points ?? element.points;
+    const subpaths = from.subpaths ?? element.subpaths;
+    if (subpaths) pose.subpaths = subpaths;
+  }
+  for (const field of POSE_NUMERIC_FIELDS) {
+    const a = readKeyframeValue(from, element, field);
+    const b = readKeyframeValue(to, element, field);
+    pose[field] = a + (b - a) * t;
   }
 
-  return buildKeyframePose(keys[keys.length - 1], element);
+  for (const field of STYLE_COLOR_FIELDS) {
+    const a = readKeyframeValue(from, element, field);
+    const b = readKeyframeValue(to, element, field);
+    const bothSupported = supported.has(field) && from[field] !== undefined && to[field] !== undefined;
+    pose[field] = bothSupported ? lerpHexColor(a, b, t) : (discreteStep >= 1 ? b : a);
+  }
+
+  for (const field of STYLE_NUMERIC_FIELDS) {
+    const a = readKeyframeValue(from, element, field);
+    const b = readKeyframeValue(to, element, field);
+    const bothSupported = supported.has(field) && typeof from[field] === 'number' && typeof to[field] === 'number';
+    pose[field] = bothSupported ? a + (b - a) * t : (discreteStep >= 1 ? b : a);
+  }
+
+  for (const field of STYLE_DISCRETE_FIELDS) {
+    const a = readKeyframeValue(from, element, field);
+    const b = readKeyframeValue(to, element, field);
+    pose[field] = discreteStep >= 1 ? b : a;
+  }
+  if (readKeyframeValue(discreteStep >= 1 ? to : from, element, 'mirror')) pose.mirror = true;
+  const colorTransform = tween === 'hold'
+    ? readKeyframeValue(from, element, 'colorTransform')
+    : lerpColorTransform(readKeyframeValue(from, element, 'colorTransform'), readKeyframeValue(to, element, 'colorTransform'), t);
+  if (colorTransform) pose.colorTransform = colorTransform;
+
+  for (const field of Object.keys(appearanceKinds)) {
+    const a = readKeyframeValue(from, element, field);
+    const b = readKeyframeValue(to, element, field);
+    if (a === undefined) continue;
+    if (!a || a.type !== b?.type || t === 0) {
+      pose[field] = a;
+      continue;
+    }
+    const value = { type: a.type };
+    for (const name of appearanceKinds[field][a.type].fields) {
+      value[name] = typeof a[name] === 'number'
+        ? a[name] + (b[name] - a[name]) * t
+        : lerpHexColor(a[name], b[name], t);
+    }
+    if (a.stops) value.stops = a.stops;
+    if (a.matrix) value.matrix = a.matrix;
+    if (a.spreadMethod) value.spreadMethod = a.spreadMethod;
+    if (a.interpolationMethod) value.interpolationMethod = a.interpolationMethod;
+    pose[field] = value;
+  }
+  return pose;
 }
 
 /**
@@ -199,7 +215,7 @@ export function ensureKeyframe(element, frame) {
 
 export function visibleAt(element, frame) {
   const keys = element.keyframes;
-  const key = keys.findLast(key => key.frame <= frame) ?? keys[0];
+  const key = keys[keyIndexAt(keys, frame)];
   return !key?.blank;
 }
 

@@ -1,6 +1,9 @@
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { createHash } from 'node:crypto';
+import * as zlib from 'node:zlib';
+import { get } from 'node:http';
 import { mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -24,7 +27,7 @@ const WAV = (() => {
 let dir, server, base;
 before(async () => {
   dir = await mkdtemp(path.join(tmpdir(), 'studio-api-'));
-  server = createStudioServer({ projectsDir: dir, limits: { assetLimit: 4096, swfLimit: 4096 } });
+  server = createStudioServer({ projectsDir: dir, limits: { assetLimit: 4096, swfLimit: 4096, jsonLimit: 128 * 1024 } });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   base = `http://127.0.0.1:${server.address().port}`;
@@ -71,6 +74,68 @@ describe('Studio project API', () => {
     assert.deepEqual(Object.keys(loaded.body.parts.scenes), documentOf().scenes.map(scene => scene.id));
     const again = await api('POST', '/api/projects', { name: 'Space Mission', project: documentOf() });
     assert.equal(again.body.id, 'space-mission-2');
+  });
+
+  it('negotiates JSON response encoding and honors exclusions and priorities', async () => {
+    const cases = [
+      ['gzip', 'gzip', zlib.gunzipSync],
+      ['gzip;q=0.8, br', 'br', zlib.brotliDecompressSync],
+      ['br;q=0, gzip', 'gzip', zlib.gunzipSync],
+      ['br;q=0.4, identity;q=1', null, value => value],
+      ['identity', null, value => value],
+    ];
+    if (zlib.zstdDecompressSync) cases.push(['gzip, br, zstd', 'zstd', zlib.zstdDecompressSync]);
+    for (const [accept, expected, decode] of cases) {
+      // Read raw HTTP bytes: fetch automatically decompresses recognized codings.
+      const req = get(base + '/api/projects', { headers: { 'Accept-Encoding': accept } });
+      const [res] = await once(req, 'response');
+      assert.equal(res.headers['content-encoding'] ?? null, expected);
+      assert.equal(res.headers.vary, 'Accept-Encoding');
+      const chunks = [];
+      for await (const chunk of res) chunks.push(chunk);
+      assert.ok(JSON.parse(decode(Buffer.concat(chunks))).projects.length);
+    }
+    const none = await fetch(base + '/api/projects', { headers: { 'Accept-Encoding': '*;q=0' } });
+    assert.equal(none.status, 406);
+  });
+
+  it('returns ordered manifest entries and privately caches their exact immutable bytes', async () => {
+    const url = '/api/projects/space-mission';
+    const response = await api('GET', url + '?view=manifest');
+    assert.equal(response.body.project, undefined);
+    const { manifest } = response.body;
+    const expected = documentOf();
+    assert.deepEqual(manifest.scenes.map(entry => entry.id), expected.scenes.map(scene => scene.id));
+    for (const [index, { hash }] of manifest.scenes.entries()) {
+      const res = await fetch(base + url + '/parts/' + hash);
+      const bytes = Buffer.from(await res.arrayBuffer());
+      assert.equal(createHash('sha256').update(bytes).digest('hex'), hash);
+      assert.deepEqual(JSON.parse(bytes), expected.scenes[index]);
+      assert.match(res.headers.get('cache-control'), /private.*immutable/);
+      assert.equal(res.headers.get('vary'), 'Accept-Encoding');
+      const cached = await fetch(base + url + '/parts/' + hash, { headers: { 'If-None-Match': res.headers.get('etag') } });
+      assert.equal(cached.status, 304);
+    }
+    assert.equal((await api('GET', url + '/parts/..%2Fproject.json')).status, 404);
+    assert.equal((await api('GET', url + '/parts/' + '0'.repeat(64))).status, 404);
+  });
+
+  it('accepts gzipped project and journal writes and limits their expanded size', async () => {
+    const headers = { 'Content-Encoding': 'gzip', 'Content-Type': 'application/json' };
+    const pack = value => zlib.gzipSync(JSON.stringify(value));
+    const doc = documentOf();
+    const created = await api('POST', '/api/projects', pack({ name: 'Compressed', project: doc }), headers);
+    assert.equal(created.status, 201);
+    const url = '/api/projects/' + created.body.id;
+    assert.equal((await api('POST', url + '/journal', pack({ base: 1, seq: 1, ops: [] }), headers)).status, 200);
+    const body = partsOf(doc);
+    const revisionHeaders = { ...headers, 'If-Match': '"1"' };
+    assert.equal((await api('PUT', url, pack({ ...body, name: 'x'.repeat(150000) }), revisionHeaders)).status, 413);
+    assert.equal((await api('POST', url + '/journal', pack({ ops: ['x'.repeat(150000)] }), headers)).status, 413);
+    assert.equal((await api('PUT', url, Buffer.from('broken'), revisionHeaders)).status, 400);
+    assert.equal((await api('PUT', url, pack(body), { ...revisionHeaders, 'Content-Encoding': 'other' })).status, 415);
+    assert.equal((await api('PUT', url, pack(body), revisionHeaders)).status, 200);
+    assert.equal((await api('GET', url + '?view=manifest')).body.journal.length, 0);
   });
 
   it('saves only changed parts and rejects stale revisions', async () => {

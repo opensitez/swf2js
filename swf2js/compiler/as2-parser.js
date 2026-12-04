@@ -21,7 +21,6 @@ const KEYWORDS = new Set([
   'break', 'case', 'catch', 'continue', 'default', 'delete', 'do', 'else', 'false', 'finally', 'for',
   'function', 'if', 'in', 'instanceof', 'new', 'null', 'return', 'switch', 'this', 'throw', 'true',
   'try', 'typeof', 'var', 'void', 'while', 'with',
-  // AS2 class syntax: reserved so that it fails clearly until classes are supported.
   'class', 'interface', 'extends', 'implements', 'import',
 ]);
 
@@ -190,7 +189,7 @@ export function parse(source) {
     return node('VariableDeclaration', token, { declarations });
   }
 
-  function functionRest(token, { declaration }) {
+  function functionRest(token, { declaration, signature = false }) {
     let id = null;
     if (peek().type === 'name') id = identifier();
     else if (declaration) fail('Expected a function name');
@@ -203,8 +202,53 @@ export function parse(source) {
     }
     next();
     typeAnnotation();
-    const body = block();
-    return node(declaration ? 'FunctionDeclaration' : 'FunctionExpression', token, { id, params, body: body.body });
+    const body = signature ? (semicolon(), []) : block().body;
+    return node(declaration ? 'FunctionDeclaration' : 'FunctionExpression', token, { id, params, body });
+  }
+
+  function qualifiedName(wildcard = false) {
+    const parts = [identifier().name];
+    while (at('.')) {
+      next();
+      if (wildcard && at('*')) { next(); parts.push('*'); break; }
+      parts.push(identifier().name);
+    }
+    return parts;
+  }
+
+  function classDeclaration(token) {
+    const name = qualifiedName(), interfaces = [], members = [];
+    const isInterface = token.value === 'interface';
+    let base = null;
+    if (at('extends')) {
+      next();
+      if (isInterface) { do { interfaces.push(qualifiedName()); } while (at(',') && next()); }
+      else base = qualifiedName();
+    }
+    if (!isInterface && at('implements')) {
+      next();
+      do { interfaces.push(qualifiedName()); } while (at(',') && next());
+    }
+    expect('{');
+    while (!at('}')) {
+      if (at(';')) { next(); continue; }
+      let isStatic = false;
+      while (peek().type === 'name' && ['public', 'private', 'static'].includes(peek().value)) {
+        if (next().value === 'static') isStatic = true;
+      }
+      const member = peek();
+      if (at('var')) {
+        next();
+        for (const field of variableDeclaration(member).declarations) members.push({ ...field, isStatic });
+        semicolon();
+      } else if (at('function')) {
+        next();
+        const accessor = ['get', 'set'].includes(peek().value) && peek(1).type === 'name' ? next().value : null;
+        members.push({ ...functionRest(member, { declaration: true, signature: isInterface }), accessor, isStatic });
+      } else fail('Expected a class field or method');
+    }
+    next();
+    return node('ClassDeclaration', token, { name, base, interfaces, members, isInterface });
   }
 
   function statement() {
@@ -226,6 +270,15 @@ export function parse(source) {
       expect(')');
       return node('TellTargetStatement', token, { target, body: statement() });
     }
+    if (at('ifFrameLoaded', 'name') && peek(1).value === '(') {
+      next();
+      const list = args();
+      if (list.length < 1 || list.length > 2) fail('ifFrameLoaded takes a frame and an optional scene', token);
+      const body = statement();
+      const alternate = at('else') ? (next(), statement()) : null;
+      return node('IfFrameLoadedStatement', token, { frame: list.at(-1), scene: list.length === 2 ? list[0] : null, body, alternate });
+    }
+    if (at('dynamic', 'name') && peek(1).value === 'class') { next(); return classDeclaration(next()); }
     if (token.type !== 'keyword') return expressionStatement();
     switch (token.value) {
       case 'var': {
@@ -354,9 +407,12 @@ export function parse(source) {
         expect(')');
         return node('WithStatement', token, { object, body: statement() });
       }
-      case 'class': case 'interface': case 'import':
-        fail(`${token.value} is not supported yet: write the code in frame or event scripts`);
-      // falls through (fail throws)
+      case 'class': case 'interface':
+        next(); return classDeclaration(token);
+      case 'import': {
+        next(); const name = qualifiedName(true); semicolon();
+        return node('ImportDeclaration', token, { name });
+      }
       default:
         return expressionStatement();
     }

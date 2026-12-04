@@ -63,6 +63,13 @@ export function transpileAvm1(bytecode, diagnostics, opts = {}) {
   return transpileAvm1WithMeta(bytecode, diagnostics, opts).js;
 }
 
+/** Instruction boundaries and control transfers seen from a linked handler's original entry. */
+export function reachableAvm1Actions(bytes, entryOffset) {
+  const context = new Avm1Context(bytes, null, []);
+  context.entryOffset = entryOffset;
+  return context._collectReachable().instructions;
+}
+
 /**
  * Pass 1 (decode+CFG) + Pass 2 (rewrite/shapes).
  *
@@ -653,10 +660,12 @@ class Avm1Context {
   _execOp({ op, data, nextPc: pos, bodyBytes = null, seekPlayback }) {
     switch (op) {
 
-      // ---- Reserved action code ----
+      // Flash skips these records. The decoder has already consumed the full declared
+      // length of ActionStrictMode, including padding written by older SWF authoring tools.
+      case OP.StrictMode:
+      case OP.Reserved01:
+      case OP.Reserved02:
       case OP.Reserved03:
-        // Reserved AVM1 action byte; no payload or stack effect. Some Boxhead 2
-        // branches land here inside an ActionPush length field, followed by End.
         break;
 
       // ---- Push ----

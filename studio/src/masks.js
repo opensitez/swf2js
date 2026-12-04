@@ -1,5 +1,9 @@
 import { hasVectorFill } from './vector-style.js';
 
+export function canMask(element) {
+  return !!element && (hasVectorFill(element) || element.type === 'symbol');
+}
+
 // Mask references are local to a timeline, independent of layer and paint order.
 export function maskSources(timeline) {
   return new Set(timeline.elements.map(element => element.maskId).filter(Boolean));
@@ -35,7 +39,7 @@ export function maskCandidates(timeline, target) {
     excluded.add(id);
     for (const child of children.get(id) ?? []) pending.push(child);
   }
-  return timeline.elements.filter(item => hasVectorFill(item) && !excluded.has(item.id));
+  return timeline.elements.filter(item => canMask(item) && !excluded.has(item.id));
 }
 
 export function validateMasks(timeline) {
@@ -48,8 +52,8 @@ export function validateMasks(timeline) {
       if (seen.has(element.id)) throw new Error(`Mask cycle in ${timeline.name} at ${element.name}`);
       seen.add(element.id);
       const source = byId.get(element.maskId);
-      if (!source || !hasVectorFill(source)) {
-        throw new Error(`Mask for ${element.name} must reference a closed vector in the same timeline`);
+      if (!canMask(source)) {
+        throw new Error(`Mask for ${element.name} must reference a symbol or closed vector in the same timeline`);
       }
       element = source;
     }

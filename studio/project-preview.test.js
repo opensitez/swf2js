@@ -12,12 +12,14 @@ import { parse } from '../swf2js/parser/swf-parser.js';
 import { encodeSoundStreamSegments } from '../swf2js/emitter/asset-encoder.js';
 import { decode, decodeTag } from '../swf2js/decoder/tag-decoder.js';
 import { buildDisplayList } from '../swf2js/transpiler/timeline/display-list.js';
+import { linkedActionSource } from '../swf2js/transpiler/actionscript.js';
 import { DiagnosticsCollector } from '../swf2js/util/diagnostics.js';
 import { isEncodablePath } from '../swooflib/path-stream.js';
 import { createStudioServer } from './server.js';
 import { convertSwf } from './server/swf-import.js';
 import { buildProjectMovie } from './server/project-movie.js';
 import { buildPreview } from './server/project-preview.js';
+import { exportProjectSwf } from './server/swf-export.js';
 import { parseProjectJson, serializeProject } from './src/project-io.js';
 
 const demos = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../demos');
@@ -38,6 +40,27 @@ const original = async name => {
   return buildDisplayList(tags, symbolTable, diagnostics, { swfVersion: doc.header.version });
 };
 const noAssets = { readAsset: async () => null };
+
+const artThief = new URL('../archive/Kongregate-Archiver/art-thief.swf', import.meta.url);
+it('keeps Art Thief’s long frame action entry and both original records in Preview and native SWF', { skip: !existsSync(artThief) }, async () => {
+  const bytes = await readFile(artThief);
+  const diagnostics = new DiagnosticsCollector();
+  const decodeMovie = async data => decode((await parse(data, diagnostics)).doc, diagnostics);
+  function longAction(tags) {
+    const i = tags.findIndex((tag, index) => tag.type === 'DoAction' && tags[index - 1]?.code === 253 && tags[index - 1].data.length > 32767);
+    assert.ok(i > 0);
+    const action = linkedActionSource(tags[i].bytecode, tags[i - 1]);
+    return { entryOffset: action.entryOffset, bytes: Buffer.from(action.bytecode) };
+  }
+  const original = longAction((await decodeMovie(bytes)).tags);
+  assert.equal(original.entryOffset, 33569);
+  const { project } = await convertSwf(bytes, { name: 'Art Thief', storeMedia });
+  const saved = parseProjectJson(serializeProject(project));
+  const preview = await buildProjectMovie(saved, noAssets);
+  assert.deepEqual(longAction(preview.tags), original);
+  const published = await exportProjectSwf(saved);
+  assert.deepEqual(longAction((await decodeMovie(published.bytes)).tags), original);
+});
 
 /** Named instances, sprite frame counts, and text variables of a display list. */
 function outline(displayList) {
@@ -254,10 +277,10 @@ describe('Flash games keep their events', { skip: !existsSync(archive) && 'archi
     assert.ok(audio.every(entry => entry.sampleRate > 0 && entry.sampleCount > 0 && movie.files.some(file => entry.path === `assets/${file.name}`)));
     const exported = movie.tags.filter(tag => tag.type === 'ExportAssets').flatMap(tag => tag.assets);
     for (const name of linkage) assert.ok(audio.some(entry => exported.some(asset => asset.id === entry.id && asset.name === name)), name);
-    // A symbol's clips start (and stop) their sound on that symbol's own frames.
+    // A symbol's original StartSound plays once when the source supplied no loop count.
     const symbolCues = Object.values(movie.displayList.characters).filter(c => c.type === 'sprite')
       .flatMap(sprite => sprite.frames.flatMap(frame => frame.sounds ?? []));
-    assert.ok(symbolCues.some(cue => audio.some(entry => entry.id === cue.soundId) && cue.soundInfo.loopCount >= 1));
+    assert.ok(symbolCues.some(cue => audio.some(entry => entry.id === cue.soundId) && !cue.soundInfo.syncStop && cue.soundInfo.loopCount === null));
   });
 
   it('Motherload keeps clips scaled to almost nothing visible to its scripts', async () => {
@@ -406,5 +429,31 @@ describe('preview route', () => {
   it('rejects an invalid project', async () => {
     const response = await fetch(`${base}/api/preview`, { method: 'POST', body: JSON.stringify({ project: { scenes: 3 } }) });
     assert.equal(response.status, 400);
+  });
+
+  it('downloads HTML with unsaved edits and stored media embedded', async () => {
+    const audio = 'data:audio/mpeg;base64,' + Buffer.from('ID3 audio transport test').toString('base64');
+    const project = { stage: { width: 400, height: 300, frameRate: 12 },
+      scenes: [{ id: 'main', durationFrames: 1, elements: [], audioClips: [{ id: 'clip', assetId: 'tone', start: 1, end: 1 }] }],
+      assets: [{ id: 'tone', name: 'tone.mp3', kind: 'audio', data: audio }] };
+    const post = (url, body) => fetch(base + url, { method: 'POST', body: JSON.stringify(body), headers: { 'Content-Type': 'application/json' } });
+    const created = await post('/api/projects', { name: 'Demo', project });
+    assert.equal(created.status, 201);
+    const { id } = await created.json();
+    const { project: edited } = await (await fetch(base + '/api/projects/' + id)).json();
+    assert.ok(edited.assets[0].hash);
+    edited.stage.width = 640;
+    const response = await post('/api/export/html', { project: edited, projectId: id, name: 'Café: <Cut>' });
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get('content-type'), /^text\/html/);
+    assert.equal(decodeURIComponent(response.headers.get('content-disposition')), "attachment; filename*=UTF-8''Café- -Cut-.html");
+    const html = await response.text();
+    assert.match(html, /<title>Café: &lt;Cut&gt;<\/title>/);
+    assert.match(html, /<canvas id="stage" width="640"/);
+    const scripts = [...html.matchAll(/<script src="([^"]+)"><\/script>/g)].map(match => {
+      assert.ok(match[1].startsWith('data:text/javascript;base64,'));
+      return Buffer.from(match[1].split(',')[1], 'base64').toString();
+    });
+    assert.ok(scripts.some(script => script.includes(audio)));
   });
 });

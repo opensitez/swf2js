@@ -1,9 +1,14 @@
+import { Matrix } from '../../swooflib/geom.js';
+
+const gradients = {
+  linear: { label: 'Linear gradient', fields: ['endColor', 'angle'] },
+  radial: { label: 'Radial gradient', fields: ['endColor', 'focus'] },
+};
+
 // Each kind lists the parameters persisted in project JSON and shown in Properties.
 export const appearanceKinds = {
-  gradient: {
-    linear: { label: 'Linear gradient', fields: ['endColor', 'angle'] },
-    radial: { label: 'Radial gradient', fields: ['endColor', 'focus'] },
-  },
+  gradient: gradients,
+  strokeGradient: gradients,
   effect: {
     blur: { label: 'Blur', fields: ['blurX', 'blurY'] },
     glow: { label: 'Glow', fields: ['blurX', 'blurY', 'color', 'alpha'] },
@@ -50,13 +55,20 @@ export function readAppearance(property, raw, label = property) {
     }
     result[name] = value;
   }
-  if (property === 'gradient' && raw.stops !== undefined) result.stops = readGradientStops(raw.stops, `${label}.stops`);
-  if (property === 'gradient' && raw.matrix !== undefined) {
+  if (kinds === gradients && raw.stops !== undefined) result.stops = readGradientStops(raw.stops, `${label}.stops`);
+  if (kinds === gradients && raw.matrix !== undefined) {
     const matrix = raw.matrix;
     if (typeof matrix !== 'object' || matrix === null || ['a', 'b', 'c', 'd', 'tx', 'ty'].some(key => !Number.isFinite(matrix[key]) || Math.abs(matrix[key]) > 1e4)) {
       throw new Error(`${label}.matrix must hold numbers a, b, c, d, tx, ty`);
     }
     result.matrix = { a: matrix.a, b: matrix.b, c: matrix.c, d: matrix.d, tx: matrix.tx, ty: matrix.ty };
+  }
+  if (kinds === gradients) {
+    for (const [name, values] of [['spreadMethod', ['pad', 'reflect', 'repeat']], ['interpolationMethod', ['rgb', 'linearRGB']]]) {
+      if (raw[name] === undefined) continue;
+      if (!values.includes(raw[name])) throw new Error(`${label}.${name} is invalid`);
+      result[name] = raw[name];
+    }
   }
   return result;
 }
@@ -100,4 +112,31 @@ export function gradientStops(pose) {
     alphas: stops.map(stop => stop.alpha),
     ratios: stops.map(stop => Math.round(stop.ratio * 255)),
   };
+}
+
+
+export function beginVectorFill(graphics, pose, asLine = false) {
+  const start = parseInt(pose.fill.slice(1), 16);
+  const gradient = pose.gradient;
+  if (!gradient) return graphics.beginFill(start);
+  const placed = gradientPlacement(pose);
+  const box = placed ? new Matrix(placed.a, placed.b, placed.c, placed.d, placed.tx, placed.ty) : new Matrix();
+  if (!placed && gradient.type === 'linear') {
+    const angle = gradient.angle * Math.PI / 180;
+    const span = pose.width * Math.abs(Math.cos(angle)) + pose.height * Math.abs(Math.sin(angle));
+    box.createGradientBox(span, span, angle, -span / 2, -span / 2);
+  } else if (!placed) {
+    box.createGradientBox(pose.width, pose.height, 0, -pose.width / 2, -pose.height / 2);
+  }
+  const { colors, alphas, ratios } = gradientStops(pose);
+  const method = asLine ? 'lineGradientStyle' : 'beginGradientFill';
+  graphics[method](gradient.type, colors, alphas, ratios, box, gradient.spreadMethod, gradient.interpolationMethod, gradient.focus ?? 0);
+}
+
+// Older projects omit these shape options. Their defaults reproduce the original geometry.
+export function shapePropertyValue(property, pose) {
+  if (pose[property] !== undefined) return pose[property];
+  if (property === 'starPoints') return 5;
+  if (property === 'starRadius') return 100 * .42 / .88;
+  if (property === 'cornerRadius') return Math.min(10, pose.width * .075, pose.height * .075);
 }

@@ -143,17 +143,6 @@ projectFile.addEventListener('change', async () => {
     message.hidden = false;
   }
 });
-document.querySelector('#download-project').addEventListener('click', () => {
-  const url = URL.createObjectURL(new Blob([projectJson.value], { type: 'application/json' }));
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = 'swoof-project.json';
-  document.body.append(link);
-  link.click();
-  link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 10000);
-});
-
 let hadSelection;
 function syncProperties() {
   const selected = !elementForm.hidden;

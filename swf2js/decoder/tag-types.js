@@ -54,6 +54,7 @@ export const TAG = {
   FileAttributes:         69,
   PlaceObject3:           70,
   ImportAssets2:          71,
+  DoABCDefine:            72,
   DefineFontAlignZones:   73,
   CSMTextSettings:        74,
   DefineFont3:            75,
@@ -256,3 +257,6 @@ export const TAG = {
  */
 
 export {};
+
+// The four SOUNDINFO slots in DefineButtonSound use this fixed file order.
+export const BUTTON_SOUND_TRANSITIONS = ['overUpToIdle', 'idleToOverUp', 'overUpToOverDown', 'overDownToOverUp'];

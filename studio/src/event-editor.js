@@ -1,9 +1,9 @@
 import { controlDefinitions } from '../../swooflib/control-definitions.js';
 import { authoredEventActions, normalizeEvents, objectAction } from './frame-events.js';
-import { defaultScriptVersion } from './script-editor.js';
-import { scriptUseCount } from './scripts.js';
+import { applyScriptDrafts, editAttachedScript } from './script-editor.js';
 
-export function createEventEditor({ project, commit, editScript, makeId }) {
+export function createEventEditor(context) {
+  const { project, commit } = context;
   const dialog = document.querySelector('#event-editor');
   const trigger = dialog.querySelector('#event-trigger');
   const list = dialog.querySelector('#event-actions');
@@ -55,20 +55,8 @@ export function createEventEditor({ project, commit, editScript, makeId }) {
         const name = script?.name ?? action.script;
         label.textContent = `Run script: ${name}${scriptDrafts.has(action.script) ? ' (edited)' : ''}`;
         row.append(label, button('Edit', `Edit script ${name}`, async () => {
-          const uses = scriptDrafts.has(action.script) ? 1 : scriptUseCount(project, action.script);
-          const title = `${name} · ActionScript${uses > 1 ? ` (used in ${uses} places; changes apply here only)` : ''}`;
-          const result = await editScript(scriptFor(action.script), title);
-          if (result) {
-            const base = scriptFor(action.script);
-            // The import stores identical scripts once. When other places run this one, the edit
-            // becomes a copy for this action only, so nothing else changes behind the author's back.
-            const id = !scriptDrafts.has(base.id) && scriptUseCount(project, base.id) > 1 ? makeId('script') : base.id;
-            // An edited imported script becomes ActionScript, keeping its ID (or its name) and SWF version.
-            scriptDrafts.set(id, {
-              id, ...(base.name ? { name: base.name } : {}), language: 'actionscript', swfVersion: base.swfVersion, code: result.code,
-            });
-            action.script = id;
-          }
+          const id = await editAttachedScript(context, scriptDrafts, action.script, name);
+          if (id) action.script = id;
           render(index);
         }, !script));
       } else {
@@ -112,11 +100,9 @@ export function createEventEditor({ project, commit, editScript, makeId }) {
   trigger.onchange = render;
   dialog.querySelector('#event-add').onclick = () => { current().push({ type: 'stop' }); render(current().length - 1); };
   dialog.querySelector('#event-add-script').onclick = async () => {
-    const id = makeId('script');
-    const script = { id, name: source ? `${source.name} ${trigger.value}` : `${timeline.name} frame ${frame}`, language: 'actionscript', swfVersion: defaultScriptVersion(project), code: '' };
-    const result = await editScript(script, `${script.name} · ActionScript`);
-    if (!result) return;
-    scriptDrafts.set(id, { ...script, code: result.code });
+    const name = source ? `${source.name} ${trigger.value}` : `${timeline.name} frame ${frame}`;
+    const id = await editAttachedScript(context, scriptDrafts, null, name);
+    if (!id) return;
     current().push({ type: 'script', script: id });
     render(current().length - 1);
   };
@@ -132,12 +118,7 @@ export function createEventEditor({ project, commit, editScript, makeId }) {
       else events.push(type === 'timelineStart' ? { trigger: type, actions } : { trigger: type, frame, actions });
     }
     const scripts = project.scripts;
-    if (scriptDrafts.size) {
-      const kept = (scripts ?? []).map(item => scriptDrafts.get(item.id) ?? item);
-      const added = [...scriptDrafts.values()].filter(item => !scripts?.some(existing => existing.id === item.id)
-        && Object.values(drafts).some(actions => actions.some(action => action.script === item.id)));
-      project.scripts = [...kept, ...added];
-    }
+    applyScriptDrafts(project, scriptDrafts, new Set(Object.values(drafts).flat().map(action => action.script)));
     try {
       const next = normalizeEvents(events, timeline, project);
       if (next.length) timeline.events = next;

@@ -90,6 +90,7 @@ export function installStageGuides(viewport, stage) {
   });
   viewport.addEventListener('pointerleave', () => { pointer = null; schedule(); });
   viewport.addEventListener('scroll', schedule, { passive: true });
+  document.addEventListener('swoof:stage-fit', schedule);
   const resize = new ResizeObserver(schedule);
   resize.observe(viewport);
   resize.observe(stage);

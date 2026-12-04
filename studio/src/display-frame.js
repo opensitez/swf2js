@@ -1,5 +1,6 @@
 // Construct one frame of the authored display tree. Canvas strips on either
 // side of native inputs recreate only the active chain of Sprite containers.
+import { isEditableText } from './text-fields.js';
 import { blendModes } from './placement-effects.js';
 import { maskSlots, maskSources } from './masks.js';
 import { transformedVectorPathData, vectorMaskPath } from './vector-geometry.js';
@@ -78,7 +79,7 @@ export function buildDisplayFrame({ scene, symbols, playhead, ctx, preview, make
     const parts = [];
     const collect = (timeline, childFrame, toSpace, nesting) => {
       for (const child of orderedSceneElements(timeline, { includeHidden: false, frame: childFrame })) {
-        const childPose = poseAt(child, childFrame);
+        const childPose = poseAt(child, childFrame, child.keyframes);
         const childMatrix = displayMatrix(childPose).concat(toSpace);
         if (child.type === 'symbol') {
           const inner = definitions.get(child.symbolId);
@@ -115,7 +116,7 @@ export function buildDisplayFrame({ scene, symbols, playhead, ctx, preview, make
     const stencils = new Map();
     for (const element of visible) {
       if (!sources.has(element.id)) continue;
-      const pose = poseAt(element, frame);
+      const pose = poseAt(element, frame, element.keyframes);
       const path = element.type === 'symbol'
         ? symbolMaskPath(element, frame, pose, world)
         : vectorMaskPath(element, pose, displayMatrix(pose).concat(world));
@@ -151,7 +152,7 @@ export function buildDisplayFrame({ scene, symbols, playhead, ctx, preview, make
       if (stencil) {
         if (!inPreview && !scope.length && selectedId === element.id) {
           const path = stencil.path.stagePath;
-          entries.set(id, { pose: poseAt(element, frame), maskPath: path,
+          entries.set(id, { pose: poseAt(element, frame, element.keyframes), maskPath: path,
             hit: point => ctx.isPointInPath(path, point.x, point.y) });
         }
         continue;
@@ -162,11 +163,14 @@ export function buildDisplayFrame({ scene, symbols, playhead, ctx, preview, make
         groupId = element.groupId;
         mount = groupId ? container(parent, groupId) : parent;
       }
-      const pose = poseAt(element, frame);
+      const pose = poseAt(element, frame, element.keyframes);
       const matrix = displayMatrix(pose);
       const global = matrix.clone().concat(world);
       const globalPose = { ...pose, matrix: global, x: global.tx, y: global.ty, opacity: opacity * pose.opacity };
       const entry = { id, element, timeline, frame, parentFrame, scope, pose: globalPose, clips };
+      if (inPreview && (element.field?.variable || element.variable)) {
+        entry.scopeNames = scope.map((part, i) => entries.get(scopedId(scope.slice(0, i), part))?.element.name ?? part);
+      }
       entries.set(id, entry);
       if (element.type === 'symbol') {
         const definition = definitions.get(element.symbolId);
@@ -202,9 +206,10 @@ export function buildDisplayFrame({ scene, symbols, playhead, ctx, preview, make
         preview.control(entry, exposure + '/' + symbolPlacementFrame(element, frame));
         lastInput = id;
         entry.hit = point => insideBounds(globalPose, point);
-      } else if (inPreview && element.inputText) {
+      } else if (inPreview && element.type === 'text' && !element.buttonAction &&
+          (isEditableText(element) || element.field?.selectable || element.field?.variable)) {
         flush();
-        preview.input({ id, name: element.name }, globalPose, clips);
+        preview.input(entry);
         lastInput = id;
         entry.hit = point => insideBounds(globalPose, point);
       } else {
@@ -233,7 +238,7 @@ export function buildDisplayFrame({ scene, symbols, playhead, ctx, preview, make
         entry.hit = point => clips.every(clip => ctx.isPointInPath(clip.stagePath, point.x, point.y)) && hit(point);
       }
       if (inPreview && element.buttonAction) preview.button(entry);
-      if (element.buttonAction || element.inputText || element.type === 'control') controls.push(entry);
+      if (element.buttonAction || isEditableText(element) || element.field?.selectable || element.type === 'control') controls.push(entry);
       childrenInTimeline.push(entry);
     }
     return childrenInTimeline;

@@ -17,7 +17,7 @@ export function bindPreviewInteractions({ mat, canvas, renderer, active, point, 
     const entry = at(event);
     if (!entry) return;
     // Keep a field's selection when an overlapping drawn button receives the hit.
-    if (event.target.matches('textarea')) event.preventDefault();
+    if (event.target.matches('.preview-text-field')) event.preventDefault();
     pointers.set(event.pointerId, { id: entry.id, x: event.clientX, y: event.clientY, travel: 0, pointerType: event.pointerType });
     canvas.setPointerCapture(event.pointerId);
     hover = entry.id;
@@ -59,7 +59,7 @@ export function bindPreviewInteractions({ mat, canvas, renderer, active, point, 
   });
   mat.addEventListener('keydown', event => {
     if (!active() || event.isComposing || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
-    if (event.target.matches('textarea')) {
+    if (event.target.matches('.preview-text-field')) {
       if (event.key !== 'Enter' || event.shiftKey || event.repeat) return;
       const submit = renderer.submitFor(event.target.dataset.elementId);
       if (submit) {

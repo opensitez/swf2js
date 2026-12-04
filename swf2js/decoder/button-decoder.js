@@ -10,7 +10,7 @@ import { decodeFilters, readColorTransform } from './tag-decoder.js';
  * @param {number} version - 1 or 2
  * @returns {{ characterId: number, trackAsMenu: boolean, actionOffset: number, up?: object, over?: object, down?: object, hit?: object, hitStates: object[], stateRecords: object, states: object[], actions: object[] }}
  */
-export function decodeButton(rawData, version = 2) {
+export function decodeButton(rawData, version = 2, legacyColorTransforms) {
   const r = new BitReader(rawData);
   const characterId = r.readUI16();
   let trackAsMenu = false;
@@ -40,6 +40,8 @@ export function decodeButton(rawData, version = 2) {
       if (flags & 0x10) item.filters = decodeFilters(r);
       if (flags & 0x20) item.blendMode = r.readUI8();
     }
+    // DefineButtonCxform follows the raw record order before filtering by button state.
+    if (version === 1 && legacyColorTransforms?.[states.length]) item.colorTransform = legacyColorTransforms[states.length];
     states.push(item);
     if (stateUp) { stateRecords.up.push(item); if (!up) up = item; }
     if (flags & 0x02) { stateRecords.over.push(item); if (!over) over = item; }

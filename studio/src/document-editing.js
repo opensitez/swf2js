@@ -1,5 +1,5 @@
 import { ensureKeyframe, isElementLocked } from './model.js';
-import { appearanceKinds } from './vector-style.js';
+import { appearanceKinds, shapePropertyValue } from './vector-style.js';
 import { numericPoseRange, readInteger, readNumber, stageRanges } from './numeric-fields.js';
 import { objectAction, removeEventTargets } from './frame-events.js';
 import { pruneGroups } from './groups.js';
@@ -8,7 +8,10 @@ import { removeMissingMasks } from './masks.js';
 export function setPoseAtFrame(element, frame, property, value) {
   for (const existing of element.keyframes) {
     if (existing[property] === undefined) {
-      existing[property] = Object.hasOwn(appearanceKinds, property) ? element[property] ?? null : element[property];
+      if (property === 'erasures') existing.erasures = element.erasures ?? [];
+      else if (['starPoints', 'starRadius', 'cornerRadius'].includes(property)) {
+        existing[property] = element[property] ?? shapePropertyValue(property, { ...element, ...existing });
+      } else existing[property] = Object.hasOwn(appearanceKinds, property) ? element[property] ?? null : element[property];
     }
   }
   const keyframe = ensureKeyframe(element, frame);
@@ -24,7 +27,8 @@ export function setNumericPoseAtFrame(element, frame, property, value, stage) {
 }
 
 export function setStageNumber(project, timeline, property, value) {
-  readInteger(value, property, ...stageRanges[property]);
+  const read = property === 'frameRate' ? readNumber : readInteger;
+  read(value, property, ...stageRanges[property]);
   const symbol = project.symbols?.includes(timeline);
   const target = symbol && property !== 'frameRate' ? timeline : project.stage;
   target[property] = value;
@@ -57,5 +61,9 @@ export function removeProjectScene(project, id) {
     if (symbol.initAt?.scene === id) delete symbol.initAt;
   }
   const [removed] = project.scenes.splice(index, 1);
+  // The original class dictionary belongs to the entire movie, including later scenes.
+  for (const record of removed.avm2 ?? []) {
+    if (record.library) (project.scenes[0].avm2 ??= []).unshift({ ...record, frame: 1 });
+  }
   return { removed, next: project.scenes[Math.max(0, index - 1)] };
 }

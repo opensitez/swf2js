@@ -4,6 +4,7 @@ import { runInNewContext } from 'node:vm';
 import { parse } from '../parser/swf-parser.js';
 import { decode } from '../decoder/tag-decoder.js';
 import { SWFLIB_SOURCE } from '../runtime/index.js';
+import { AVM1_RUNTIME_STUB } from '../transpiler/avm1/avm1-transpiler.js';
 import { transpileActionScript } from '../transpiler/actionscript.js';
 
 function makeRuntime() {
@@ -22,6 +23,22 @@ function makeContext() {
 }
 
 describe('TextField.htmlText subset', () => {
+  it('constructs the legacy TextField.StyleSheet used by AVM1 popups', () => {
+    const { sheet, field, builtin } = runInNewContext(`${SWFLIB_SOURCE}\n${AVM1_RUNTIME_STUB}
+      var sheet = _avm1NewMethod(globals.TextField, 'StyleSheet', []);
+      var field = new globals.TextField();
+      field.styleSheet = sheet;
+      ({ sheet, field, builtin: __swoof_swflib.builtins.TextField });`);
+    expect(field).toBeInstanceOf(builtin);
+    expect(field.styleSheet).toBe(sheet);
+    sheet.setStyle('.body', { color: '#000000' });
+    expect(sheet.parseCSS('.title { font-family: Arial; }')).toBe(true);
+    expect(sheet.getStyleNames()).toEqual(['.body', '.title']);
+    expect(sheet.getStyle('.title')).toEqual({ fontFamily: 'Arial' });
+    expect(sheet.parseCSS('unfinished {')).toBe(false);
+    expect(builtin.StyleSheet).toBeUndefined();
+  });
+
   it('resolves flash.text.StyleSheet and copies, merges, and transforms Flash CSS rules', () => {
     const { packages, builtins } = makeRuntime();
     const sheet = new packages.text.StyleSheet();

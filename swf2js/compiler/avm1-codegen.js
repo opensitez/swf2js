@@ -159,6 +159,7 @@ export function generate(program, { swfVersion = 8, scenes = null } = {}) {
   let targets = [];
   let inFunction = false;
   let argumentsRegister = false; // In a DefineFunction2 that preloads `arguments`.
+  let superRegister = 0;
 
   const op = (code, node) => {
     const minimum = MINIMUM_VERSION[code];
@@ -246,6 +247,34 @@ export function generate(program, { swfVersion = 8, scenes = null } = {}) {
         asm.place(end);
         return;
       }
+      case 'IfFrameLoadedStatement': {
+        let bias = 0;
+        if (node.scene) {
+          const scene = literal(node.scene);
+          if (typeof scene !== 'string' || !scenes || !(scene in scenes)) fail('ifFrameLoaded needs an existing scene name', node.scene);
+          bias = scenes[scene];
+        }
+        const frame = literal(node.frame);
+        if (Number.isInteger(frame) && frame + bias >= 1 && frame + bias <= 65536) {
+          const index = frame + bias - 1;
+          asm.op(OP.WaitForFrame, [index & 255, index >> 8, 1]);
+        } else {
+          value(node.frame);
+          if (bias) { asm.push(num(bias)); asm.op(OP.Add2); }
+          asm.op(OP.WaitForFrame2, [1]);
+        }
+        // Skip one short jump when unloaded, independent of how many actions the body contains.
+        const loaded = asm.label(), end = asm.label();
+        asm.jump(loaded);
+        if (node.alternate) emitStatement(node.alternate);
+        asm.jump(end);
+        asm.place(loaded); emitStatement(node.body); asm.place(end);
+        return;
+      }
+      case 'ClassExtends':
+        value(node.child); value(node.parent); op(OP.Extends, node); return;
+      case 'ClassImplements':
+        argumentsOf(node.interfaces); value(node.child); op(OP.Implements, node); return;
       case 'WhileStatement':
         loop(labels, ({ breakTo, continueTo }) => {
           asm.place(continueTo);
@@ -402,32 +431,34 @@ export function generate(program, { swfVersion = 8, scenes = null } = {}) {
     // scratch and switch registers stay local to the call), `arguments` preloaded when used.
     // Parameters stay named variables.
     const modern = swfVersion >= 7;
-    const usesArguments = modern && mentionsArguments(node.body);
+    const usesArguments = modern && mentionsName(node.body, 'arguments');
+    const usesSuper = modern && mentionsName(node.body, 'super');
     const header = modern
-      ? [...name, ...count, 4, usesArguments ? PRELOAD_ARGUMENTS : 0, 0, ...node.params.flatMap(param => [0, ...asm.string(param.name)])]
+      ? [...name, ...count, 4, (usesArguments ? PRELOAD_ARGUMENTS : 0) | (usesSuper ? 0x10 : 0), 0, ...node.params.flatMap(param => [0, ...asm.string(param.name)])]
       : [...name, ...count, ...node.params.flatMap(param => asm.string(param.name))];
     asm.sized(modern ? OP.DefineFunction2 : OP.DefineFunction, header.length + 2, (offsetOf, after) => {
       const size = offsetOf(end) - after;
       if (size > 0xffff) throw new CompileError('Function too long (more than 64 KB)', node.line, node.column);
       return [...header, size & 0xff, size >> 8];
     });
-    const saved = [targets, inFunction, argumentsRegister];
+    const saved = [targets, inFunction, argumentsRegister, superRegister];
     targets = [{ kind: 'function' }];
     inFunction = true;
     argumentsRegister = usesArguments;
+    superRegister = usesSuper ? (usesArguments ? 2 : 1) : 0;
     body(node.body);
-    [targets, inFunction, argumentsRegister] = saved;
+    [targets, inFunction, argumentsRegister, superRegister] = saved;
     asm.place(end);
   }
 
   /** Whether a function body reads `arguments` (not counting nested functions, which have their own). */
-  function mentionsArguments(statements) {
+  function mentionsName(statements, name) {
     let found = false;
     const visit = value => {
       if (found || !value || typeof value !== 'object') return;
       if (Array.isArray(value)) { value.forEach(visit); return; }
       if (value.type === 'FunctionDeclaration' || value.type === 'FunctionExpression') return;
-      if (value.type === 'Identifier' && value.name === 'arguments') { found = true; return; }
+      if (value.type === 'Identifier' && value.name === name) { found = true; return; }
       for (const key of Object.keys(value)) if (key !== 'line' && key !== 'column') visit(value[key]);
     };
     visit(statements);
@@ -463,6 +494,7 @@ export function generate(program, { swfVersion = 8, scenes = null } = {}) {
       case 'Literal': pushLiteral(node.value); return;
       case 'ThisExpression': asm.push(str('this')); asm.op(OP.GetVariable); return;
       case 'Identifier': {
+        if (node.name === 'super' && superRegister) { asm.push({ type: 'register', value: superRegister }); return; }
         if (node.name === 'NaN') { asm.push(num(NaN)); return; }
         if (node.name === 'Infinity') { asm.push(num(Infinity)); return; }
         if (node.name === 'newline') { asm.push(str('\n')); return; }
@@ -640,7 +672,7 @@ export function generate(program, { swfVersion = 8, scenes = null } = {}) {
   /** Compile a call. Returns whether it pushed a value. */
   function call(node, wantValue) {
     const { callee } = node;
-    if (callee.type === 'Identifier' && !callee.parenthesized) {
+    if (callee.type === 'Identifier' && !callee.parenthesized && !(callee.name === 'super' && superRegister)) {
       const builtin = BUILTINS[callee.name];
       if (builtin) return builtin(node.arguments, node, wantValue);
       argumentsOf(node.arguments);

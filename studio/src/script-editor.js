@@ -3,6 +3,36 @@
 // shown read-only as its JavaScript translation. Code is checked while it is typed, and a script
 // with errors can still be kept: Preview and export then stop and name it.
 
+import { scriptUseCount } from './scripts.js';
+
+/** Edit one attachment. Imported bytecode stays intact until the author changes the code.
+ * A shared script becomes a private copy for the attachment being edited.
+ */
+export async function editAttachedScript({ project, editScript, makeId }, drafts, id, name) {
+  const existing = drafts.get(id) ?? project.scripts?.find(item => item.id === id);
+  const base = existing ?? { name, language: 'actionscript', code: '', swfVersion: defaultScriptVersion(project) };
+  const uses = existing && !drafts.has(id) ? scriptUseCount(project, id) : 0;
+  const title = `${base.name ?? id} · ActionScript${uses > 1 ? ` (used in ${uses} places; changes apply here only)` : ''}`;
+  const result = await editScript(base, title);
+  if (!result) return null;
+  const nextId = existing && uses <= 1 ? id : makeId('script');
+  drafts.set(nextId, { id: nextId, ...(base.name && { name: base.name }), language: 'actionscript',
+    swfVersion: base.swfVersion, code: result.code });
+  return nextId;
+}
+
+/** Publish only edits still used by this dialog when the author saves. */
+export function applyScriptDrafts(project, drafts, used) {
+  const pending = new Map([...drafts].filter(([id]) => used.has(id)));
+  if (!pending.size) return;
+  const scripts = (project.scripts ?? []).map(script => {
+    const replacement = pending.get(script.id);
+    pending.delete(script.id);
+    return replacement ?? script;
+  });
+  project.scripts = [...scripts, ...pending.values()];
+}
+
 /** The SWF version for a new script: that of the project's other scripts, or 8. */
 export function defaultScriptVersion(project) {
   const versions = (project.scripts ?? []).map(script => script.swfVersion);
@@ -19,6 +49,7 @@ async function postJson(url, body) {
 /** ActionScript for a script: its code, or its decompiled bytecode (`{ code: null, reason }` when there is none). */
 export async function scriptText(script) {
   if (script.language === 'actionscript') return { code: script.code };
+  if (script.linkedPrefix) return { code: null, reason: 'the original action spans two SWF records' };
   return postJson('/api/script/decompile', { bytecode: script.bytecode, swfVersion: script.swfVersion });
 }
 
@@ -29,6 +60,8 @@ export function createScriptEditor({ project }) {
   const note = dialog.querySelector('#script-editor-note');
   const check = dialog.querySelector('#script-check');
   const done = dialog.querySelector('#script-done');
+  const sourceFile = dialog.querySelector('#script-source-file');
+  const openSource = dialog.querySelector('#script-open-source');
   let resolve = null, script = null, shown = '', checkTimer = 0, checkRequest = 0;
 
   function showCheck(error) {
@@ -53,6 +86,20 @@ export function createScriptEditor({ project }) {
     clearTimeout(checkTimer);
     checkTimer = setTimeout(runCheck, 300);
   });
+  openSource.onclick = () => sourceFile.click();
+  sourceFile.onchange = async () => {
+    const file = sourceFile.files[0], current = script;
+    if (!file) return;
+    sourceFile.value = '';
+    try {
+      const text = await file.text();
+      if (!dialog.open || current !== script || code.readOnly) return;
+      code.value = text;
+      code.focus();
+      code.setSelectionRange(0, 0);
+      await runCheck();
+    } catch (error) { if (dialog.open && current === script) note.textContent = error.message; }
+  };
   code.addEventListener('keydown', event => {
     // Tab indents inside the editor; Escape still closes the dialog.
     if (event.key !== 'Tab' || event.shiftKey || code.readOnly) return;
@@ -80,7 +127,7 @@ export function createScriptEditor({ project }) {
    * Edit `current` (a script, or a pending `{ language: 'actionscript', code }` draft of it).
    * Resolves to `{ code }` when the text changed, else null.
    */
-  return async function editScript(current, title) {
+  return async function editScript(current, title, location) {
     if (resolve) finish(null);
     script = current;
     dialog.querySelector('h2').textContent = title;
@@ -90,6 +137,7 @@ export function createScriptEditor({ project }) {
     check.textContent = '';
     check.classList.remove('has-error');
     done.disabled = true;
+    openSource.disabled = true;
     const result = new Promise(next => { resolve = next; });
     dialog.showModal();
     let text;
@@ -110,12 +158,17 @@ export function createScriptEditor({ project }) {
     shown = text.code;
     code.readOnly = false;
     done.disabled = false;
+    openSource.disabled = false;
     note.textContent = current.language === 'avm1'
       ? `ActionScript ${current.swfVersion >= 6 ? '2' : '1'} for SWF ${current.swfVersion}. The imported bytecode is kept until you change the text.`
       : `ActionScript for SWF ${current.swfVersion}. It is compiled when you preview or export.`;
     code.focus();
-    code.setSelectionRange(0, 0);
-    code.scrollTop = 0;
+    const lines = code.value.split('\n');
+    const row = Math.min(lines.length - 1, Math.max(0, (location?.line ?? 1) - 1));
+    const column = Math.min(lines[row].length, Math.max(0, (location?.column ?? 1) - 1));
+    const offset = lines.slice(0, row).reduce((sum, line) => sum + line.length + 1, column);
+    code.setSelectionRange(offset, offset);
+    code.scrollTop = Math.max(0, row - 2) * (parseFloat(getComputedStyle(code).lineHeight) || 18);
     runCheck();
     return result;
   };

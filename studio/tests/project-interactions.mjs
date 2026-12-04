@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
+import { fileURLToPath } from 'node:url';
 
 const PNG = 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFklEQVR4nGP4z8DwHwyBNIP+fwYGBgBG4AX7NBl3wQAAAABJRU5ErkJggg==';
 
-export async function verifyProjects({ call, js, click, change, key, dialogs }) {
-  const until = async (expression, message = expression) => {
+export async function verifyProjects({ call, js, click, change, key, dialogs, game }) {
+  const until = async (expression, message = expression, evaluate = js) => {
     for (let i = 0; i < 200; i++) {
-      if (await js(expression)) return;
+      if (await evaluate(expression)) return;
       await new Promise(resolve => setTimeout(resolve, 25));
     }
     assert.fail(`Timed out waiting for ${message}`);
@@ -24,6 +25,14 @@ export async function verifyProjects({ call, js, click, change, key, dialogs }) 
       await new Promise(resolve => setTimeout(resolve, 30));
     }
   };
+
+  await js(`window.projectWrites = []; window.originalFetch = window.fetch;
+    window.fetch = (url, init) => {
+      if (init?.body && String(url).startsWith('/api/projects')) {
+        projectWrites.push({ method: init.method, url: String(url), encoding: new Headers(init.headers).get('content-encoding') });
+      }
+      return originalFetch(url, init);
+    }`);
 
   // Start from a clean example, then save it as a server project.
   await click('#browse-examples');
@@ -63,7 +72,8 @@ export async function verifyProjects({ call, js, click, change, key, dialogs }) 
   await open(red.id);
   assert.deepEqual(await corner(), [204, 51, 0, 255]);
   await click('#preview-button');
-  await until("!!document.querySelector('#swf-player:not([hidden])')?.contentDocument?.querySelector('canvas')", 'the running scripted Preview');
+  await until("!!globalThis.__swoof?.root", 'the running scripted Preview', game);
+  assert.equal(await js("document.querySelector('#swf-player').contentDocument"), null, 'Preview is isolated from the editor');
   await open(id);
   assert.equal(await js("document.querySelector('#swf-player').hidden"), true, 'the previous movie no longer covers the editor');
   assert.deepEqual(await corner(), missionCorner, 'the reopened project appears immediately');
@@ -77,6 +87,19 @@ export async function verifyProjects({ call, js, click, change, key, dialogs }) 
   const saved = await api(`/api/projects/${id}`);
   assert.equal(saved.revision, 2);
   assert.equal(saved.project.scenes[0].name, 'Launch Pad');
+
+  const writes = await js('window.projectWrites');
+  for (const [method, url] of [['POST', '/api/projects'], ['PUT', `/api/projects/${id}`], ['POST', `/api/projects/${id}/journal`]]) {
+    assert.ok(writes.some(item => item.url === url && item.method === method && item.encoding === 'gzip'), `${method} ${url} was compressed`);
+  }
+  await js('window.fetch = window.originalFetch');
+  await open(red.id);
+  await js('performance.clearResourceTimings()');
+  await open(id);
+  const transferred = await js(`performance.getEntriesByType('resource')
+    .filter(entry => entry.name.includes('/api/projects/${id}/parts/') && entry.transferSize > 0)
+    .map(entry => entry.name.split('/').pop())`);
+  assert.deepEqual(transferred, [saved.parts.scenes[saved.project.scenes[0].id]], 'only the edited scene crossed the network');
 
   // Undoing back to the saved state clears the marker again.
   await change('scene-name', 'Temporary');
@@ -147,6 +170,12 @@ export async function verifyProjects({ call, js, click, change, key, dialogs }) 
   await js("document.querySelector('[role=tab]#tab-library')?.click()");
   await js(`(() => {
     const bytes = Uint8Array.from(atob(${JSON.stringify(PNG)}), c => c.charCodeAt(0));
+    window.uploadMeters = [];
+    new MutationObserver(records => {
+      for (const record of records) for (const row of record.addedNodes) {
+        window.uploadMeters.push({ name: row.textContent, meter: row.querySelector('progress') });
+      }
+    }).observe(document.querySelector('#media-transfers'), { childList: true });
     const transfer = new DataTransfer();
     transfer.items.add(new File([bytes], 'dot.png', { type: 'image/png' }));
     const panel = document.querySelector('#library-panel');
@@ -154,6 +183,9 @@ export async function verifyProjects({ call, js, click, change, key, dialogs }) 
     panel.dispatchEvent(new DragEvent('drop', { dataTransfer: transfer, bubbles: true, cancelable: true }));
   })()`);
   await until("document.querySelector('#media-library').options[0]?.text === 'dot.png'", 'the dropped upload');
+  assert.deepEqual(await js("window.uploadMeters.map(({name, meter}) => [name, meter.value, meter.max])"),
+    [['dot.png', Buffer.from(PNG, 'base64').length, Buffer.from(PNG, 'base64').length]]);
+  assert.equal(await js("document.querySelector('#media-transfers').childElementCount"), 0);
   const assets = (await api(`/api/projects/${id}`)).project.assets;
   assert.equal(assets, undefined, 'uploads are stored but not saved until Save');
   assert.match(await js("document.querySelector('#media-thumbnail').getAttribute('src')"), new RegExp(`^/api/projects/${id}/assets/[0-9a-f]{64}$`));
@@ -194,5 +226,19 @@ export async function verifyProjects({ call, js, click, change, key, dialogs }) 
   await click(`[data-remove="${copy.id}"]`);
   await until(`!document.querySelector('[data-remove="${copy.id}"]')`);
   assert.equal((await api('/api/projects')).projects.some(project => project.id === copy.id), false);
-  await click('#projects-close');
+  const oldCanvas = await js("document.querySelector('#stage').toDataURL()");
+  const { root } = await call('DOM.getDocument');
+  const { nodeId } = await call('DOM.querySelector', { nodeId: root.nodeId, selector: '#swf-file' });
+  await call('DOM.setFileInputFiles', { nodeId, files: [fileURLToPath(new URL('../../demos/neon-grid.swf', import.meta.url))] });
+  await until("document.querySelector('#swf-report-dialog').open", 'the SWF conversion report');
+  const report = await js("document.querySelector('#swf-report-summary').textContent");
+  assert.match(report, /neon-grid\.swf.*Converted.*125 objects/);
+  assert.equal((await state()).label, 'neon-grid, saved');
+  await js("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
+  assert.notEqual(await js("document.querySelector('#stage').toDataURL()"), oldCanvas, 'the new movie draws before Preview');
+  await click('#swf-report-close');
+  await js("document.querySelector('#swf-report-open').click()");
+  assert.equal(await js("document.querySelector('#swf-report-dialog').open"), true);
+  assert.equal(await js("document.querySelector('#swf-report-summary').textContent"), report);
+  await click('#swf-report-close');
 }

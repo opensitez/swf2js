@@ -2,6 +2,7 @@
  * @fileoverview ActionScript 2 compiler: source text → AVM1 bytecode (studiospec/actionscript.md §4).
  */
 import { CompileError, parse } from './as2-parser.js';
+import { lowerClasses } from './as2-classes.js';
 import { generate } from './avm1-codegen.js';
 
 export { CompileError };
@@ -12,7 +13,7 @@ export { CompileError };
  * Throws CompileError with `line` and `column`.
  */
 export function compileActionScript(source, options = {}) {
-  return generate(parse(source), options);
+  return generate(lowerClasses(parse(source), options.swfVersion ?? 8), options);
 }
 
 /** Check source without keeping the result: `null` when it compiles, else `{ message, line, column }`. */

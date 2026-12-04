@@ -12,7 +12,7 @@ function formatDate(value) {
 
 /** Normalize a document through the editor schema, then serialize it the way the editor does. */
 export function editorForm(document) {
-  return JSON.parse(serializeProject(parseProjectJson(JSON.stringify(document))));
+  return JSON.parse(serializeProject(parseProjectJson(JSON.stringify(document)), 0));
 }
 
 export function createProjectsUi({ session, app }) {

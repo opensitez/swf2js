@@ -4,6 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Swoof Studio</title>
+    <script type="importmap">{"imports":{"clipper-lib":"/src/clipper-browser.js"}}</script>
     <script src="./src/theme.js"></script>
     <link rel="stylesheet" href="./styles.css">
   </head>
@@ -67,6 +68,21 @@
               <span>Text</span>
             </button>
           </div>
+          <details class="more-tools paint-tools">
+            <summary class="tool-mode" aria-label="Paint tools" title="Draw and paint artwork">
+              <span class="rail-glyph glyph-pen" aria-hidden="true"></span>
+              <span>Paint</span>
+            </summary>
+            <div class="more-tools-menu" role="group" aria-label="Paint tools">
+              <button type="button" data-tool="pencil">Pencil</button>
+              <button type="button" data-tool="brush">Brush</button>
+              <button type="button" data-tool="eraser">Eraser</button>
+              <button type="button" data-tool="bucket">Paint Bucket</button>
+              <button type="button" data-tool="ink">Ink Bottle</button>
+              <button type="button" data-tool="eyedropper">Eyedropper</button>
+              <button type="button" data-tool="gradientTransform">Gradient Transform</button>
+            </div>
+          </details>
           <details class="more-tools control-tools">
             <summary class="tool-mode" aria-label="Input controls" title="Place a Flash control">
               <span class="rail-glyph glyph-controls" aria-hidden="true">☑</span>
@@ -97,6 +113,10 @@
       </aside>
       <main class="center-panel">
         <div class="stage-toolbar">
+          <div id="paint-options" hidden>
+            <label>Color <input id="paint-color" type="color" value="#56d4ad"></label>
+            <label>Size <input id="paint-size" type="number" value="8" min="1" max="32" step="1"></label>
+          </div>
           <div class="stage-context">
             <button id="leave-symbol" type="button" class="small-button" hidden>← Back</button>
             <details id="scene-switcher">
@@ -170,6 +190,7 @@
             <button id="delete-element" type="button" class="small-button" disabled title="Delete selected objects (Delete)">Delete</button>
           </div>
           <span id="status-message" class="status-message" aria-hidden="true"></span>
+          <button type="button" id="preview-error-script" hidden>Edit script</button>
           <span id="status-announcement" class="sr-only" role="status" aria-atomic="true"></span>
           <span id="error-announcement" class="sr-only" role="alert" aria-atomic="true"></span>
         </div>
@@ -339,6 +360,7 @@
                 First frame
                 <input id="instance-first" class="text-input" type="number" min="1" step="1">
               </label>
+              <button type="button" class="small-button" id="instance-scripts">Clip event scripts…</button>
             </div>
             <div id="component-settings" class="component-settings" hidden></div>
             <div id="authored-control-settings" hidden>
@@ -362,6 +384,15 @@
             </div>
             <details class="inspector-section" open id="vector-style-fields">
               <summary>Appearance</summary>
+              <label class="field-label" hidden>Star points
+                <input id="star-points" class="text-input" data-shape-property="starPoints" type="number" min="3" max="64" step="1">
+              </label>
+              <label class="field-label" hidden>Star inner radius (% of outer)
+                <input id="star-radius" class="text-input" data-shape-property="starRadius" type="number" min="1" max="99" step="any">
+              </label>
+              <label class="field-label" hidden>Corner radius (px)
+                <input id="corner-radius" class="text-input" data-shape-property="cornerRadius" type="number" min="0" max="5000" step="any">
+              </label>
               <div data-appearance="gradient" role="group" aria-label="Fill">
                 <label class="field-label">Fill style
                   <select class="text-input" id="gradient-type"><option value="">Solid</option></select>
@@ -380,8 +411,14 @@
                 </label>
                 <label class="field-label">
                   Stroke width
-                  <input class="text-input" type="number" min="0" max="32" step="1" data-property="strokeWidth">
+                  <input class="text-input" type="number" min="0" max="3276.75" step="0.05" data-property="strokeWidth">
                 </label>
+              </div>
+              <div data-appearance="strokeGradient" role="group" aria-label="Stroke paint">
+                <label class="field-label">Stroke style
+                  <select class="text-input" id="stroke-gradient-type"><option value="">Solid</option></select>
+                </label>
+                <div class="field-row"></div>
               </div>
               <div data-appearance="effect" role="group" aria-label="Vector effect">
                 <label class="field-label">Effect
@@ -396,6 +433,22 @@
                 Editable in preview
                 <input id="input-text" type="checkbox">
               </label>
+              <div id="text-field-settings">
+                <label class="field-label">Bound variable<input class="text-input" data-text-field="variable" maxlength="256"></label>
+                <label class="field-label">Maximum characters (0 for unlimited)<input class="text-input" type="number" min="0" max="65535" step="1" data-text-field="maxLength"></label>
+                <div class="field-row">
+                  <label class="field-label checkbox-label"><input type="checkbox" data-text-field="selectable">Selectable</label>
+                  <label class="field-label checkbox-label"><input type="checkbox" data-text-field="password">Password</label>
+                </div>
+                <div class="field-row">
+                  <label class="field-label checkbox-label"><input type="checkbox" data-text-field="multiline">Multiline</label>
+                  <label class="field-label checkbox-label"><input type="checkbox" data-text-field="wordWrap">Word wrap</label>
+                </div>
+                <div class="field-row">
+                  <label class="field-label checkbox-label"><input type="checkbox" data-text-field="border">Border</label>
+                  <label class="field-label checkbox-label"><input type="checkbox" data-text-field="html">HTML text</label>
+                </div>
+              </div>
               <label class="field-label">
                 <span id="text-content-label">Text</span>
                 <textarea class="text-input text-area" rows="3" data-property="text"></textarea>
@@ -445,7 +498,7 @@
             <details class="inspector-section">
               <summary>Mask</summary>
               <label class="field-label" for="mask-source">Clip with
-                <select id="mask-source" class="text-input" title="Choose a closed vector from this timeline"></select>
+                <select id="mask-source" class="text-input" title="Choose a closed vector or symbol from this timeline"></select>
               </label>
               <p id="mask-usage" class="field-label" hidden></p>
             </details>
@@ -485,15 +538,17 @@
                       <option value="stop">Stop</option>
                       <option value="toggleVisibility">Toggle visibility</option>
                       <option value="editInput">Edit input field</option>
+                      <option value="script">Run script</option>
                     </select>
                   </label>
+                  <button type="button" class="small-button" id="button-edit-script" hidden>Edit script…</button>
                   <label id="button-target-scene-wrap" class="field-label">
                     Target scene
                     <select id="button-target-scene" class="text-input"></select>
                   </label>
                   <label id="button-target-frame-wrap" class="field-label" hidden>
                     Target frame
-                    <input id="button-target-frame" class="text-input" type="number" min="1" max="600" step="1">
+                    <input id="button-target-frame" class="text-input" type="number" min="1" max="65535" step="1">
                   </label>
                   <label id="button-target-element-wrap" class="field-label" hidden>
                     Target element
@@ -531,11 +586,11 @@
               <div class="field-row">
                 <label class="field-label" for="scene-duration">
                   Duration (frames)
-                  <input id="scene-duration" class="text-input" type="number" min="1" max="600" step="1">
+                  <input id="scene-duration" class="text-input" type="number" min="1" max="65535" step="1">
                 </label>
                 <label class="field-label" for="scene-start-frame">
                   Start frame
-                  <input id="scene-start-frame" class="text-input" type="number" min="1" max="600" step="1">
+                  <input id="scene-start-frame" class="text-input" type="number" min="1" max="65535" step="1">
                 </label>
               </div>
               <label class="field-label checkbox-label">
@@ -580,13 +635,23 @@
               <div class="field-row">
                 <label class="field-label">
                   FPS
-                  <input id="stage-fps" class="text-input" type="number" min="1" max="60" step="1">
+                  <input id="stage-fps" class="text-input" type="number" min="0.00390625" max="255.99609375" step="any">
                 </label>
                 <label class="field-label">
                   Background
                   <input id="stage-background" class="color-input" type="color" aria-label="Movie background">
                 </label>
               </div>
+            </div>
+            <div class="property-group">
+              <h3>Preview</h3>
+              <label class="field-label">External resources
+                <select id="preview-network" class="text-input">
+                  <option value="disallow">Disallow</option>
+                  <option value="prompt">Prompt</option>
+                  <option value="allow">Allow</option>
+                </select>
+              </label>
             </div>
           </details>
         </section>
@@ -611,6 +676,7 @@
             <button id="media-import" class="small-button" type="button">Import files…</button>
             <input id="media-files" type="file" accept="image/*,audio/*" multiple hidden>
           </div>
+          <div id="media-transfers"></div>
           <select id="media-library" class="text-input" aria-label="Media assets"></select>
           <img id="media-thumbnail" alt="" hidden>
           <div class="object-arrange">
@@ -643,6 +709,7 @@
           <div class="object-arrange" role="group" aria-label="Symbol actions">
             <button id="place-symbol" class="tool-button" type="button">Place instance</button>
             <button id="edit-symbol" class="tool-button" type="button">Edit symbol</button>
+            <button id="symbol-scripts" class="tool-button" type="button">Symbol scripts…</button>
           </div>
         </section>
       </aside>
@@ -669,6 +736,21 @@
         </div>
       </form>
     </dialog>
+    <dialog id="handler-editor" class="project-io-dialog" aria-labelledby="handler-editor-title">
+      <form class="project-io-card">
+        <div class="project-io-header"><h2 id="handler-editor-title">Event scripts</h2></div>
+        <div id="handler-list" class="property-group"></div>
+        <div class="object-arrange">
+          <button type="button" id="handler-add" class="small-button">Add event script…</button>
+          <button type="button" id="handler-add-init" class="small-button">Add initialization script…</button>
+        </div>
+        <p id="handler-error" class="project-io-error" role="alert"></p>
+        <div class="project-io-actions">
+          <button type="button" id="handler-cancel" class="small-button">Cancel</button>
+          <button type="submit" id="handler-save" class="play-button">Save scripts</button>
+        </div>
+      </form>
+    </dialog>
     <dialog id="script-editor" class="project-io-dialog" aria-labelledby="script-editor-title">
       <form class="project-io-card script-editor-card" novalidate>
         <div class="project-io-header"><h2 id="script-editor-title">Script</h2></div>
@@ -676,6 +758,8 @@
         <textarea id="script-code" class="text-input script-code" spellcheck="false" autocomplete="off" aria-label="ActionScript" aria-describedby="script-check"></textarea>
         <p id="script-check" class="script-check" role="status"></p>
         <div class="project-io-actions">
+          <input id="script-source-file" type="file" accept=".as,text/plain" hidden>
+          <button type="button" id="script-open-source" class="small-button">Open .as file…</button>
           <button type="button" id="script-cancel" class="small-button">Cancel</button>
           <button type="submit" id="script-done" class="play-button">Done</button>
         </div>
@@ -707,13 +791,22 @@
         </div>
         <label for="project-io-textarea" class="paste-label">Or paste project JSON</label>
         <textarea id="project-io-textarea" class="text-input project-io-textarea" rows="14" spellcheck="false" aria-label="Animation JSON"></textarea>
+        <label id="export-network-field" class="field-label" hidden>HTML external resources
+          <select id="export-network" class="text-input">
+            <option value="disallow">Disallow</option>
+            <option value="prompt">Prompt</option>
+            <option value="allow">Allow</option>
+          </select>
+        </label>
         <span id="project-io-notice" role="status"></span>
         <p id="project-io-error" class="project-io-error" role="alert" hidden></p>
+        <button type="button" id="export-error-script" hidden>Edit script</button>
         <div class="project-io-actions">
           <button id="project-io-cancel" class="tool-button" type="button">Cancel</button>
           <button id="project-io-copy" class="tool-button" type="button" hidden>Copy JSON</button>
           <button id="download-project" type="button">Download JSON</button>
           <button id="download-swf" class="tool-button" type="button" title="Export as a Flash movie (SWF), with its scripts" hidden>Download SWF</button>
+          <button id="download-html" class="tool-button" type="button" title="Download a playable HTML file with its player and media" hidden>Download HTML</button>
           <button id="project-io-submit" class="play-button" type="submit" hidden>Load animation</button>
         </div>
       </form>

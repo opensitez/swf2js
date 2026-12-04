@@ -11,10 +11,41 @@ import { decompileAvm1 } from '../swf2js/decompiler/avm1-decompiler.js';
 import { createStudioServer } from './server.js';
 import { convertSwf } from './server/swf-import.js';
 import { buildProjectMovie } from './server/project-movie.js';
+import { exportProjectSwf } from './server/swf-export.js';
+import { hasScripts, scriptUseCount } from './src/scripts.js';
+import { scriptReferenceWarnings } from './src/script-references.js';
 import { parseProjectJson, serializeProject } from './src/project-io.js';
 
 const demos = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../demos');
 const noAssets = { readAsset: async () => null };
+
+it('finds referenced instance names in imported push strings, constant pools and written scripts', () => {
+  const entry = (id, code, version) => ({ id, name: id, language: 'avm1', swfVersion: version,
+    bytecode: Buffer.from(compileActionScript(code, { swfVersion: version })).toString('base64') });
+  const scripts = [entry('Button', 'trace("_root.hero");', 8), entry('Legacy', 'function show() { trace(HERO); trace(HERO); }', 6),
+    { id: 'Frame', language: 'actionscript', code: '/* hero */ trace(heroic);', swfVersion: 8 },
+    entry('Detached', 'trace(hero);', 8)];
+  const project = { scripts, scenes: [{ elements: [], events: [{ actions: scripts.slice(0, 3).map(s => ({ type: 'script', script: s.id })) }] }] };
+  assert.deepEqual(scriptReferenceWarnings(project, [{ name: 'hero' }]), ['Button refers to hero', 'Legacy refers to hero']);
+});
+
+it('exports a class initializer and a separately authored consumer as native AVM1', async () => {
+  const scripts = [
+    { id: 'class', code: 'class game.Counter { function answer() { return 42; } }' },
+    { id: 'use', code: 'import game.Counter; ifFrameLoaded(1) _root.answer = new Counter().answer();' },
+  ].map(s => ({ ...s, language: 'actionscript', swfVersion: 8 }));
+  const doc = { stage: { width: 320, height: 240, frameRate: 12 }, scripts,
+    scenes: [{ id: 'main', durationFrames: 2, elements: [{ id: 'host', type: 'symbol', symbolId: 'classHost' }],
+      events: [{ trigger: 'frameEnter', frame: 2, actions: [{ type: 'script', script: 'use' }] }] }],
+    symbols: [{ id: 'classHost', elements: [], initScript: 'class', initAt: { scene: 'main', frame: 1 } }] };
+  const { bytes } = await exportProjectSwf(doc);
+  const { project } = await convertSwf(bytes, { idPrefix: 'classes' });
+  const sourceBytes = id => project.scripts.find(s => s.id === id).bytecode;
+  const classHost = project.symbols.find(symbol => symbol.initScript);
+  assert.equal(sourceBytes(classHost.initScript), Buffer.from(compileActionScript(scripts[0].code)).toString('base64'));
+  const consumer = project.scenes[0].events.find(event => event.frame === 2).actions[0];
+  assert.equal(sourceBytes(consumer.script), Buffer.from(compileActionScript(scripts[1].code)).toString('base64'));
+});
 
 async function neonGrid() {
   let count = 0;
@@ -74,6 +105,39 @@ describe('ActionScript scripts', () => {
     }
   });
 
+  it('keeps artwork, clip, button definition and initializer scripts at their SWF attachment points', async () => {
+    const script = id => ({ language: 'actionscript', swfVersion: 8, id, code: `_root.${id} = 1;` });
+    const art = { id: 'art', type: 'star', buttonAction: { trigger: 'click', type: 'script', script: 'clicked' } };
+    const shape = { id: 'skin', type: 'rectangle' };
+    const doc = { stage: { width: 300, height: 200, frameRate: 12 },
+      scripts: ['clicked', 'loaded', 'keyed', 'initialized'].map(script),
+      scenes: [{ id: 'scene', durationFrames: 2, elements: [art,
+        { id: 'panelInstance', type: 'symbol', symbolId: 'panel', scriptEvents: [{ on: ['load'], script: 'loaded' }] },
+        { id: 'btnInstance', type: 'symbol', symbolId: 'btn' }] }],
+      symbols: [{ id: 'panel', initScript: 'initialized', initAt: { scene: 'scene', frame: 2 }, elements: [shape] },
+        { id: 'btn', button: true, elements: [{ ...shape, id: 'buttonSkin' }], scriptEvents: [{ on: ['release', 'keyPress'], key: 32, script: 'keyed' }] }] };
+    const project = parseProjectJson(JSON.stringify(doc));
+    assert.equal(hasScripts(project), true);
+    assert.equal(scriptUseCount(project, 'clicked'), 1);
+    assert.deepEqual(parseProjectJson(serializeProject(project)).scenes[0].elements[0].buttonAction, art.buttonAction);
+    const bad = { ...doc, scripts: doc.scripts.slice(1) };
+    assert.throws(() => parseProjectJson(JSON.stringify(bad)), /Missing script "clicked"/);
+    const { bytes } = await exportProjectSwf(doc);
+    const { project: imported } = await convertSwf(bytes, { name: 'Script handlers', idPrefix: 't' });
+    const bytesOf = id => imported.scripts.find(script => script.id === id)?.bytecode;
+    const expected = (id, button = false) => {
+      const bytes = compileActionScript(script(id).code, { swfVersion: 8 });
+      // The button decoder returns the body without its ActionEnd record.
+      return Buffer.from(button ? bytes.subarray(0, -1) : bytes).toString('base64');
+    };
+    const handlers = imported.symbols.flatMap(symbol => symbol.scriptEvents ?? []);
+    assert.ok(handlers.some(handler => handler.on.includes('release') && bytesOf(handler.script) === expected('clicked', true)));
+    assert.ok(handlers.some(handler => handler.on.includes('release') && handler.key === 32 && bytesOf(handler.script) === expected('keyed', true)));
+    assert.ok(imported.scenes[0].elements.flatMap(element => element.scriptEvents ?? [])
+      .some(handler => handler.on.includes('load') && bytesOf(handler.script) === expected('loaded')));
+    assert.ok(imported.symbols.some(symbol => symbol.initAt?.frame === 2 && bytesOf(symbol.initScript) === expected('initialized')));
+  });
+
   it('stops Preview and export with the error, naming the script', async () => {
     const project = await neonGrid();
     const script = editFrameScript(project, code => `${code}\ntrace(`);
@@ -81,7 +145,7 @@ describe('ActionScript scripts', () => {
     await assert.rejects(buildProjectMovie(parseProjectJson(JSON.stringify(project)), noAssets),
       error => error.name === 'ScriptCompileError' && error.scriptId === script.id && error.line === line && /line \d+, column \d+/.test(error.message));
     await withServer(async post => {
-      for (const route of ['/api/preview', '/api/export/swf']) {
+      for (const route of ['/api/preview', '/api/export/swf', '/api/export/html']) {
         const response = await post(route, { project });
         assert.equal(response.status, 422, route);
         const { error } = await response.json();

@@ -4,10 +4,14 @@
 import { deflateSync } from 'node:zlib';
 import { buildSwf } from '../../swf2js/encoder/swf-builder.js';
 import { parseProjectJson } from '../src/project-io.js';
+import { MAX_TIMELINE_FRAMES } from '../src/numeric-fields.js';
 import { badRequest } from './http.js';
 import { audioInfo } from './audio-info.js';
+import { publishSoundStreams } from './swf-streams.js';
 import { decodePng, isPng } from './png-decode.js';
+import { authoringMetadata } from './swf-authoring.js';
 import { buildProjectMovie } from './project-movie.js';
+import { publishNativeControls } from './swf-controls.js';
 import { createReport } from './report.js';
 
 const isJpeg = bytes => bytes?.length > 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
@@ -24,6 +28,9 @@ export async function exportProjectSwf(document, { readStoredAsset = null, name 
   } catch (error) {
     throw badRequest(error.message);
   }
+  if (project.scenes.reduce((total, scene) => total + scene.durationFrames, 0) > MAX_TIMELINE_FRAMES) {
+    throw badRequest(`A SWF root timeline can contain up to ${MAX_TIMELINE_FRAMES} frames across all scenes`);
+  }
   const report = createReport(name);
   const readAsset = async asset => {
     let bytes = null;
@@ -35,19 +42,20 @@ export async function exportProjectSwf(document, { readStoredAsset = null, name 
     }
     return { bytes, mimeType: asset.type, ext: 'bin' };
   };
-  const movie = await buildProjectMovie(project, { readAsset, streamAudio: false });
-
-  for (const timeline of [...project.scenes, ...(project.symbols ?? [])]) {
-    for (const element of timeline.elements) {
-      if (element.type === 'control') report.dropped('Studio input controls', element.name);
-    }
-  }
+  const movie = await buildProjectMovie(project, { readAsset, streamAudio: 'native', nativeControls: true });
 
   // Scripts keep their own SWF version (from 7 on, AVM1 names are case-sensitive); movies
   // without scripts use SWF 8.
   const version = project.scripts?.length ? movie.header.version : Math.max(8, movie.header.version);
 
+  if (movie.tags.some(tag => tag.type === 'DoABC' || tag.type === 'SymbolClass')) {
+    for (const timeline of [...project.scenes, ...(project.symbols ?? [])]) for (const element of timeline.elements) {
+      if (element.type === 'control') report.dropped('Studio input controls require AVM1 in native SWF', element.name);
+    }
+  } else await publishNativeControls(movie, version, report);
+
   const files = new Map(movie.files.map(file => [`assets/${file.name}`, file.bytes]));
+  publishSoundStreams(movie, files, report);
   const bitmaps = new Map();
   for (const entry of movie.assetManifest) {
     if (entry.type !== 'bitmap') continue;
@@ -71,7 +79,7 @@ export async function exportProjectSwf(document, { readStoredAsset = null, name 
   const sounds = new Map();
   const dropped = new Set();
   for (const entry of movie.assetManifest) {
-    if (entry.type !== 'audio') continue;
+    if (entry.type !== 'audio' || (entry.stream && !movie.eventSoundIds.has(entry.id))) continue;
     const bytes = files.get(entry.path);
     const sound = bytes && swfSound(new Uint8Array(bytes));
     if (sound) sounds.set(entry.id, sound);
@@ -87,7 +95,8 @@ export async function exportProjectSwf(document, { readStoredAsset = null, name 
   // One version for the whole file: scripts written for an older one are read with the newer
   // rules (from SWF 7 on, names are case-sensitive).
   const versions = [...new Set((project.scripts ?? []).map(script => script.swfVersion))].sort((a, b) => a - b);
-  if (versions.length > 1) report.approximated(`Scripts from SWF ${versions.slice(0, -1).join(', ')} run as SWF ${version}`);
+  const earlierVersions = versions.filter(sourceVersion => sourceVersion < version);
+  if (earlierVersions.length) report.approximated(`Scripts from SWF ${earlierVersions.join(', ')} run as SWF ${version}`);
 
   const { bytes, report: encoderNotes } = buildSwf({
     version,
@@ -96,6 +105,9 @@ export async function exportProjectSwf(document, { readStoredAsset = null, name 
     background: movie.backgroundColor,
     displayList: movie.displayList,
     tags,
+    makeMetadata: version >= 8 ? authoringMetadata(movie.authoringVariants) : null,
+    libraryTags: movie.nativeLibrary?.rawTags,
+    libraryMaxId: movie.nativeLibrary?.maxId,
     bitmaps,
     sounds,
     zlib: data => new Uint8Array(deflateSync(data)),

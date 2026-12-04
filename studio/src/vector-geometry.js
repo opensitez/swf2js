@@ -1,9 +1,13 @@
-export function regularPolygonPoints(type, width, height) {
+import { subtractCuts, replayRings } from './vector-cut.js';
+
+import { beginVectorFill, shapePropertyValue } from './vector-style.js';
+
+export function regularPolygonPoints(type, width, height, settings = {}) {
   const isStar = type === 'star';
-  const count = { triangle: 3, diamond: 4, pentagon: 5, star: 10 }[type] ?? 6;
+  const count = isStar ? 2 * shapePropertyValue('starPoints', settings) : ({ triangle: 3, diamond: 4, pentagon: 5 }[type] ?? 6);
   return Array.from({ length: count }, (_, index) => {
     const angle = -Math.PI / 2 + (index * Math.PI * 2) / count;
-    const radius = isStar && index % 2 ? 0.42 : 0.88;
+    const radius = isStar && index % 2 ? 0.88 * shapePropertyValue('starRadius', settings) / 100 : 0.88;
     return {
       x: Math.cos(angle) * width * 0.5 * radius,
       y: Math.sin(angle) * height * 0.5 * radius,
@@ -11,14 +15,14 @@ export function regularPolygonPoints(type, width, height) {
   });
 }
 
-export function drawVectorGeometry(graphics, element, pose) {
+function drawOriginalGeometry(graphics, element, pose) {
   const { width, height } = pose;
   const left = -width / 2;
   const top = -height / 2;
   if (element.type === 'rectangle') {
     graphics.drawRect(left, top, width, height);
   } else if (element.type === 'roundedRectangle') {
-    graphics.drawRoundRect(left, top, width, height, Math.min(20, width * 0.15, height * 0.15));
+    graphics.drawRoundRect(left, top, width, height, Math.min(width, height, 2 * shapePropertyValue('cornerRadius', pose)));
   } else if (element.type === 'circle') {
     graphics.drawCircle(0, 0, Math.min(width, height) / 2);
   } else if (element.type === 'ellipse') {
@@ -38,7 +42,7 @@ export function drawVectorGeometry(graphics, element, pose) {
     drawContour(graphics, points, element.closed);
     for (const contour of subpaths) drawContour(graphics, contour, true);
   } else {
-    const points = regularPolygonPoints(element.type, width, height);
+    const points = regularPolygonPoints(element.type, width, height, pose);
     graphics.moveTo(points[0].x, points[0].y);
     points.slice(1).forEach(point => graphics.lineTo(point.x, point.y));
     graphics.lineTo(points[0].x, points[0].y);
@@ -80,6 +84,11 @@ export function transformedVectorPathData(element, pose, transform) {
   const moveTo = (x, y) => parts.push(`M${point(x, y)}`);
   const lineTo = (x, y) => parts.push(`L${point(x, y)}`);
   const cubicCurveTo = (x1, y1, x2, y2, x, y) => parts.push(`C${point(x1, y1)} ${point(x2, y2)} ${point(x, y)}`);
+  replayAsCurves(drawVectorGeometry, element, pose, moveTo, lineTo, cubicCurveTo, () => parts.push('Z'));
+  return parts.join(' ');
+}
+
+function replayAsCurves(draw, element, pose, moveTo, lineTo, cubicCurveTo, close) {
   // A quarter ellipse from (x0, y0) to (x1, y1), turning around the corner (cornerX, cornerY).
   const quarter = (x0, y0, cornerX, cornerY, x1, y1) => cubicCurveTo(
     x0 + (cornerX - x0) * KAPPA, y0 + (cornerY - y0) * KAPPA, x1 + (cornerX - x1) * KAPPA, y1 + (cornerY - y1) * KAPPA, x1, y1);
@@ -89,12 +98,12 @@ export function transformedVectorPathData(element, pose, transform) {
     quarter(cx, cy + ry, cx - rx, cy + ry, cx - rx, cy);
     quarter(cx - rx, cy, cx - rx, cy - ry, cx, cy - ry);
     quarter(cx, cy - ry, cx + rx, cy - ry, cx + rx, cy);
-    parts.push('Z');
+    close();
   };
-  drawVectorGeometry({
+  draw({
     moveTo, lineTo, cubicCurveTo,
     drawRect(x, y, w, h) {
-      moveTo(x, y); lineTo(x + w, y); lineTo(x + w, y + h); lineTo(x, y + h); parts.push('Z');
+      moveTo(x, y); lineTo(x + w, y); lineTo(x + w, y + h); lineTo(x, y + h); close();
     },
     drawCircle: (x, y, r) => ellipse(x, y, r, r),
     drawEllipse: (x, y, w, h) => ellipse(x + w / 2, y + h / 2, w / 2, h / 2),
@@ -105,10 +114,47 @@ export function transformedVectorPathData(element, pose, transform) {
       lineTo(x + w, y + h - r); quarter(x + w, y + h - r, x + w, y + h, x + w - r, y + h);
       lineTo(x + r, y + h); quarter(x + r, y + h, x, y + h, x, y + h - r);
       lineTo(x, y + r); quarter(x, y + r, x, y, x + r, y);
-      parts.push('Z');
+      close();
     },
   }, element, pose);
-  return parts.join(' ');
+}
+
+export function clippedGeometry(element, pose, cuts = pose.erasures) {
+  return subtractCuts((move, line, cubic, close) =>
+    replayAsCurves(drawOriginalGeometry, element, pose, move, line, cubic, close), element, pose, cuts);
+}
+
+export function drawVectorGeometry(graphics, element, pose) {
+  if (pose.erasures?.length) replayRings(graphics, clippedGeometry(element, pose).fill);
+  else drawOriginalGeometry(graphics, element, pose);
+}
+
+// When the eraser cuts a stroke, its surviving outline is a filled region.
+export function paintVectorGeometry(graphics, element, pose, filled, strokeBitmap) {
+  const bitmap = element.bitmapStroke;
+  const strokePaint = pose.strokeGradient && { ...pose, fill: pose.stroke, gradient: pose.strokeGradient };
+  if (!pose.erasures?.length) {
+    if (pose.strokeWidth > 0) {
+      graphics._setLineStyle(pose.strokeWidth, parseInt(pose.stroke.slice(1), 16));
+      if (strokeBitmap != null) graphics.lineBitmapStyle(strokeBitmap, bitmap.matrix, bitmap.repeat, bitmap.smoothed);
+      else if (strokePaint) beginVectorFill(graphics, strokePaint, true);
+    }
+    drawOriginalGeometry(graphics, element, pose);
+    if (filled) graphics.endFill();
+    return;
+  }
+  const { fill, stroke } = clippedGeometry(element, pose);
+  if (filled) {
+    replayRings(graphics, fill);
+    graphics.endFill();
+  }
+  if (stroke.length) {
+    if (strokeBitmap != null) graphics.beginBitmapFill(strokeBitmap, bitmap.matrix, bitmap.repeat, bitmap.smoothed);
+    else if (strokePaint) beginVectorFill(graphics, strokePaint);
+    else graphics.beginFill(parseInt(pose.stroke.slice(1), 16));
+    replayRings(graphics, stroke);
+    graphics.endFill();
+  }
 }
 
 // Replay the authored geometry as SVG path data for Canvas clipping and native inputs.

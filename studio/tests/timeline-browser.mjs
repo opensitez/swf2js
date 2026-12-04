@@ -1,4 +1,7 @@
+import { verifyPaintTools } from './paint-interactions.mjs';
 import { verifyControls } from './control-interactions.mjs';
+import { verifyExternalResources } from './external-resources.mjs';
+import { verifyHtmlExport } from './html-export.mjs';
 import { verifyTriggers } from './trigger-interactions.mjs';
 import { verifySceneTransitions } from './transition-interactions.mjs';
 import { verifyAccessibility } from './accessibility-interactions.mjs';
@@ -6,6 +9,7 @@ import { verifyMedia } from './media-interactions.mjs';
 import { verifyFrameEvents } from './event-interactions.mjs';
 import { verifyMasks } from './mask-interactions.mjs';
 import { verifyScriptedControls } from './scripted-control-interactions.mjs';
+import { verifyTextFields } from './text-field-interactions.mjs';
 import { verifyScriptEditing } from './script-interactions.mjs';
 // Run with node studio/tests/timeline-browser.mjs. Set CHROME_BIN for a custom Chromium installation.
 import { verifyAppearance } from './appearance-interactions.mjs';
@@ -39,6 +43,8 @@ const exited = once(proc, 'exit');
 const pending = new Map();
 const errors = [];
 const dialogs = [];
+const frameContexts = new Map();
+const childSessions = new Map();
 let sequence = 0;
 let sessionId;
 let buffer = '';
@@ -48,6 +54,15 @@ proc.stdio[4].setEncoding('utf8').on('data', chunk => {
   while ((boundary = buffer.indexOf('\0')) >= 0) {
     const msg = JSON.parse(buffer.slice(0, boundary));
     buffer = buffer.slice(boundary + 1);
+    if (msg.method === 'Target.detachedFromTarget') {
+      for (const [target, session] of childSessions) {
+        if (session === msg.params.sessionId) childSessions.delete(target);
+      }
+    }
+    if (msg.method === 'Runtime.executionContextCreated') {
+      const { id, auxData } = msg.params.context;
+      if (auxData?.isDefault) frameContexts.set(auxData.frameId, id);
+    }
     if (msg.method === 'Runtime.exceptionThrown') errors.push(msg.params.exceptionDetails);
     // Accept discard confirmations and unload warnings, recording them for assertions.
     if (msg.method === 'Page.javascriptDialogOpening') {
@@ -59,17 +74,41 @@ proc.stdio[4].setEncoding('utf8').on('data', chunk => {
     pending.delete(msg.id);
   }
 });
-function call(method, params = {}) {
+function call(method, params = {}, targetSession = sessionId) {
   const id = ++sequence;
+  const trace = new Error(method);
   return new Promise((resolve, reject) => {
     const timeout = setTimeout(() => reject(new Error(`Timed out during ${method}`)), 8000);
     pending.set(id, msg => {
       clearTimeout(timeout);
-      if (msg.error) reject(new Error(msg.error.message));
+      if (msg.error) {
+        trace.message += ': ' + msg.error.message + ' ' + (params.expression ?? '').slice(0, 64);
+        reject(trace);
+      }
       else resolve(msg.result);
     });
-    proc.stdio[3].write(JSON.stringify({ id, method, params, sessionId }) + '\0');
+    proc.stdio[3].write(JSON.stringify({ id, method, params, sessionId: targetSession ?? undefined }) + '\0');
   });
+}
+async function game(expression) {
+  const { frameTree } = await call('Page.getFrameTree');
+  const frame = frameTree.childFrames?.find(child => child.frame.url.includes('/api/preview/'))?.frame;
+  const contextId = frame && frameContexts.get(frame.id);
+  let result;
+  if (contextId) {
+    result = await call('Runtime.evaluate', { expression, contextId, returnByValue: true, awaitPromise: true });
+  } else {
+    const { targetInfos } = await call('Target.getTargets', {}, null);
+    const target = targetInfos.find(info => info.type === 'iframe' && info.url.includes('/api/preview/'));
+    if (!target) return undefined;
+    if (!childSessions.has(target.targetId)) {
+      const { sessionId: child } = await call('Target.attachToTarget', { targetId: target.targetId, flatten: true }, null);
+      childSessions.set(target.targetId, child);
+    }
+    result = await call('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true }, childSessions.get(target.targetId));
+  }
+  assert.ok(!result.exceptionDetails, result.exceptionDetails?.exception?.description);
+  return result.result.value;
 }
 async function js(expression) {
   const result = await call('Runtime.evaluate', { expression, returnByValue:true, awaitPromise:true });
@@ -424,14 +463,16 @@ try {
   })()`);
   await key('a', 'KeyA', 65);
   assert.deepEqual(await js('window.receivedKeys'), [['keyDown', 65], ['keyUp', 65]]);
+  await verifyPaintTools({ click, change, drag, js, pixel, exportProject, scrub });
   await verifyControls({ click, change, key, drag, js, exportProject });
   await verifyTriggers({ call, click, change, key, drag, js, exportProject });
   await verifyAppearance({ click, change, js, scrub, pixel, drag, exportProject });
   await verifyMasks({ click, change, js, scrub, pixel, drag, exportProject });
   await verifySceneTransitions({ call, js, click, change, drag, pixel, exportProject });
   await verifyFrameEvents({ click, change, js, scrub, pixel, exportProject });
-  await verifyScriptedControls({ js, click, change, key });
-  await verifyScriptEditing({ click, change, js, exportProject });
+  await verifyScriptedControls({ game, js, click, change, key });
+  await verifyTextFields({ click, change, js, key, exportProject });
+  await verifyScriptEditing({ game, click, change, js, key, exportProject });
   const network = { latency: 0, downloadThroughput: -1, uploadThroughput: -1 };
   await call('Network.emulateNetworkConditions', { ...network, offline: true });
   try {
@@ -442,7 +483,9 @@ try {
   await verifyWorkspace({ call, js, click, change, key, drag, exportProject, profile });
   await verifyAccessibility({ call, js, click, change, key, scrub, exportProject });
   await verifyTheme({ call, js, change, exportProject });
-  await verifyProjects({ call, js, click, change, key, dialogs });
+  await verifyProjects({ game, call, js, click, change, key, dialogs });
+  await verifyHtmlExport({ call, js, click, change, profile });
+  await verifyExternalResources({ call, js, studio: 'http://127.0.0.1:' + server.address().port, profile });
   assert.deepEqual(errors, []);
   console.log('Passed local image and audio assets, workspace themes, timeline actions, event authoring, nested vector and input masks, gradients and effects, desktop and mobile workspace, authoring, nested symbols, timeline, grouping, preview interactions, keyboard focus, accessible control names, live announcements and JSON round trip in Chromium.');
 } finally {

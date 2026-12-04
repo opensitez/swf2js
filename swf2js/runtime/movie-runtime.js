@@ -1,6 +1,7 @@
 // Serialized into swflib.js. Movie-specific lexical bindings are supplied by
 // the generated script installer, while playback runs in this shared runtime.
 export function installMovieRuntime(runtime, global) {
+  runtime.installMovieNetwork();
   const document = global.document;
   const window = global.window || global;
   const fontLoads = new Map();
@@ -59,12 +60,14 @@ export function installMovieRuntime(runtime, global) {
             resolve();
           }
           const image = new global.Image();
+          if (runtime.needsMovieAssetCors(asset.path)) image.crossOrigin = 'anonymous';
           image.onload = () => {
             if (!asset.alphaPath) {
               finish(image, true);
               return;
             }
             const alpha = new global.Image();
+            if (image.crossOrigin) alpha.crossOrigin = image.crossOrigin;
             alpha.onload = () => {
               const canvas = document.createElement('canvas');
               canvas.width = image.naturalWidth || image.width;
@@ -101,6 +104,7 @@ export function installMovieRuntime(runtime, global) {
         try {
           const audio = new global.Audio();
           audio.preload = 'auto';
+          if (runtime.needsMovieAssetCors(asset.path)) audio.crossOrigin = 'anonymous';
           loaded[asset.id] = audio;
           audio.addEventListener('error', () => { loaded[asset.id] = null; });
           audio.src = asset.path;

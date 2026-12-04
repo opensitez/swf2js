@@ -1,5 +1,5 @@
 // SWF open (new project) and library import (into an existing project).
-import path from 'node:path';
+import { packImportedTimelines } from '../src/imported-paths.js';
 import { HttpError } from './http.js';
 import { storeBytes } from './assets.js';
 import { convertSwf, SwfImportError } from './swf-import.js';
@@ -24,6 +24,7 @@ export async function openSwfProject(store, bytes, name, { decompressedLimit, ma
         name, decompressedLimit, maxObjects, storeMedia: (data, info) => storeBytes(dir, data, info),
       });
       report = result.report;
+      packImportedTimelines([...result.project.scenes, ...(result.project.symbols ?? [])]);
       return result.project;
     },
   });
@@ -36,5 +37,6 @@ export async function importSwfLibrary(store, id, bytes, name, { decompressedLim
     name, decompressedLimit, maxObjects, mode: 'library', storeMedia: (data, info) => store.storeMedia(id, data, info),
   });
   await store.addReport(id, result.report);
+  packImportedTimelines(result.symbols);
   return { symbols: result.symbols, assets: result.assets, scripts: result.scripts, report: result.report };
 }

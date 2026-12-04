@@ -12,14 +12,17 @@ import { Matrix } from '../../swooflib/geom.js';
 import { TAG } from '../../swf2js/decoder/tag-types.js';
 import { transpileAvm1WithMeta } from '../../swf2js/transpiler/avm1/avm1-transpiler.js';
 import { DiagnosticsCollector } from '../../swf2js/util/diagnostics.js';
-import { drawVectorGeometry } from '../src/vector-geometry.js';
+import { paintVectorGeometry } from '../src/vector-geometry.js';
+import { nativeMorphs } from './swf-morphs.js';
 import { placementFilters } from '../src/placement-effects.js';
 import { bitmapLayout } from '../src/media-assets.js';
 import { matrixComponents, orderedSceneElements, poseAt, visibleAt } from '../src/model.js';
-import { gradientPlacement, gradientStops, hasVectorFill } from '../src/vector-style.js';
+import { beginVectorFill, hasVectorFill } from '../src/vector-style.js';
 import { CLIP_EVENT_HANDLERS } from '../../swf2js/runtime/avm1-runtime.js';
 import { encodeComponentParameters } from '../src/components.js';
+import { fieldText } from '../src/text-fields.js';
 import { audioInfo } from './audio-info.js';
+import { openClassLibrary } from './as3-library.js';
 import { CompileError, compileActionScript } from '../../swf2js/compiler/index.js';
 
 const IDENTIFIER = /^[A-Za-z_$][\w$]*$/;
@@ -55,31 +58,14 @@ function fillFromGraphics(fill, bitmapIds) {
       type: fill.gradientType === 'radial' ? 'radial' : 'linear',
       matrix: plainMatrix(fill.matrix ?? new Matrix()),
       stops: fill.colors.map((color, i) => ({ ratio: fill.ratios[i] ?? 0, color: cssColor(color, fill.alphas[i] ?? 1) })),
-      focal: fill.focalPointRatio || 0, spreadMode: 0, interpolationMode: 0,
+      focal: fill.focalPointRatio || 0, spreadMode: { reflect: 1, repeat: 2 }[fill.spreadMethod] ?? 0,
+      interpolationMode: fill.interpolationMethod === 'linearRGB' ? 1 : 0,
     };
   }
   if (fill.bitmap) {
     return { type: 'bitmap', bitmapId: bitmapIds(fill.bitmap), matrix: plainMatrix(fill.matrix ?? new Matrix()), repeat: !!fill.repeat, smoothed: !!fill.smooth };
   }
   return { type: 'solid', color: fill.color };
-}
-
-// Same fill Studio's canvas uses (canvas.js beginVectorFill).
-function beginVectorFill(graphics, pose) {
-  const start = hexNumber(pose.fill);
-  const gradient = pose.gradient;
-  if (!gradient) return graphics.beginFill(start);
-  const placed = gradientPlacement(pose);
-  const box = placed ? new Matrix(placed.a, placed.b, placed.c, placed.d, placed.tx, placed.ty) : new Matrix();
-  if (!placed && gradient.type === 'linear') {
-    const angle = gradient.angle * Math.PI / 180;
-    const span = pose.width * Math.abs(Math.cos(angle)) + pose.height * Math.abs(Math.sin(angle));
-    box.createGradientBox(span, span, angle, -span / 2, -span / 2);
-  } else if (!placed) {
-    box.createGradientBox(pose.width, pose.height, 0, -pose.width / 2, -pose.height / 2);
-  }
-  const { colors, alphas, ratios } = gradientStops(pose);
-  graphics.beginGradientFill(gradient.type, colors, alphas, ratios, box, 'pad', 'rgb', gradient.focus ?? 0);
 }
 
 // --- Graphics recording → swf2js draw lists ----------------------------------
@@ -157,7 +143,11 @@ function graphicsDraws(commands, bitmapIds) {
     if (path.length > 1 || path.some(command => command[0] !== 'M')) {
       path = path.map(snapCommand);
       if (fill) draws.push({ fill: fillFromGraphics(fill, bitmapIds), evenOdd, path });
-      if (line && line.width > 0) draws.push({ stroke: { width: line.width, color: line.color, cap: line.cap, join: line.join }, path });
+      if (line && line.width > 0) {
+        const stroke = { width: line.width, color: line.color, cap: line.cap, join: line.join };
+        if (line.fill) stroke.fill = fillFromGraphics(line.fill, bitmapIds);
+        draws.push({ stroke, path });
+      }
     }
     path = [];
   };
@@ -193,6 +183,26 @@ function drawsBounds(draws) {
   }
   if (minX === Infinity) return { x: 0, y: 0, w: 0, h: 0 };
   return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
+}
+
+// A multipart imported shape has editable Studio layers. Preserve its native Shape
+// identity on a frame seek: Flash can retain a MovieClip instance when rewinding.
+function compoundDraws(places, characters) {
+  const draws = [];
+  for (const place of places) {
+    const shape = characters[place.characterId], m = place.matrix;
+    if (shape?.type !== 'shape' || !shape.draws || place.colorTransform || place.filters?.length ||
+        place.blendMode > 1 || place.clipDepth || place.name || !m || m.a !== 1 || m.d !== 1 || m.b || m.c) return null;
+    const x = m.tx / 20, y = m.ty / 20;
+    const translateFill = fill => fill?.matrix
+      ? { ...fill, matrix: { ...fill.matrix, tx: fill.matrix.tx + x, ty: fill.matrix.ty + y } } : fill;
+    for (const draw of shape.draws) {
+      const path = draw.path.map(([op, ...coords]) => [op, ...coords.map((v, i) => snap(v + (i % 2 ? y : x)))]);
+      draws.push({ ...draw, path, ...(draw.fill && { fill: translateFill(draw.fill) }),
+        ...(draw.stroke?.fill && { stroke: { ...draw.stroke, fill: translateFill(draw.stroke.fill) } }) });
+    }
+  }
+  return draws;
 }
 
 // --- AVM1 for Studio's typed actions ------------------------------------------
@@ -275,10 +285,11 @@ export class ScriptCompileError extends Error {
  * Convert a parsed project. `readAsset(asset)` returns `{ bytes, ext, mimeType }` for an image
  * or audio asset. Returns the emit input plus the asset files to write.
  */
-export async function buildProjectMovie(project, { readAsset, streamAudio = true }) {
+export async function buildProjectMovie(project, { readAsset, streamAudio = true, nativeControls = false }) {
   const report = [];
   const note = message => { if (!report.includes(message)) report.push(message); };
-  const swfVersion = Math.max(6, ...(project.scripts ?? []).map(script => script.swfVersion));
+  const usesAvm2 = [...project.scenes, ...(project.symbols ?? [])].some(timeline => timeline.avm2?.length);
+  const swfVersion = Math.max(usesAvm2 ? 9 : 6, ...(project.scripts ?? []).map(script => script.swfVersion));
   const scriptsById = new Map((project.scripts ?? []).map(script => [script.id, script]));
   // Written scripts are compiled here, when the project is built for playback (actionscript.md §4.4).
   const sceneOffsets = {};
@@ -298,8 +309,15 @@ export async function buildProjectMovie(project, { readAsset, streamAudio = true
     return compiledScripts.get(script.id);
   };
   const symbolsById = new Map((project.symbols ?? []).map(symbol => [symbol.id, symbol]));
+  // Keep the original adjacent record with its frame action. An AVM1 branch can
+  // enter that record even when its total size exceeds the signed jump range.
+  const frameActionTags = (script, fields) => {
+    const action = { ...fields, bytecode: bytecodeOf(script) };
+    return script.linkedPrefix ? [{ code: 253, data: Buffer.from(script.linkedPrefix, 'base64') }, action] : [action];
+  };
   const characters = {};
-  let nextId = 1;
+  const nativeLibrary = await openClassLibrary(project);
+  let nextId = (nativeLibrary?.maxId ?? 0) + 1;
   const allocate = () => nextId++;
 
   // Images become bitmap assets that shapes fill.
@@ -326,7 +344,9 @@ export async function buildProjectMovie(project, { readAsset, streamAudio = true
 
   // Sounds: audio assets that clips play or scripts attach by linkage name.
   const sounds = new Map(); // asset id → { id, seconds }
-  async function soundFor(assetId) {
+  const eventSoundAssets = new Set();
+  async function soundFor(assetId, streamOnly = false) {
+    if (!streamOnly) eventSoundAssets.add(assetId);
     if (sounds.has(assetId)) return sounds.get(assetId);
     const asset = (project.assets ?? []).find(item => item.kind === 'audio' && item.id === assetId);
     let entry = null;
@@ -349,15 +369,27 @@ export async function buildProjectMovie(project, { readAsset, streamAudio = true
    * its start frame, looping for its length when `loop` is set, and stops it on the frame after
    * its end, as leaving a clip does in the editor.
    */
+  const linkedSounds = new Set([...project.scenes, ...(project.symbols ?? [])].flatMap(timeline =>
+    (timeline.avm2 ?? []).flatMap(record => (record.classes ?? []).filter(binding =>
+      binding.asset ? project.assets?.some(asset => asset.kind === 'audio' && asset.id === binding.asset)
+        : nativeLibrary?.symbolTable.get(binding.native)?.type === 'Sound').map(binding => binding.name.replace('::', '.')))));
   async function clipSounds(timeline, frame) {
     const cues = [];
     for (const clip of timeline.audioClips ?? []) {
       if (streamAudio && clip.streamSync && !clip.loop) continue;
-      const sound = await soundFor(clip.assetId);
-      if (!sound) continue;
+      if (clip.start !== frame && clip.end + 1 !== frame) continue;
+      const byClass = clip.soundClassName && linkedSounds.has(clip.soundClassName.replace('::', '.'));
+      const sound = byClass ? null : await soundFor(clip.assetId);
+      if (!byClass && !sound) continue;
+      if (clip.soundInfo) {
+        const reference = byClass ? { soundClassName: clip.soundClassName } : { soundId: sound.id };
+        if (clip.start === frame) cues.push({ ...reference, soundInfo: clip.soundInfo });
+        if (clip.cutAtEnd && frame === clip.end + 1) cues.push({ ...reference, soundInfo: { syncStop: true } });
+        continue;
+      }
       if (clip.start === frame) {
         const seconds = (clip.end - clip.start + 1) / project.stage.frameRate;
-        const loopCount = clip.loop ? (sound.seconds ? Math.max(1, Math.ceil(seconds / sound.seconds)) : 1000) : 1;
+        const loopCount = clip.loop ? (sound.seconds ? Math.max(1, Math.ceil(seconds / sound.seconds)) : 1000) : null;
         cues.push({ soundId: sound.id, soundInfo: { loopCount } });
       }
       if (clip.end + 1 === frame) cues.push({ soundId: sound.id, soundInfo: { syncStop: true } });
@@ -372,13 +404,14 @@ export async function buildProjectMovie(project, { readAsset, streamAudio = true
     for (const clip of timeline.audioClips ?? []) {
       if (!clip.streamSync || clip.loop) continue;
       if (!streamAudio) { note('Streaming audio exported as event sounds'); continue; }
-      const sound = await soundFor(clip.assetId);
+      const sound = await soundFor(clip.assetId, true);
       if (!sound) continue;
       const asset = assetManifest.find(entry => entry.id === sound.id);
       const segment = asset.stream ? { ...asset, id: allocate() } : asset;
       const start = frameOffset + clip.start - 1;
       Object.assign(segment, { stream: true, spriteStream: spriteId, streamStart: start, streamEnd: frameOffset + clip.end,
         streamSync: { ...clip.streamSync, seekMap: clip.streamSync.seekMap.map(block => ({ ...block, frame: start + block.frame })) } });
+      if (streamAudio === 'native' && clip.nativeStream) segment.nativeStream = clip.nativeStream;
       if (segment !== asset) assetManifest.push(segment);
       attached = true;
     }
@@ -393,9 +426,12 @@ export async function buildProjectMovie(project, { readAsset, streamAudio = true
       const key = JSON.stringify(['text', element.id, pose.width, pose.height, pose.text, pose.fontFamily, pose.fontSize, pose.textColor, pose.textAlign, pose.bold]);
       if (looks.has(key)) return looks.get(key);
       const id = allocate();
+      const fontId = field.fontLibrary ? nativeLibrary?.fontIds.get(field.fontLibrary)?.get(field.fontId) : field.fontId;
       characters[id] = {
         type: 'text', kind: 'edit', bounds: { x: -pose.width / 2, y: -pose.height / 2, w: pose.width, h: pose.height },
-        color: cssColor(pose.textColor), text: field.html ? field.htmlText ?? pose.text : pose.text, hasText: true,
+        ...(pose.fontFamily === field.fontFamily && nativeLibrary?.symbolTable.get(fontId)?.type === 'Font' &&
+          { fontId, ...(field.useOutlines && { outlineFontId: fontId }) }),
+        color: cssColor(pose.textColor), text: fieldText(element, pose), hasText: true,
         fontSize: pose.fontSize, font: pose.fontFamily, bold: !!pose.bold,
         readOnly: !(field.editable ?? element.inputText), editable: !!(field.editable ?? element.inputText),
         selectable: !!(field.selectable ?? element.inputText), border: !!field.border, wasStatic: false,
@@ -421,7 +457,7 @@ export async function buildProjectMovie(project, { readAsset, streamAudio = true
       graphics.drawRect(-box.width / 2, -box.height / 2, box.width, box.height);
       graphics.endFill();
     } else {
-      key = JSON.stringify(['vector', element.type, element.assetId, element.bitmapFill, element.closed, pose.width, pose.height, pose.fill, pose.stroke, pose.strokeWidth, pose.gradient, pose.points, pose.subpaths]);
+      key = JSON.stringify(['vector', element.type, element.assetId, element.bitmapFill, element.bitmapStroke, element.closed, pose.starPoints, pose.starRadius, pose.cornerRadius, pose.erasures, pose.width, pose.height, pose.fill, pose.stroke, pose.strokeWidth, pose.strokeGradient, pose.gradient, pose.points, pose.subpaths]);
       if (looks.has(key)) return looks.get(key);
       const filled = hasVectorFill(element);
       if (element.bitmapFill) {
@@ -430,9 +466,8 @@ export async function buildProjectMovie(project, { readAsset, streamAudio = true
         const { matrix: m, repeat, smoothed } = element.bitmapFill;
         graphics.beginBitmapFill(bitmap.id, new Matrix(m.a, m.b, m.c, m.d, m.tx, m.ty), repeat, smoothed);
       } else if (filled) beginVectorFill(graphics, pose);
-      if (pose.strokeWidth > 0) graphics.lineStyle(pose.strokeWidth, hexNumber(pose.stroke));
-      drawVectorGeometry(graphics, element, pose);
-      if (filled) graphics.endFill();
+      const strokeBitmap = element.bitmapStroke && await bitmapFor(element.bitmapStroke.assetId);
+      paintVectorGeometry(graphics, element, pose, filled, strokeBitmap?.id);
     }
     const draws = graphicsDraws(graphics._cmds, bitmap => bitmap);
     const id = allocate();
@@ -442,12 +477,14 @@ export async function buildProjectMovie(project, { readAsset, streamAudio = true
   }
 
   // Sprite IDs first, so timelines can refer to symbols defined later (and to themselves).
+  const morphVariants = nativeControls ? await nativeMorphs(project, allocate, bitmapFor, characters, note) : new Map();
   const spriteIds = new Map();
-  for (const symbol of project.symbols ?? []) spriteIds.set(symbol.id, allocate());
+  for (const symbol of project.symbols ?? []) spriteIds.set(symbol.id, nativeLibrary?.ids.get(symbol.id) ?? allocate());
   // A Flash clip loops unless a script stops it. Studio sets looping per symbol and per instance
   // (symbolMode), so an instance that plays differently from its symbol gets its own copy.
   const pendingSprites = (project.symbols ?? []).map(symbol => ({ symbol, id: spriteIds.get(symbol.id), loops: !!symbol.loop }));
   const spriteVariants = new Map();
+  const authoringVariants = [], automaticStops = new Set();
   function spriteFor(symbolId, loops) {
     const symbol = symbolsById.get(symbolId);
     if (!symbol) return null;
@@ -456,6 +493,7 @@ export async function buildProjectMovie(project, { readAsset, streamAudio = true
     if (!spriteVariants.has(key)) {
       const id = allocate();
       spriteVariants.set(key, id);
+      if (nativeControls) authoringVariants.push(['s', id, spriteIds.get(symbolId), Number(!!symbol.loop)]);
       pendingSprites.push({ symbol, id, loops });
     }
     return spriteVariants.get(key);
@@ -490,18 +528,19 @@ export async function buildProjectMovie(project, { readAsset, streamAudio = true
     const record = { characterId, depth: 1, matrix: { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 } };
     characters[id] = { type: 'button', trackAsMenu: false, actions, buttonHitStates: [record], buttonStates: { up: [record], over: [record], down: [record] } };
     buttonWrappers.set(key, id);
+    if (nativeControls) authoringVariants.push(['w', id, characterId]);
     return id;
   }
 
   function transpiled(bytes, label) {
     return transpileAvm1WithMeta(bytes, new DiagnosticsCollector(), {
-      timelineDeclarations: true, sharedAvm1Runtime: true, nameSpellings: swfVersion >= 7 ? null : undefined, label,
+      timelineDeclarations: true, scopeLookup: true, sharedAvm1Runtime: true, nameSpellings: swfVersion >= 7 ? null : undefined, label,
     }).js;
   }
 
   /** A Studio button action as a Flash button handler: `{ conditions, bytes, script }`. */
   function buttonActionScript(action, timeline, timelineInfo) {
-    const bytes = typedActionBytes([action], timelineInfo);
+    const bytes = action.type === 'script' ? bytecodeOf(scriptsById.get(action.script)) : typedActionBytes([action], timelineInfo);
     if (!bytes) return null;
     const conditions = {};
     if (action.trigger === 'keyDown' || action.trigger === 'keyUp') {
@@ -526,7 +565,8 @@ export async function buildProjectMovie(project, { readAsset, streamAudio = true
       if (event.source !== element.id) continue;
       for (const action of event.actions) {
         const bytes = action.type === 'script' ? bytecodeOf(scriptsById.get(action.script)) : typedActionBytes([action], timelineInfo);
-        if (bytes) actions.push({ conditions: { [event.trigger]: true }, script: transpiled(bytes, `control_${id}_${actions.length}`) });
+        if (bytes) actions.push({ conditions: { [event.trigger]: true },
+          ...(nativeControls ? { bytes } : { script: transpiled(bytes, `control_${id}_${actions.length}`) }) });
       }
     }
     const parameters = element.parameters ?? {};
@@ -553,6 +593,10 @@ export async function buildProjectMovie(project, { readAsset, streamAudio = true
   function symbolInstance(element, timeline, timelineInfo) {
     const definition = symbolsById.get(element.symbolId);
     if (!definition) return null;
+    const morph = morphVariants.get(element.symbolId);
+    if (morph && !element.buttonAction && !element.scriptEvents?.length && !element.component && !timeline.button) {
+      return { characterId: morph.id, ratio: morph.ratio, clipActions: [] };
+    }
     const mode = element.symbolMode;
     let characterId = spriteFor(element.symbolId, mode === 'loop' ? true : mode === 'once' ? false : undefined);
     const clipActions = [];
@@ -566,14 +610,16 @@ export async function buildProjectMovie(project, { readAsset, streamAudio = true
         note('Swipe actions do not run in ActionScript preview');
       } else if (definition.button) {
         const id = allocate();
+        if (nativeControls) authoringVariants.push(['b', id, characterId]);
         buttonVariants.push({ id, baseId: characterId, action: { conditions: action.conditions, script: action.script, bytes: action.bytes } });
         characterId = id;
       } else {
-        // on (release) on a clip runs in the clip; the action targets the timeline it sits in.
-        const body = [...avm1Push('_parent'), 0x20, ...action.bytes.subarray(0, -1), 0];
+        // Clip scripts run in the placed clip. Studio's navigation presets target the owning timeline.
+        const body = element.buttonAction.type === 'script' ? action.bytes
+          : new Uint8Array([...avm1Push('_parent'), 0x20, ...action.bytes.subarray(0, -1), 0]);
         clipActions.push(action.conditions.keyPress
-          ? { eventFlags: CLIP_FLAGS.keyPress, keyCode: action.conditions.keyPress, bytecode: new Uint8Array(body) }
-          : { eventFlags: CLIP_FLAGS.release, bytecode: new Uint8Array(body) });
+          ? { eventFlags: CLIP_FLAGS.keyPress, keyCode: action.conditions.keyPress, bytecode: body }
+          : { eventFlags: CLIP_FLAGS.release, bytecode: body });
       }
     }
     return { characterId, clipActions };
@@ -584,6 +630,7 @@ export async function buildProjectMovie(project, { readAsset, streamAudio = true
    * `frameTags[i]` lists DoAction tags (and clip-action placements) for frame i.
    */
   async function convertTimeline(timeline, { origin = { x: 0, y: 0 }, frameOffset = 0, sceneStart, isRoot, loops = !!timeline.loop }) {
+    let automaticStop = false;
     const visibleElements = orderedSceneElements(timeline, { includeHidden: false });
     // Masks: Studio links targets to a mask by `maskId`, in any order; Flash masks a depth range
     // (clipDepth). A mask stacked above its first target moves just below it; it clips up to its
@@ -678,7 +725,7 @@ export async function buildProjectMovie(project, { readAsset, streamAudio = true
         const keyStart = (element.keyframes[0]?.frame ?? 1);
         if (frame < keyStart) continue;
         const depth = depthOf.get(element.id);
-        const pose = poseAt(element, frame);
+        const pose = poseAt(element, frame, element.keyframes);
         let characterId;
         let instance = null;
         if (element.type === 'symbol') {
@@ -713,26 +760,30 @@ export async function buildProjectMovie(project, { readAsset, streamAudio = true
         const fxKey = JSON.stringify([filters, blendMode]);
         const previous = current.get(depth);
         const matrixKey = JSON.stringify(matrix), ctKey = JSON.stringify(colorTransform ?? null);
-        if (previous && previous.elementId === element.id) {
-          if (previous.characterId === characterId && previous.matrixKey === matrixKey && previous.ctKey === ctKey && previous.fxKey === fxKey) continue;
+        const ratio = instance?.ratio;
+        const name = nameOf(element), clipDepth = clipDepthOf.get(element.id);
+        if (previous && (previous.elementId === element.id || (ratio != null && previous.characterId === characterId &&
+            previous.name === name && previous.clipDepth === clipDepth))) {
+          if (previous.characterId === characterId && previous.matrixKey === matrixKey && previous.ctKey === ctKey && previous.fxKey === fxKey && previous.ratio === ratio) continue;
           const place = { depth, move: true, matrix };
           if (previous.characterId !== characterId) place.characterId = characterId;
+          if (ratio != null && previous.ratio !== ratio) place.ratio = ratio;
           place.colorTransform = colorTransform ?? { rMult: 256, gMult: 256, bMult: 256, aMult: 256, rAdd: 0, gAdd: 0, bAdd: 0, aAdd: 0 };
           if (previous.fxKey !== fxKey) Object.assign(place, { filters, blendMode });
           places.push(place);
-          current.set(depth, { ...previous, characterId, matrixKey, ctKey, fxKey });
+          current.set(depth, { ...previous, elementId: element.id, characterId, matrixKey, ctKey, fxKey, ratio });
           continue;
         }
         if (previous) places.push({ depth, remove: true });
         const place = { depth, move: false, characterId, matrix };
         if (clipDepthOf.has(element.id)) place.clipDepth = clipDepthOf.get(element.id);
-        const name = nameOf(element);
+        if (ratio != null) place.ratio = ratio;
         if (name) place.name = name;
         if (colorTransform) place.colorTransform = colorTransform;
         if (filters.length) place.filters = filters;
         if (blendMode !== 1) place.blendMode = blendMode;
         places.push(place);
-        current.set(depth, { elementId: element.id, characterId, matrixKey, ctKey, fxKey });
+        current.set(depth, { elementId: element.id, characterId, matrixKey, ctKey, fxKey, name, clipDepth, ratio });
         // A component's parameters run first, as Flash's generated handler did (controls.md §1.4).
         const parameters = element.component && CLIP_FLAGS[element.component.event]
           ? [{ eventFlags: CLIP_FLAGS[element.component.event], bytecode: encodeComponentParameters(element.component.parameters) }] : [];
@@ -770,28 +821,53 @@ export async function buildProjectMovie(project, { readAsset, streamAudio = true
         if (action.type === 'script') {
           flushTyped();
           const script = scriptsById.get(action.script);
-          if (script) tags.push({ type: 'DoAction', bytecode: bytecodeOf(script) });
+          if (script) tags.push(...frameActionTags(script, { type: 'DoAction' }));
         } else {
           typed.push(action);
         }
       }
       flushTyped();
       // Studio timelines stop at their last frame unless they loop (Flash would continue).
-      if (frame === timeline.durationFrames && !isRoot) {
+      if (frame === timeline.durationFrames && !isRoot && !usesAvm2) {
         const jumps = actions.some(action => ['stop', 'gotoFrame', 'gotoScene', 'script'].includes(action.type));
-        if (!jumps && !loops && timeline.durationFrames > 1) tags.push({ type: 'DoAction', bytecode: new Uint8Array([0x07, 0]) });
+        if (!jumps && !loops && timeline.durationFrames > 1) {
+          tags.push({ type: 'DoAction', bytecode: new Uint8Array([0x07, 0]) });
+          automaticStop = true;
+        }
       }
       frames.push(entry);
       frameTags.push(tags);
     }
-    return { frames, frameTags };
+    return { frames, frameTags, automaticStop };
   }
 
   // Symbols → sprite (or button) characters with their own frame scripts.
   const spriteTags = [];
+  const mergedParts = new Set();
+  const scriptedInstances = new Set([...project.scenes, ...(project.symbols ?? [])].flatMap(timeline =>
+    timeline.elements.filter(e => e.type === 'symbol' && (e.scriptEvents?.length || e.buttonAction || e.component ||
+      timeline.events?.some(event => event.source === e.id))).map(e => e.symbolId)));
   async function convertSymbol({ symbol, id, loops }) {
+    const morph = morphVariants.get(symbol.id);
+    if (morph) {
+      characters[id] = { type: 'sprite', frameCount: 1, frames: [{ frameIndex: 0, removes: [],
+        places: [{ depth: 1, characterId: morph.id, ratio: morph.ratio }] }] };
+      return;
+    }
     const origin = symbol.origin ?? { x: 0, y: 0 };
-    const { frames, frameTags } = await convertTimeline(symbol, { origin, sceneStart: () => null, isRoot: false, loops });
+    const { frames, frameTags, automaticStop } = await convertTimeline(symbol, { origin, sceneStart: () => null, isRoot: false, loops });
+    if (symbol.compoundShape && frames.length === 1 && !symbol.button && !symbol.scalingGrid && !symbol.linkage &&
+        !symbol.audioClips?.length && !symbol.events?.length && !symbol.avm2?.length && !symbol.scriptEvents?.length &&
+        !symbol.initScript && !scriptedInstances.has(symbol.id) && !nativeLibrary?.ids.has(symbol.id) &&
+        symbol.elements.every(e => !e.buttonAction && !e.scriptEvents?.length && !e.maskId)) {
+      const draws = compoundDraws(frames[0].places, characters);
+      if (draws) {
+        for (const place of frames[0].places) mergedParts.add(place.characterId);
+        characters[id] = { type: 'shape', draws, bounds: drawsBounds(draws) };
+        return;
+      }
+    }
+    if (automaticStop) automaticStops.add(id);
     if (symbol.button) {
       const records = index => (frames.slice(0, index + 1).reduce((display, frame) => {
         for (const depth of frame.removes) display.delete(depth);
@@ -817,15 +893,24 @@ export async function buildProjectMovie(project, { readAsset, streamAudio = true
         return { conditions, bytes, script: transpiled(bytes, `button_${id}_action_${index}`) };
       }).filter(Boolean);
       const last = Math.min(3, frames.length - 1);
-      characters[id] = { type: 'button', trackAsMenu: false, actions,
+      const buttonSounds = {};
+      for (const [transition, cue] of Object.entries(symbol.buttonSounds ?? {})) {
+        const sound = await soundFor(cue.assetId);
+        if (sound) buttonSounds[transition] = { soundId: sound.id, soundInfo: cue.soundInfo };
+      }
+      characters[id] = { type: 'button', trackAsMenu: !!symbol.trackAsMenu, actions,
+        ...(symbol.scalingGrid && { scalingGrid: symbol.scalingGrid }),
+        ...(Object.keys(buttonSounds).length ? { buttonSounds } : {}),
         buttonStates: { up: state(0), over: state(Math.min(1, last)), down: state(Math.min(2, last)) }, buttonHitStates: state(last) };
       return;
     }
-    characters[id] = { type: 'sprite', frameCount: frames.length, hasStream: await attachStreams(symbol, 0, id), frames, tagStreamBytes: 0 };
+    characters[id] = { type: 'sprite', ...(symbol.scalingGrid && { scalingGrid: symbol.scalingGrid }),
+      frameCount: frames.length, hasStream: await attachStreams(symbol, 0, id), frames, tagStreamBytes: 0 };
     const raw = [];
     frameTags.forEach(tags => {
       for (const tag of tags) {
-        if (tag.type === 'DoAction') raw.push({ code: TAG.DoAction, data: tag.bytecode });
+        if (tag.code === 253) raw.push(tag);
+        else if (tag.type === 'DoAction') raw.push({ code: TAG.DoAction, data: tag.bytecode });
         else raw.push({ code: TAG.PlaceObject2, data: new Uint8Array(0), decoded: tag });
       }
       raw.push({ code: TAG.ShowFrame, data: new Uint8Array(0) });
@@ -868,7 +953,7 @@ export async function buildProjectMovie(project, { readAsset, streamAudio = true
       const rootTags = frameTags[i];
       rootTagFrames.push(rootTags);
       // Studio scenes stop at their end unless they loop or jump.
-      if (i === lastIndex) {
+      if (i === lastIndex && !usesAvm2) {
         const event = scene.events?.find(item => item.frame === i + 1);
         const jumps = event?.actions.some(action => ['stop', 'gotoFrame', 'gotoScene', 'script'].includes(action.type));
         if (!jumps) {
@@ -885,6 +970,18 @@ export async function buildProjectMovie(project, { readAsset, streamAudio = true
     const base = characters[baseId];
     if (base) characters[id] = { ...base, actions: [...(base.actions ?? []), action] };
   }
+  if (mergedParts.size) {
+    // Shared parts can also be placed directly in a different clip or button.
+    for (const frames of [rootFrames, ...Object.values(characters).map(character => character.frames ?? [])]) {
+      for (const frame of frames) for (const place of frame.places) mergedParts.delete(place.characterId);
+    }
+    for (const character of Object.values(characters)) {
+      for (const records of [...Object.values(character.buttonStates ?? {}), character.buttonHitStates ?? []]) {
+        for (const record of records) mergedParts.delete(record.characterId);
+      }
+    }
+    for (const id of mergedParts) delete characters[id];
+  }
   const exports = (project.symbols ?? []).filter(symbol => symbol.linkage).map(symbol => ({ id: spriteIds.get(symbol.id), name: symbol.linkage }));
   for (const asset of project.assets ?? []) {
     if (asset.kind !== 'audio' || !asset.linkage) continue;
@@ -899,21 +996,59 @@ export async function buildProjectMovie(project, { readAsset, streamAudio = true
     if (!script) continue;
     const frame = symbol.initAt ? sceneStart(symbol.initAt.scene) + symbol.initAt.frame - 1 : 0;
     if (!initializers.has(frame)) initializers.set(frame, []);
-    initializers.get(frame).push({ type: 'DoInitAction', spriteId: spriteIds.get(symbol.id), bytecode: bytecodeOf(script) });
+    initializers.get(frame).push(...frameActionTags(script, { type: 'DoInitAction', spriteId: spriteIds.get(symbol.id) }));
   }
   const rootTags = [...spriteTags];
   if (exports.length) rootTags.push({ type: 'ExportAssets', assets: exports });
+  const avm2Frames = new Map();
+  async function appendAvm2(timeline, offset) {
+    for (const record of timeline.avm2 ?? []) {
+      if (record.library) continue;
+      // Library declarations become available from the host movie's first frame.
+      const frame = offset == null ? 0 : offset + record.frame - 1;
+      if (!avm2Frames.has(frame)) avm2Frames.set(frame, []);
+      const target = avm2Frames.get(frame);
+      if (record.script) {
+        const script = scriptsById.get(record.script);
+        target.push({ type: 'DoABC', flags: script.flags, name: script.abcName, legacy: script.legacy, abcData: bytecodeOf(script) });
+        continue;
+      }
+      const classes = [];
+      for (const binding of record.classes) {
+        let id;
+        if (binding.document) id = 0;
+        else if (binding.native) id = binding.native;
+        else if (binding.symbol) id = spriteIds.get(binding.symbol);
+        else if (binding.binary !== undefined) {
+          id = allocate();
+          rootTags.push({ type: 'DefineBinaryData', characterId: id, rawData: Buffer.from(binding.binary, 'base64') });
+        } else {
+          const asset = project.assets?.find(item => item.id === binding.asset);
+          if (asset) id = (asset.kind === 'image' ? await bitmapFor(asset.id) : await soundFor(asset.id))?.id;
+        }
+        if (id !== undefined) classes.push({ id, name: binding.name });
+        else note(`Missing artwork for ActionScript 3 class ${binding.name}`);
+      }
+      if (classes.length) target.push({ type: 'SymbolClass', classes });
+    }
+  }
+  for (const symbol of project.symbols ?? []) await appendAvm2(symbol, null);
+  for (const [index, scene] of project.scenes.entries()) await appendAvm2(scene, scenes[index].offset);
   rootTagFrames.forEach((tags, i) => {
+    for (const tag of avm2Frames.get(i) ?? []) rootTags.push(tag);
     for (const tag of initializers.get(i) ?? []) rootTags.push(tag);
     for (const tag of tags) rootTags.push(tag);
   });
 
   const header = {
-    version: swfVersion, frameRate: project.stage.frameRate, frameCount: rootFrames.length, fileLength: 0,
+    version: swfVersion, frameRate: project.stage.frameRate, frameCount: rootFrames.length, fileLength: nativeLibrary?.sourceLength ?? 0,
     frameSize: { xMin: 0, yMin: 0, xMax: project.stage.width * 20, yMax: project.stage.height * 20 },
   };
   return {
     header, tags: rootTags, displayList: { frames: rootFrames, characters, scenes },
-    assetManifest, files, backgroundColor: project.stage.background, report,
+    ...(nativeControls && { authoringVariants: authoringVariants.map(row => row[0] === 's'
+      ? [...row, Number(automaticStops.has(row[2]))] : row) }),
+    assetManifest, files, backgroundColor: project.stage.background, report, nativeLibrary,
+    ...(streamAudio === 'native' && { eventSoundIds: new Set([...eventSoundAssets].map(id => sounds.get(id)?.id)) }),
   };
 }

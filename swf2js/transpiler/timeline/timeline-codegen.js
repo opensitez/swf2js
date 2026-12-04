@@ -1324,11 +1324,17 @@ function timelineEngineBody(bridge) {
     return local;
   }
 
-  function authoredSpriteBounds(characterId, clip, nesting, buttonState, ratio) {
+  function authoredSpriteBounds(characterId, clip, nesting, buttonState, ratio, boundsMode) {
     if (nesting > 24) return null;
     var info = CHARACTERS[String(characterId)];
     if (!info) return null;
-    if (info.morph) return morphBoundsFor(info, ratio ?? clip?._swoofMaskRatio);
+    if (info.morph) {
+      // Flash reports the declared start rectangle to scripts throughout a morph.
+      // Rendering and point hits follow the interpolated artwork.
+      if (boundsMode === 'edges') return info.morph.startEdgeBounds || info.bounds;
+      if (boundsMode === 'shape') return info.bounds;
+      return morphBoundsFor(info, ratio ?? clip?._swoofMaskRatio);
+    }
     if (info.bounds) {
       if (clip?._swoofAuthoredText && info.type === 'text' && typeof __swoof_swflib !== 'undefined') {
         return __swoof_swflib.authoredTextBounds?.(info.bounds, clip) ?? info.bounds;
@@ -1352,7 +1358,7 @@ function timelineEngineBody(bridge) {
       if (entry.clipDepth != null) continue;
       var child = info.type === 'sprite' ? authoredClipForDraw(clip, characterId, depth, entry) : null;
       if (authoredPlacementDetached(child, clip)) continue;
-      var bounds = authoredSpriteBounds(entry.characterId, child, (nesting || 0) + 1, undefined, entry.ratio);
+      var bounds = authoredSpriteBounds(entry.characterId, child, (nesting || 0) + 1, undefined, entry.ratio, boundsMode);
       if (!bounds) continue;
       var matrix = child && child._swoofLiveTransform && typeof ${bridge}_clipMatrix === 'function'
         ? ${call('_clipMatrix')}(child) : as3PlacementMatrix(child) || entry.matrix || identityMatrix();
@@ -1996,17 +2002,18 @@ function timelineEngineBody(bridge) {
           nestedEffects = Object.assign({}, nestedEffects, { maskInstances: nestedClipMasks.concat(entry.maskInstances || []) });
         }
         var childPath = (instancePath || String(characterId)) + '/' + nestedDepth + ':' + entry.characterId;
-        var priorAlpha = ctx.globalAlpha;
+        var priorAlpha = ctx.globalAlpha, childCanvasAlpha = 1;
         if (!stencil && avm1 && nestedClip && nestedClip.alpha != null) {
           ctx.globalAlpha = priorAlpha * (nestedClip._swoofAvm1TextField ? nestedClip.alpha : nestedClip.alpha / 100);
         } else if (!stencil && nestedClip?._swoofAs3Color) {
-          ctx.globalAlpha = priorAlpha * (as3CanvasAlpha(nestedClip, nestedEffects) ?? 1);
+          childCanvasAlpha = as3CanvasAlpha(nestedClip, nestedEffects);
+          ctx.globalAlpha = priorAlpha * (childCanvasAlpha ?? 1);
         }
         var shape = scalingSlices && CHARACTERS[String(entry.characterId)];
         if (shape?.type === 'shape' && !shape.morph && !nestedEffects.maskInstances?.length &&
             !nestedEffects.filters?.length && !nestedEffects.blendMode && !nestedEffects.opaqueBackgroundTag &&
             !hasPlaceColorTransform(nestedEffects.colorTransform) && !nestedClip?._swoofLoadedImage &&
-            !nestedClip?._swoofMovieUnloaded && !nestedClip?._swoofAvm1ColorTransform && !nestedClip?._swoofAs3Color &&
+            !nestedClip?._swoofMovieUnloaded && !nestedClip?._swoofAvm1ColorTransform && childCanvasAlpha !== null &&
             !nestedClip?._swoofMask && (!nestedClip || (!lib?.assignedDisplayMask?.(nestedClip) && !lib?.isDisplayMask?.(nestedClip)))) {
           drawScalingGridShape(ctx, shape, nestedEffects.matrix || identityMatrix(), scalingSlices);
           _stubCounts.shape = (_stubCounts.shape || 0) + 1;
@@ -3828,7 +3835,10 @@ function timelineEngineBody(bridge) {
         }
         el._swoofTextField = focusField;
         el._swoofAllowsLineBreaks = multiline;
-        if (authoredBreaks) el.wrap = multiline && wordWrap ? 'soft' : 'off';
+        if (tag === 'textarea') {
+          el.wrap = multiline && wordWrap ? 'soft' : 'off';
+          el.style.webkitTextSecurity = password ? 'disc' : '';
+        }
         if (focusField) focusField._swoofOverlayElement = el;
         // Bound editors enter the tab order through the movie’s focus controller.
         el.tabIndex = focusField ? -1 : 0;
@@ -4631,8 +4641,8 @@ function timelineEngineBody(bridge) {
       0, clip, fillsOnly, acceptsClip, undefined, timelineBitmapHit);
   }
   var authoredMaskSource = {
-    bounds: function (clip) {
-      return authoredSpriteBounds(clip._swoofCharacterId, clip, 0);
+    bounds: function (clip, mode) {
+      return authoredSpriteBounds(clip._swoofCharacterId, clip, 0, undefined, undefined, mode);
     },
     isBitmap: function (clip) {
       return !!clip._swoofLoadedImage || CHARACTERS[clip._swoofCharacterId]?.type === 'bitmap';
@@ -4802,6 +4812,7 @@ function timelineEngineBody(bridge) {
     clip._swoofAuthoredLeaf = true;
     if (info?.type === 'shape' && clip.graphics) {
       if (info.morph) {
+        clip._swoofMorphLeaf = true;
         if (clip._swoofSeededRatio === ratio) return;
         clip._swoofSeededRatio = ratio;
       } else if (clip._swoofSeededArtwork) return;
@@ -6407,6 +6418,9 @@ function timelineEngineBody(bridge) {
     // stop() can pause it; play() and gotoAndPlay() resume from the current frame.
     playing: true,
     loop: true,
+    // The player's Loop command may override a final stop. Ordinary timeline playback
+    // always honors frame scripts, including a game that runs on its last frame.
+    overrideFinalStop: false,
     _timer: null,
     _ticks: 0,
     /** Start FPS heartbeat (sprites + enterFrame + optional main advance). */
@@ -6576,7 +6590,7 @@ function timelineEngineBody(bridge) {
       if (this.playing) {
         if (this.frame < FRAME_COUNT - 1) {
           landRootFrame(this.frame + 1, null, false);
-          if (this.loop && this.frame === FRAME_COUNT - 1) this.setPlayback(true);
+          if (this.loop && this.overrideFinalStop && this.frame === FRAME_COUNT - 1) this.setPlayback(true);
         }
         else if (!this.loop) this.setPlayback(false);
         else if (FRAME_COUNT > 1) landRootFrame(0, null, false);

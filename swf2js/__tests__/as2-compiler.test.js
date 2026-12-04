@@ -110,11 +110,41 @@ describe('ActionScript compiler', () => {
     expect(checkActionScript('break;')).toMatchObject({ message: 'break outside a loop' });
     expect(checkActionScript('return 1;')).toMatchObject({ message: 'return is only allowed in a function' });
     expect(checkActionScript('on (release) { play(); }')).toMatchObject({ line: 1, column: 1 });
-    expect(checkActionScript('class A {}').message).toMatch(/not supported yet/);
+    expect(checkActionScript('class A {}', { swfVersion: 6 }).message).toMatch(/SWF 7/);
     expect(checkActionScript('try { } catch (e) { }', { swfVersion: 6 }).message).toMatch(/SWF 7/);
     expect(checkActionScript('gotoAndPlay("Scene 2", 1);').message).toMatch(/no scene named/);
     expect(checkActionScript('#initclip\ntrace(1);\n#endinitclip')).toBe(null);
     expect(checkActionScript('a = 1\nb = 2')).toBe(null);
+  });
+
+  it('compiles constant and dynamic ifFrameLoaded bodies with Flash frame numbering', () => {
+    const scope = { framesLoaded: 2, totalFrames: 20 };
+    const source = 'ifFrameLoaded(2) trace("first"); ifFrameLoaded(8) trace("waiting"); var n = 3; ifFrameLoaded(n) trace("third");';
+    expect(run(source, { scope })).toEqual(['first', 'third']);
+    expect([...compileActionScript('ifFrameLoaded("Next", 2) stop();', { scenes: { Next: 4 } })].slice(0, 6)).toEqual([0x8a, 3, 0, 5, 0, 1]);
+  });
+
+  it('publishes packaged AS2 classes, constructs instances and dispatches inheritance and accessors', () => {
+    expect(run(`
+      import game.Counter;
+      class game.Advanced extends Counter implements game.Named {
+        function Advanced(n:Number) { super(n); }
+        function report():Number { return super.report() + 1; }
+      }
+      interface game.Named { function report():Number; }
+      class game.Counter {
+        public static var count:Number = 0;
+        private var n:Number = 1;
+        function Counter(n:Number) { this.n = n; count++; }
+        public function get value():Number { return n; }
+        public function set value(next:Number):Void { n = next; }
+        public function report():Number { return n; }
+      }
+      var a = new game.Advanced(6);
+      var b = new Counter(2);
+      trace(a.report()); a.value = 8; trace(a.value); trace(a.report());
+      trace(b.report()); trace(Counter.count); trace(a instanceof Counter); trace(a instanceof game.Named);
+    `)).toEqual([7, 8, 9, 2, 2, true, true]);
   });
 
   it('writes strings as UTF-8 from SWF 6', () => {

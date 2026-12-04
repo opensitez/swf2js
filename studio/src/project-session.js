@@ -19,6 +19,12 @@ async function request(method, url, { json, body, headers = {}, keepalive = fals
   if (json !== undefined) {
     init.body = JSON.stringify(json);
     init.headers['Content-Type'] = 'application/json';
+    // On pagehide the request must be dispatched before the document is suspended.
+    if (!keepalive && typeof CompressionStream === 'function') {
+      const compressed = new Blob([init.body]).stream().pipeThrough(new CompressionStream('gzip'));
+      init.body = await new Response(compressed).blob();
+      init.headers['Content-Encoding'] = 'gzip';
+    }
   } else if (body !== undefined) {
     init.body = body;
   }
@@ -181,11 +187,51 @@ export function createProjectSession({ getDocument, liveAssets, onState = () => 
     return { name, stage: document.stage, assets: document.assets ?? [], scenes: parts('scenes'), symbols: parts('symbols'), scripts: parts('scripts') };
   }
 
+  async function openParts(projectId, retry = true) {
+    const url = projectUrl(projectId);
+    const response = await request('GET', url + '?view=manifest');
+    if (response.project) return response; // Older servers send the assembled document.
+    const { format, version, stage, assets } = response.manifest;
+    const project = { format, version, stage, scenes: [] };
+    if (assets?.length) project.assets = assets;
+    const parts = {}, pending = [];
+    for (const kind of ['scenes', 'symbols', 'scripts']) {
+      const entries = response.manifest[kind] ?? [];
+      parts[kind] = Object.fromEntries(entries.map(entry => [entry.id, entry.hash]));
+      if (entries.length) project[kind] = new Array(entries.length);
+      entries.forEach(({ id: partId, hash }, index) => {
+        const key = `${kind}:${partId}`;
+        if (id === projectId && savedHashes.get(key) === hash) {
+          project[kind][index] = JSON.parse(savedTexts.get(key));
+        } else {
+          pending.push({ kind, hash, index });
+        }
+      });
+    }
+    let cursor = 0;
+    async function worker() {
+      while (cursor < pending.length) {
+        const { kind, hash, index } = pending[cursor++];
+        project[kind][index] = await request('GET', `${url}/parts/${hash}`);
+      }
+    }
+    try {
+      await Promise.all(Array.from({ length: Math.min(8, pending.length) }, worker));
+    } catch (error) {
+      // A concurrent save can retire a part after its manifest was read.
+      cursor = pending.length;
+      if (retry && error.status === 404) return openParts(projectId, false);
+      throw error;
+    }
+    return { ...response, project, parts };
+  }
+
   return {
     get id() { return id; },
     get name() { return name; },
     get dirty() { return dirty; },
     get served() { return !!id; },
+    get savedDocumentLength() { return savedSignature?.length ?? 0; },
     detach,
     check,
 
@@ -206,7 +252,7 @@ export function createProjectSession({ getDocument, liveAssets, onState = () => 
 
     /** Fetch a project. The caller applies the document (and any recovered journal). */
     async fetch(projectId) {
-      return request('GET', projectUrl(projectId));
+      return openParts(projectId);
     },
 
     /** Point media URLs at `projectId` before decoding a project that is being opened. */
@@ -290,10 +336,19 @@ export function createProjectSession({ getDocument, liveAssets, onState = () => 
     },
 
     /** Upload a file into the open project. Returns null when the project is not on the server. */
-    async upload(file) {
+    async upload(file, onProgress) {
       if (!id) return null;
-      return request('POST', `${projectUrl(id)}/assets`, {
-        body: file, headers: { 'X-File-Name': encodeURIComponent(file.name) },
+      const url = `${projectUrl(id)}/assets`;
+      return new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', url);
+        xhr.responseType = 'json';
+        xhr.setRequestHeader('X-File-Name', encodeURIComponent(file.name));
+        xhr.upload.onprogress = event => onProgress?.(event.loaded);
+        xhr.onload = () => xhr.status >= 200 && xhr.status < 300
+          ? resolve(xhr.response) : reject(new ApiError(xhr.status, xhr.response));
+        xhr.onerror = xhr.onabort = () => reject(new ApiError(0, { error: { message: `Could not upload ${file.name}` } }));
+        xhr.send(file);
       });
     },
 

@@ -9,7 +9,7 @@
 import { BitWriter, parseColor } from './bit-writer.js';
 import { encodeShape } from './shape-encoder.js';
 import { concatBytes, encodeTag, writeSwf } from './swf-writer.js';
-import { TAG } from '../decoder/tag-types.js';
+import { BUTTON_SOUND_TRANSITIONS, TAG } from '../decoder/tag-types.js';
 
 const ALIGN = { left: 0, right: 1, center: 2, justify: 3 };
 const IDENTITY_CXFORM = { rMult: 256, gMult: 256, bMult: 256, aMult: 256, rAdd: 0, gAdd: 0, bAdd: 0, aAdd: 0 };
@@ -45,8 +45,24 @@ function splitFrames(tags) {
 }
 
 /** A raw or typed script tag as `{ kind: 'action', bytes }` or `{ kind: 'clip', place }`. */
-function scriptTag(tag) {
-  if (tag.type === 'DoAction' || tag.code === TAG.DoAction) return { kind: 'action', bytes: tag.bytecode ?? tag.data };
+function scriptTag(tag, previous) {
+  if (tag.type === 'DoABC') {
+    if (tag.legacy) return { kind: 'avm2', bytes: encodeTag(TAG.DoABCDefine, tag.abcData) };
+    const w = new BitWriter();
+    w.writeUI32(tag.flags);
+    w.writeString(tag.name);
+    w.writeBytes(tag.abcData);
+    return { kind: 'avm2', bytes: encodeTag(TAG.DoABC, w.toBytes()) };
+  }
+  if (tag.type === 'SymbolClass') {
+    if (tag.rawData) return { kind: 'avm2', bytes: encodeTag(TAG.SymbolClass, tag.rawData) };
+    const w = new BitWriter();
+    w.writeUI16(tag.classes.length);
+    for (const item of tag.classes) { w.writeUI16(item.id); w.writeString(item.name); }
+    return { kind: 'avm2', bytes: encodeTag(TAG.SymbolClass, w.toBytes()) };
+  }
+  if (tag.type === 'DoAction' || tag.code === TAG.DoAction) return { kind: 'action', bytes: tag.bytecode ?? tag.data,
+    prefix: previous?.code === 253 ? previous.data : null };
   const place = tag.decoded ?? tag;
   if ((place.type === 'PlaceObject2' || place.type === 'PlaceObject3') && place.clipActions?.length) return { kind: 'clip', place };
   return null;
@@ -56,7 +72,12 @@ function scriptTag(tag) {
 function dependencies(character) {
   const ids = new Set();
   if (character.type === 'shape') {
-    for (const draw of character.draws ?? []) if (draw.fill?.type === 'bitmap' && draw.fill.bitmapId != null) ids.add(draw.fill.bitmapId);
+    for (const id of character.nativeMorph?.dependencies ?? []) ids.add(id);
+    for (const draw of character.draws ?? []) {
+      for (const fill of [draw.fill, draw.stroke?.fill]) {
+        if (fill?.type === 'bitmap' && fill.bitmapId != null) ids.add(fill.bitmapId);
+      }
+    }
   } else if (character.type === 'sprite') {
     for (const frame of character.frames ?? []) for (const place of frame.places ?? []) if (place.characterId != null) ids.add(place.characterId);
   } else if (character.type === 'button') {
@@ -138,7 +159,7 @@ function writeFilters(w, filters) {
  * the `DefineSound` fields, with `data` as the tag stores it (MP3 starts with SeekSamples).
  * Frames' `sounds` cues (`{ soundId, soundInfo }`) become `StartSound` tags.
  */
-export function buildSwf({ version, frameSize, frameRate, background = '#ffffff', displayList, tags = [], bitmaps = new Map(), sounds = new Map(), zlib, compress = true }) {
+export function buildSwf({ version, frameSize, frameRate, background = '#ffffff', displayList, tags = [], bitmaps = new Map(), sounds = new Map(), libraryTags = [], libraryMaxId = 0, zlib, compress = true, makeMetadata = null }) {
   const report = [];
   const note = message => { if (!report.includes(message)) report.push(message); };
   function effectFlags(place) {
@@ -153,11 +174,13 @@ export function buildSwf({ version, frameSize, frameRate, background = '#ffffff'
   const shapeVersion = version >= 8 ? 4 : 3;
   const characters = displayList.characters ?? {};
   const out = [];
+  const avm2 = tags.some(tag => tag.type === 'DoABC' || tag.type === 'SymbolClass');
+  const binary = tags.filter(tag => tag.type === 'DefineBinaryData');
 
   if (version >= 8) {
-    // FileAttributes: AVM1, no network access flag. Must be the first tag.
+    // FileAttributes selects the VM for the whole movie. Must be the first tag.
     const w = new BitWriter();
-    w.writeUI32(0);
+    w.writeUI32((avm2 ? 8 : 0) | (makeMetadata ? 16 : 0));
     out.push(encodeTag(TAG.FileAttributes, w.toBytes()));
   }
   {
@@ -172,22 +195,24 @@ export function buildSwf({ version, frameSize, frameRate, background = '#ffffff'
   const exports = [];
   const rootTagFrames = splitFrames(tags.filter(tag => tag.type !== 'Sprite'));
   for (const tag of tags) {
-    if (tag.type === 'Sprite') spriteScripts.set(tag.characterId, splitFrames(tag.tags).map(frame => frame.map(scriptTag).filter(Boolean)));
+    if (tag.type === 'Sprite') spriteScripts.set(tag.characterId, splitFrames(tag.tags).map(frame =>
+      frame.map((tag, i) => scriptTag(tag, frame[i - 1])).filter(Boolean)));
   }
   rootTagFrames.forEach((frame, index) => {
     rootScripts[index] = [];
-    for (const tag of frame) {
-      if (tag.type === 'DoInitAction') rootScripts[index].push({ kind: 'init', tag });
+    for (const [i, tag] of frame.entries()) {
+      const previous = frame[i - 1];
+      if (tag.type === 'DoInitAction') rootScripts[index].push({ kind: 'init', tag, prefix: previous?.code === 253 ? previous.data : null });
       else if (tag.type === 'ExportAssets') exports.push(...(tag.assets ?? []));
       else {
-        const entry = scriptTag(tag);
+        const entry = scriptTag(tag, previous);
         if (entry) rootScripts[index].push(entry);
       }
     }
   });
 
   // Device fonts for text fields, one per family and weight.
-  let nextId = Math.max(0, ...Object.keys(characters).map(Number), ...bitmaps.keys(), ...sounds.keys()) + 1;
+  let nextId = Math.max(libraryMaxId, ...Object.keys(characters).map(Number), ...bitmaps.keys(), ...sounds.keys(), ...binary.map(tag => tag.characterId)) + 1;
   const fonts = new Map();
   const fontFor = (family, bold, italic) => {
     const key = `${family}|${bold ? 1 : 0}|${italic ? 1 : 0}`;
@@ -253,8 +278,9 @@ export function buildSwf({ version, frameSize, frameRate, background = '#ffffff'
     if (text.border) flags |= 0x0800;
     if (text.wasStatic) flags |= 0x0400;
     if (text.html) flags |= 0x0200;
+    if (text.outlineFontId) flags |= 0x0100;
     w.writeUI16(flags);
-    w.writeUI16(fontFor(text.font ?? '_sans', !!text.bold, !!text.italic));
+    w.writeUI16(text.fontId ?? text.outlineFontId ?? fontFor(text.font ?? '_sans', !!text.bold, !!text.italic));
     w.writeUI16(Math.max(0, Math.min(65535, Math.round((text.fontSize ?? 12) * 20))));
     w.writeRGBA(parseColor(text.color ?? '#000000'));
     if (maxLength) w.writeUI16(maxLength);
@@ -289,7 +315,8 @@ export function buildSwf({ version, frameSize, frameRate, background = '#ffffff'
     for (const item of button.buttonHitStates ?? []) record(0x08, item);
     records.writeUI8(0);
     const recordBytes = records.toBytes();
-    const actions = (button.actions ?? []).map(action => ({ conditions: action.conditions ?? {}, bytes: action.bytes ?? action.bytecode })).filter(action => {
+    if (avm2 && button.actions?.length) note('AVM1 button actions cannot run in an ActionScript 3 movie');
+    const actions = (avm2 ? [] : button.actions ?? []).map(action => ({ conditions: action.conditions ?? {}, bytes: action.bytes ?? action.bytecode })).filter(action => {
       if (action.bytes) return true;
       note('Button actions without bytecode (left out)');
       return false;
@@ -351,13 +378,26 @@ export function buildSwf({ version, frameSize, frameRate, background = '#ffffff'
     return encodeTag(effects ? TAG.PlaceObject3 : TAG.PlaceObject2, w.toBytes());
   };
 
-  const startSoundTag = ({ soundId, soundInfo = {} }) => {
+  const writeSoundInfo = (w, info = {}) => {
+    const envelope = info.envelope ?? [];
+    w.writeUI8((info.syncStop ? 32 : 0) | (info.syncNoMultiple ? 16 : 0) | (envelope.length ? 8 : 0) |
+      (info.loopCount != null ? 4 : 0) | (info.outPoint != null ? 2 : 0) | (info.inPoint != null ? 1 : 0));
+    if (info.inPoint != null) w.writeUI32(info.inPoint);
+    if (info.outPoint != null) w.writeUI32(info.outPoint);
+    if (info.loopCount != null) w.writeUI16(Math.min(65535, info.loopCount));
+    if (envelope.length) {
+      w.writeUI8(envelope.length);
+      for (const { position, leftLevel, rightLevel } of envelope) {
+        w.writeUI32(position); w.writeUI16(leftLevel); w.writeUI16(rightLevel);
+      }
+    }
+  };
+  const startSoundTag = ({ soundId, soundClassName, soundInfo }) => {
     const w = new BitWriter();
-    w.writeUI16(soundId);
-    const loops = soundInfo.loopCount > 1 ? Math.min(65535, soundInfo.loopCount) : 0;
-    w.writeUI8((soundInfo.syncStop ? 0x20 : 0) | (soundInfo.syncNoMultiple ? 0x10 : 0) | (loops ? 0x04 : 0));
-    if (loops) w.writeUI16(loops);
-    return encodeTag(TAG.StartSound, w.toBytes());
+    if (soundClassName) w.writeString(soundClassName);
+    else w.writeUI16(soundId);
+    writeSoundInfo(w, soundInfo);
+    return encodeTag(soundClassName ? TAG.StartSound2 : TAG.StartSound, w.toBytes());
   };
 
   const removeTag = depth => {
@@ -375,13 +415,20 @@ export function buildSwf({ version, frameSize, frameRate, background = '#ffffff'
   /** Control tags of one timeline: per frame labels, removes, places, actions, ShowFrame. */
   const timelineTags = (frames, scripts, frameLabels = new Map()) => {
     const result = [];
+    let previousHead;
     frames.forEach((frame, index) => {
-      const frameScripts = scripts?.[index] ?? [];
+      let frameScripts = scripts?.[index] ?? [];
+      if (avm2 && frameScripts.some(entry => entry.kind !== 'avm2')) {
+        note('AVM1 actions cannot run in an ActionScript 3 movie');
+        frameScripts = frameScripts.filter(entry => entry.kind === 'avm2');
+      }
       for (const entry of frameScripts) {
+        if (entry.kind === 'avm2') result.push(entry.bytes);
         if (entry.kind !== 'init') continue;
         const w = new BitWriter();
         w.writeUI16(entry.tag.spriteId);
-        w.writeBytes(withActionEnd(entry.tag.bytecode));
+        if (entry.prefix) result.push(encodeTag(253, entry.prefix));
+        w.writeBytes(entry.prefix ? entry.tag.bytecode : withActionEnd(entry.tag.bytecode));
         result.push(encodeTag(TAG.DoInitAction, w.toBytes()));
       }
       const own = [...(frame.labels ?? (frame.label ? [frame.label] : []))];
@@ -395,12 +442,21 @@ export function buildSwf({ version, frameSize, frameRate, background = '#ffffff'
         result.push(writePlace(place, clipActions));
       }
       if (clips.size) note('Clip events without a matching placement (left out)');
-      for (const entry of frameScripts) if (entry.kind === 'action' && entry.bytes?.length) result.push(encodeTag(TAG.DoAction, withActionEnd(entry.bytes)));
+      for (const entry of frameScripts) if (entry.kind === 'action' && entry.bytes?.length) {
+        if (entry.prefix) result.push(encodeTag(253, entry.prefix));
+        result.push(encodeTag(TAG.DoAction, entry.prefix ? entry.bytes : withActionEnd(entry.bytes)));
+      }
       for (const cue of frame.sounds ?? []) {
-        if (sounds.has(cue.soundId)) result.push(startSoundTag(cue));
+        if (cue.soundClassName && version < 9) note('Class-linked sound cues require SWF 9');
+        else if (cue.soundClassName || sounds.has(cue.soundId)) result.push(startSoundTag(cue));
         else note('Sound (left out)');
       }
-      if (frame.streamBlock) note('Sound streams (left out)');
+      if (frame.streamHead && frame.streamHead !== previousHead) {
+        const head = frame.streamHead;
+        result.push(encodeTag(head.code === TAG.SoundStreamHead ? TAG.SoundStreamHead : TAG.SoundStreamHead2, head.rawData));
+        previousHead = head;
+      }
+      for (const block of frame.streamBlocks ?? []) result.push(encodeTag(TAG.SoundStreamBlock, block.rawData));
       result.push(encodeTag(TAG.ShowFrame));
     });
     return result;
@@ -413,7 +469,13 @@ export function buildSwf({ version, frameSize, frameRate, background = '#ffffff'
     }
     const character = characters[id];
     if (character.type === 'shape') {
-      if (character.morph) { note('Shape tweens (morph shapes) (left out)'); continue; }
+      if (character.nativeMorph) {
+        const raw = Uint8Array.from(character.nativeMorph.rawData);
+        raw[0] = id & 255; raw[1] = id >> 8;
+        definitions.set(id, encodeTag(character.nativeMorph.version === 2 ? TAG.DefineMorphShape2 : TAG.DefineMorphShape, raw));
+        continue;
+      }
+      if (character.morph) note('Morph without source edges exported at its first exposure');
       definitions.set(id, encodeTag(shapeVersion >= 4 ? TAG.DefineShape4 : TAG.DefineShape3, encodeShape(id, character.draws ?? [], { shapeVersion, report: note, hasBitmap: bitmapId => bitmaps.has(bitmapId) })));
     } else if (character.type === 'text') {
       definitions.set(id, encodeText(id, character));
@@ -431,6 +493,12 @@ export function buildSwf({ version, frameSize, frameRate, background = '#ffffff'
     }
   }
 
+  // Regenerated fields can use the original embedded fonts. The remaining native
+  // symbols come after the editable characters that they can place by original ID.
+  const earlyLibrary = new Set([TAG.JPEGTables, TAG.DefineBits, TAG.DefineBitsJPEG2, TAG.DefineBitsJPEG3, TAG.DefineBitsJPEG4,
+    TAG.DefineBitsLossless, TAG.DefineBitsLossless2, TAG.DefineFont, TAG.DefineFont2, TAG.DefineFont3, TAG.DefineFont4,
+    TAG.DefineFontInfo, TAG.DefineFontInfo2, TAG.DefineFontName, TAG.DefineFontAlignZones, TAG.DefineSound, TAG.DefineBinaryData]);
+  for (const tag of libraryTags) if (earlyLibrary.has(tag.code)) out.push(encodeTag(tag.code, tag.data));
   // Fonts first: text fields refer to them.
   for (const font of fonts.values()) {
     const w = new BitWriter();
@@ -454,7 +522,40 @@ export function buildSwf({ version, frameSize, frameRate, background = '#ffffff'
     w.writeBytes(sound.data);
     out.push(encodeTag(TAG.DefineSound, w.toBytes()));
   }
-  for (const id of ordered) if (definitions.has(id)) out.push(definitions.get(id));
+  for (const id of ordered) {
+    if (definitions.has(id)) out.push(definitions.get(id));
+    const grid = characters[id]?.scalingGrid;
+    if (grid && version >= 8) {
+      const w = new BitWriter();
+      w.writeUI16(id);
+      w.writeRect({ xMin: Math.round(grid.x * 20), xMax: Math.round((grid.x + grid.w) * 20),
+        yMin: Math.round(grid.y * 20), yMax: Math.round((grid.y + grid.h) * 20) });
+      out.push(encodeTag(TAG.DefineScalingGrid, w.toBytes()));
+    } else if (grid) note('Nine-slice scaling requires SWF 8');
+    const transitions = characters[id]?.buttonSounds;
+    if (!transitions) continue;
+    const w = new BitWriter();
+    w.writeUI16(id);
+    for (const name of BUTTON_SOUND_TRANSITIONS) {
+      const cue = transitions[name];
+      if (cue && sounds.has(cue.soundId)) {
+        w.writeUI16(cue.soundId);
+        writeSoundInfo(w, cue.soundInfo);
+      } else {
+        if (cue) note('Button transition sound could not be published');
+        w.writeUI16(0);
+      }
+    }
+    out.push(encodeTag(TAG.DefineButtonSound, w.toBytes()));
+  }
+  for (const tag of libraryTags) if (!earlyLibrary.has(tag.code)) out.push(encodeTag(tag.code, tag.data));
+  for (const tag of binary) {
+    const w = new BitWriter();
+    w.writeUI16(tag.characterId);
+    w.writeUI32(0);
+    w.writeBytes(tag.rawData);
+    out.push(encodeTag(TAG.DefineBinaryData, w.toBytes()));
+  }
 
   if (exports.length) {
     const w = new BitWriter();
@@ -481,8 +582,13 @@ export function buildSwf({ version, frameSize, frameRate, background = '#ffffff'
       }
     }
   }
-  out.push(...timelineTags(rootFrames.length ? rootFrames : [{ places: [] }], rootScripts, sceneLabels));
+  for (const tag of timelineTags(rootFrames.length ? rootFrames : [{ places: [] }], rootScripts, sceneLabels)) out.push(tag);
 
+  if (makeMetadata && version >= 8) {
+    const metadata = new BitWriter();
+    metadata.writeString(makeMetadata(out));
+    out.splice(1, 0, encodeTag(TAG.Metadata, metadata.toBytes()));
+  }
   const bytes = writeSwf({ version, frameSize, frameRate, frameCount: Math.max(1, rootFrames.length), tags: out, deflate: compress ? zlib : null });
   return { bytes, report };
 }

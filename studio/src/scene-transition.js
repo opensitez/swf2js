@@ -30,8 +30,8 @@ function captureStage(canvas, surface) {
   copy.style.transform = 'none';
   const strips = [...surface.querySelectorAll('canvas')];
   [...copy.querySelectorAll('canvas')].forEach((strip, index) => strip.getContext('2d').drawImage(strips[index], 0, 0));
-  const fields = [...surface.querySelectorAll('textarea')];
-  [...copy.querySelectorAll('textarea')].forEach((field, i) => {
+  const fields = [...surface.querySelectorAll('textarea,input')];
+  [...copy.querySelectorAll('textarea,input')].forEach((field, i) => {
     field.removeAttribute('data-element-id');
     field.value = fields[i].value;
   });
@@ -40,7 +40,7 @@ function captureStage(canvas, surface) {
   for (const node of copy.querySelectorAll('[clip-path]')) {
     node.setAttribute('clip-path', node.getAttribute('clip-path').replace('#studio-input-clip-', '#outgoing-studio-input-clip-'));
   }
-  for (const field of copy.querySelectorAll('textarea')) {
+  for (const field of copy.querySelectorAll('.preview-text-field')) {
     if (field.style.clipPath) field.style.clipPath = field.style.clipPath.replace('#studio-input-clip-', '#outgoing-studio-input-clip-');
   }
   frame.append(base, copy);

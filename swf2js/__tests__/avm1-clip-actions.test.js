@@ -18,7 +18,7 @@ function mountAvm1Fixture(displayList, fullJs, frameRate = 24, {
     stageW: width, stageH: height, frameRate, frameCount: displayList.frames.length,
   });
   const handlers = new Map(), windowHandlers = { keydown: [], keyup: [] };
-  const canvas = { width, height, style: {}, focus() {}, setPointerCapture() {},
+  const canvas = { width, height, style: {}, focus() { document.activeElement = this; }, setPointerCapture() {},
     getBoundingClientRect() {
       return { width: parseFloat(this.style.width) || width, height: parseFloat(this.style.height) || height, left: 0, top: 0 };
     },
@@ -63,7 +63,7 @@ function mountAvm1Fixture(displayList, fullJs, frameRate = 24, {
     [sandbox.innerWidth, sandbox.innerHeight] = [width, height];
     for (const listener of windowHandlers.resize ?? []) listener();
   };
-  return { root, timeline, selection, handlers, windowHandlers, canvas, ctx, keydown, keyup, focusOutlines, resize };
+  return { root, timeline, selection, handlers, windowHandlers, canvas, document, ctx, keydown, keyup, focusOutlines, resize };
 }
 
 it('keeps the authored Line Rider file dialog addressable when it contains a field named name', async () => {
@@ -1689,7 +1689,7 @@ it.each([true, false])('resolves Selection paths from the input callback clip wi
 });
 
 it('picks script-drawn AVM1 controls by painted depth, geometry and masks on primary pointer input', () => {
-  const { root, handlers, canvas } = mountAvm1Fixture({
+  const { root, handlers, canvas, document } = mountAvm1Fixture({
     frames: [{ places: [{ depth: 1, characterId: 1, name: 'authored' },
       { depth: 2, characterId: 3, name: 'holder', matrix: { a: 1, b: 0, c: 0, d: 1, tx: 2000, ty: 1800 } }] }],
     characters: {
@@ -1725,8 +1725,6 @@ it('picks script-drawn AVM1 controls by painted depth, geometry and masks on pri
       }
     }];
   `);
-  let focusCount = 0;
-  canvas.focus = () => { focusCount++; };
   const dispatch = (type, x, y) => {
     const event = { pointerId: 1, pointerType: 'mouse', button: 0, isPrimary: true, target: canvas,
       clientX: x, clientY: y, preventDefault() { this.defaultPrevented = true; } };
@@ -1741,7 +1739,9 @@ it('picks script-drawn AVM1 controls by painted depth, geometry and masks on pri
   };
   expect(click(2, 2)).toBe(true);
   expect(canvas.style.cursor).toBe('pointer');
+  document.activeElement = { tagName: 'BUTTON' };
   expect(click(8, 8)).toBe(true);
+  expect(document.activeElement).toBe(canvas);
   expect(canvas.style.cursor).toBe('auto');
   expect(Object.getOwnPropertyDescriptor(root.drawing, 'useHandCursor')).toMatchObject({
     value: false, enumerable: false, writable: true,
@@ -1762,7 +1762,7 @@ it('picks script-drawn AVM1 controls by painted depth, geometry and masks on pri
     'authored:press', 'authored:release', 'authored:press', 'authored:release',
     'nested:press', 'nested:release', 'drawing:press', 'drawing:outside',
   ]);
-  expect(focusCount).toBe(3);
+  expect(document.activeElement).toBe(canvas);
 });
 
 it('dispatches authored roll events on a clip with no press or release handler', async () => {

@@ -5,8 +5,9 @@
 
 /** @enum {number} */
 export const OP = {
-  // Reserved in the SWF action table. Boxhead 2 has branches that land on this
-  // byte inside an ActionPush length field, where it is then decoded as an action.
+  // Reserved bytes reached by some branches into other action records.
+  Reserved01:     0x01,
+  Reserved02:     0x02,
   Reserved03:     0x03,
   // Stack / arithmetic
   Add:            0x0A,
@@ -117,6 +118,7 @@ export const OP = {
   // Push / constant pool
   Push:           0x96,
   ConstantPool:   0x88,
+  StrictMode:     0x89,
 
   // Misc
   Trace:          0x26,
@@ -144,6 +146,6 @@ export const OP = {
 
 /** Opcodes that have a UI16 length field + variable data following them */
 export const HAS_LENGTH = new Set([
-  0x81, 0x83, 0x87, 0x88, 0x8A, 0x8B, 0x8C, 0x8D, 0x8E, 0x8F,
+  0x81, 0x83, 0x87, 0x88, 0x89, 0x8A, 0x8B, 0x8C, 0x8D, 0x8E, 0x8F,
   0x94, 0x96, 0x99, 0x9A, 0x9B, 0x9D, 0x9E, 0x9F,
 ]);

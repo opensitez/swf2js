@@ -76,11 +76,7 @@ export function buildDisplayList(tags, symbolTable, diagnostics = null, opts = {
   const fontClasses = new Map(buildSymbolClasses(tags)
     .filter(({ id }) => symbolTable.get(id)?.type === 'Font')
     .map(({ id, name }) => [name.replace('::', '.'), id]));
-  const buttonSounds = (tags || []).filter(tag => tag?.type === 'ButtonSound');
-  const buttonColorTransforms = new Map((tags || [])
-    .filter(tag => tag?.type === 'ButtonColorTransforms')
-    .map(tag => [tag.buttonId, tag.colorTransforms]));
-
+  const { buttonSounds, buttonColorTransforms } = buttonSupplementaryTags(tags, symbolTable, diagnostics);
   for (const id of symbolTable.ids()) {
     const char = symbolTable.get(id);
     if (!char) continue;
@@ -106,13 +102,9 @@ export function buildDisplayList(tags, symbolTable, diagnostics = null, opts = {
     const button = characters[buttonId];
     if (button?.type === 'button') button.buttonSounds = sounds;
   }
-  for (const tag of tags || []) {
-    if (tag?.type !== 'DefineScalingGrid' || !tag.splitter) continue;
-    const character = characters[tag.characterId];
-    if (character?.type !== 'sprite' && character?.type !== 'button') continue;
-    const { xMin, xMax, yMin, yMax } = tag.splitter;
-    if (xMax - xMin < 1 || yMax - yMin < 1) continue;
-    character.scalingGrid = { x: xMin / 20, y: yMin / 20, w: (xMax - xMin) / 20, h: (yMax - yMin) / 20 };
+  for (const [id, grid] of scalingGrids(tags)) {
+    const character = characters[id];
+    if (character?.type === 'sprite' || character?.type === 'button') character.scalingGrid = grid;
   }
 
   // Ensure every PlaceObject characterId has an entry (even if define missing)
@@ -297,6 +289,29 @@ export function buildFramesFromTags(tags) {
   return frames;
 }
 
+/** Scaling rectangles in the local pixel coordinates of their symbols. */
+export function scalingGrids(tags) {
+  const grids = new Map();
+  for (const tag of tags ?? []) {
+    if (tag?.type !== 'DefineScalingGrid' || !tag.splitter) continue;
+    const { xMin, xMax, yMin, yMax } = tag.splitter;
+    if (xMax > xMin && yMax > yMin) {
+      grids.set(tag.characterId, { x: xMin / 20, y: yMin / 20, w: (xMax - xMin) / 20, h: (yMax - yMin) / 20 });
+    }
+  }
+  return grids;
+}
+
+/** Collect legacy button color transforms and sound transitions, including nested definitions. */
+export function buttonSupplementaryTags(tags, symbolTable, diagnostics) {
+  const buttonSounds = (tags || []).filter(tag => tag?.type === 'ButtonSound');
+  const buttonColorTransforms = new Map((tags || [])
+    .filter(tag => tag?.type === 'ButtonColorTransforms')
+    .map(tag => [tag.buttonId, tag.colorTransforms]));
+
+  return { buttonSounds, buttonColorTransforms };
+}
+
 /**
  * Parse SymbolClass tag → linkage map (characterId 0 = document class).
  * @param {object[]} tags
@@ -306,7 +321,9 @@ export function buildSymbolClasses(tags) {
   /** @type {{ id: number, name: string }[]} */
   const out = [];
   for (const tag of tags) {
-    if (!tag || tag.type !== 'SymbolClass' || !tag.rawData) continue;
+    if (tag?.type !== 'SymbolClass') continue;
+    if (tag.classes) { out.push(...tag.classes); continue; }
+    if (!tag.rawData) continue;
     try {
       const r = new BitReader(tag.rawData);
       const n = r.readUI16();
@@ -412,16 +429,23 @@ function characterInfoFromDefine(char, diagnostics, symbolTable, opts, fontClass
     }
     case 'MorphShape': {
       try {
-        const morph = decodeMorphShape(char.rawData, char.version || 1);
-        return {
+        const refs = [];
+        const morph = decodeMorphShape(char.rawData, char.version || 1, refs);
+        const character = {
           type: 'shape',
           bounds: boundsToPixels(morph.startBounds, 0),
           morph: {
             startDraws: morph.startDraws, endDraws: morph.endDraws,
             endBounds: boundsToPixels(morph.endBounds, 0),
+            ...(morph.startEdgeBounds && { startEdgeBounds: boundsToPixels(morph.startEdgeBounds, 0) }),
           },
           draws: morph.startDraws,
         };
+        // Preserve the original paired edge records for a native writer without
+        // including their binary copy in a generated HTML display list.
+        Object.defineProperty(character, 'nativeMorph', { value: { rawData: char.rawData,
+          version: char.version || 1, dependencies: refs.map(ref => ref.id) } });
+        return character;
       } catch (err) {
         diagnostics?.warn?.(`MorphShape ${char.characterId} decode failed: ${err.message}`, 'transpile', { characterId: char.characterId });
         return { type: 'shape', bounds: boundsToPixels(char.bounds), draws: [] };
@@ -466,13 +490,7 @@ function characterInfoFromDefine(char, diagnostics, symbolTable, opts, fontClass
     }
     case 'Button': {
       try {
-        const btn = decodeButton(char.rawData, char.version || 2);
-        // Legacy transforms correspond to raw records before filtering by state or sorting by depth.
-        if (char.version === 1 && buttonColorTransforms) {
-          btn.states.forEach((record, index) => {
-            record.colorTransform = buttonColorTransforms[index];
-          });
-        }
+        const btn = decodeButton(char.rawData, char.version || 2, buttonColorTransforms);
         const actionDiagnostics = diagnostics || new DiagnosticsCollector();
         const compiledActions = opts.legacyButtonScripts?.get(char.characterId);
         const serializeButtonRecord = (record) => ({
@@ -496,6 +514,7 @@ function characterInfoFromDefine(char, diagnostics, symbolTable, opts, fontClass
             }
             const meta = transpileAvm1WithMeta(action.bytecode, actionDiagnostics, {
               timelineDeclarations: true,
+              scopeLookup: true,
               sharedAvm1Runtime: opts.sharedAvm1Runtime,
               nameSpellings: opts.swfVersion >= 7 ? null : undefined,
               label: `button_${char.characterId}_action_${index}`,

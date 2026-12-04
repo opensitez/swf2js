@@ -5,9 +5,8 @@
 
 import { deflateSync, inflateSync } from 'zlib';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import jpegCodec from 'jpeg-js';
+import { decodePng } from '../decoder/png.js';
 import { decodeSwfAdpcmStream, wrapWav } from '../../swooflib/adpcm.js';
 
 export { decodeSwfAdpcmStream, wrapWav };
@@ -409,20 +408,17 @@ export function transcodeWavToMp3(wav) {
 
 /**
  * Combine a JPEG and its separate alpha mask (from `encodeBitmap` for JPEG3/4) into one PNG,
- * for consumers that need a single image file. Uses ffmpeg; returns null when unavailable.
+ * for consumers that need a single image file. Returns null for invalid images.
  */
 export function mergeJpegAlpha(jpeg, alphaPng) {
-  const dir = mkdtempSync(join(tmpdir(), 'swoof-alpha-'));
   try {
-    writeFileSync(join(dir, 'color.jpg'), jpeg);
-    writeFileSync(join(dir, 'alpha.png'), alphaPng);
-    const result = spawnSync('ffmpeg', ['-nostdin', '-v', 'error', '-i', join(dir, 'color.jpg'), '-i', join(dir, 'alpha.png'),
-      '-filter_complex', '[1:v]alphaextract[a];[0:v][a]alphamerge,format=rgba', '-frames:v', '1', '-f', 'image2', '-c:v', 'png', 'pipe:1'],
-    { maxBuffer: 256 * 1024 * 1024, timeout: 120000 });
-    if (result.error || result.status !== 0 || !result.stdout?.length) return null;
-    return new Uint8Array(result.stdout.buffer, result.stdout.byteOffset, result.stdout.length);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
+    const color = jpegCodec.decode(jpeg, { useTArray: true });
+    const mask = decodePng(alphaPng);
+    if (color.width !== mask.width || color.height !== mask.height) return null;
+    for (let i = 3; i < color.data.length; i += 4) color.data[i] = mask.pixels[i];
+    return encodePng(color.data, color.width, color.height);
+  } catch {
+    return null;
   }
 }
 
@@ -598,7 +594,7 @@ export function encodeSoundStream(tags) {
 }
 
 /** Encode each declared stream independently, keeping its SWF frame interval. */
-export function encodeSoundStreamSegments(tags) {
+export function encodeSoundStreamSegments(tags, includePackets = false) {
   const segments = [];
   let frame = 0;
   let segment = null;
@@ -623,6 +619,24 @@ export function encodeSoundStreamSegments(tags) {
     const encoded = encodeSoundStream(tags);
     if (encoded?.streamSync) {
       for (const block of encoded.streamSync.seekMap) block.frame += tagFrame;
+    }
+    if (includePackets && encoded?.streamSync) {
+      // Keep the original frame packets for native publishing. MP3 and little-endian PCM
+      // already live in the playable asset; store their byte ranges once.
+      const head = tags[0], packets = [];
+      let at = tagFrame, offset = head.streamCompression === 3 ? 44 : 0;
+      for (const tag of tags) {
+        if (tag.type === 'ShowFrame') at++;
+        if (tag.type !== 'SoundStreamBlock') continue;
+        const raw = Buffer.from(tag.rawData);
+        if (head.streamCompression === 2 && raw.length >= 4 || head.streamCompression === 3) {
+          const prefixBytes = head.streamCompression === 2 ? 4 : 0;
+          const length = raw.length - prefixBytes;
+          packets.push({ frame: at, offset, length, ...(prefixBytes && { prefix: raw.subarray(0, 4).toString('base64') }) });
+          offset += length;
+        } else packets.push({ frame: at, data: raw.toString('base64') });
+      }
+      return { start, end, encoded, native: { code: head.code ?? 45, header: Buffer.from(head.rawData).toString('base64'), frame: tagFrame, packets } };
     }
     return { start, end, encoded };
   });

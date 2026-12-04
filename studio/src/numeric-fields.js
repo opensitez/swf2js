@@ -23,6 +23,8 @@ export function readInteger(value, label, min, max, fallback) {
 // Positions may lie far off the stage: Flash movies park art and covers there, and scripts
 // move it in. The bound matches path point coordinates.
 export const POSITION_LIMIT = 100000;
+// SWF headers and DefineSprite both store the timeline frame count as UI16.
+export const MAX_TIMELINE_FRAMES = 0xffff;
 
 export function numericPoseRange(property) {
   if (property === 'x' || property === 'y') return [-POSITION_LIMIT, POSITION_LIMIT];
@@ -36,8 +38,9 @@ const staticRanges = {
   rotation: [-36000, 36000],
   skew: [-85, 85],
   opacity: [0, 1],
-  strokeWidth: [0, 32],
+  strokeWidth: [0, 3276.75],
   fontSize: [6, 240],
 };
 
-export const stageRanges = { width: [160, 2400], height: [120, 1600], frameRate: [1, 60] };
+// Flash stores frames per second in an unsigned 8.8 fixed-point header field.
+export const stageRanges = { width: [160, 2400], height: [120, 1600], frameRate: [1 / 256, 65535 / 256] };

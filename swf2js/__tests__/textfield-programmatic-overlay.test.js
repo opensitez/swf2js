@@ -779,8 +779,10 @@ describe('programmatic editable text overlays', () => {
     timeline.enter();
     const field = root.field;
     const { AntiAliasType, GridFitType } = runtime.packages.text;
-    expect(AntiAliasType).toEqual({ NORMAL: 'normal', ADVANCED: 'advanced' });
-    expect(GridFitType).toEqual({ NONE: 'none', PIXEL: 'pixel', SUBPIXEL: 'subpixel' });
+    expect(typeof AntiAliasType).toBe('function');
+    expect(typeof GridFitType).toBe('function');
+    expect([AntiAliasType.NORMAL, AntiAliasType.ADVANCED]).toEqual(['normal', 'advanced']);
+    expect([GridFitType.NONE, GridFitType.PIXEL, GridFitType.SUBPIXEL]).toEqual(['none', 'pixel', 'subpixel']);
     expect(field).toMatchObject({ antiAliasType: AntiAliasType.ADVANCED, gridFitType, thickness, sharpness });
     expect(new runtime.builtins.TextField()).toMatchObject({
       antiAliasType: AntiAliasType.NORMAL, gridFitType: GridFitType.PIXEL, thickness: 0, sharpness: 0,

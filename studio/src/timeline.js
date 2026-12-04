@@ -24,7 +24,7 @@ export function createTimeline({ timelineRuler: ruler, timelineLanes: lanes, pla
     if (!width) return;
     const minimum = (duration - 1) * 32 / width;
     panel.style.setProperty('--frame-step', Math.max(1, Math.ceil((duration - 1) * 4 / width)) * 100 / Math.max(1, duration - 1) + '%');
-    const step = [1, 2, 5, 10, 20, 25, 50, 100, 200, 500, 600].find(n => n >= minimum) ?? duration;
+    const step = [1, 2, 5, 10, 20, 25, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, 50000].find(n => n >= minimum) ?? duration;
     const frames = [1];
     for (let f = step; f < duration; f += step) {
       if (f > 1 && (f - 1) * width / (duration - 1) >= 22) frames.push(f);

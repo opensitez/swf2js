@@ -4,6 +4,8 @@
  * Usage: swf2js [options] <file.swf> ...
  */
 
+import { createHash } from 'node:crypto';
+import { externalResourcesMode } from './emitter/external-resources.js';
 import { readFileSync, globSync, existsSync, statSync } from 'fs';
 import { dirname, resolve, isAbsolute } from 'path';
 import { parse } from './parser/swf-parser.js';
@@ -43,6 +45,7 @@ const opts = {
   compactAudio: true,   // --wav-audio writes ADPCM sounds as WAV files
   omitEmbeddedSwfBytes: false,
   companionSwfUrls: [],
+  externalResources: 'disallow',
   blankCompanionSwfUrls: [],
   actionscript: false,  // --actionscript: print transpiled ActionScript JS to stdout
   inputPatterns: [],
@@ -78,6 +81,9 @@ for (let i = 0; i < args.length; i++) {
     opts.compactAudio = false;
   } else if (args[i] === '--omit-embedded-swf-bytes') {
     opts.omitEmbeddedSwfBytes = true;
+  } else if (args[i] === '--external-resources') {
+    try { opts.externalResources = externalResourcesMode(args[++i] || ''); }
+    catch (error) { process.stderr.write(error.message + '\n'); process.exit(1); }
   } else if (args[i] === '--companion-swf') {
     const url = args[++i];
     if (!url || url.startsWith('--')) {
@@ -192,7 +198,7 @@ for (const filePath of inputFiles) {
       filePath,
       outParent,
       diag,
-      { usedNames: usedBundleNames, externalTimelineData: true, timelineDataMode: opts.timelineDataMode,
+      { movieSaveId: createHash('sha256').update(bytes).digest('hex'), usedNames: usedBundleNames, externalResources: opts.externalResources, externalTimelineData: true, timelineDataMode: opts.timelineDataMode,
         omitEmbeddedSwfBytes: opts.omitEmbeddedSwfBytes, swoof: opts.swoof, sharedPlayer: sharesPlayer(filePath), minify: opts.minify, compactAudio: opts.compactAudio }
     );
     flushDiags();
@@ -284,6 +290,7 @@ Options:
   --readable                Keep generated JavaScript unminified, for debugging
   --wav-audio               Write ADPCM sounds as WAV files instead of decoding them at load
   --omit-embedded-swf-bytes Keep compiled child movies and omit their original ByteArray data
+  --external-resources <mode>  External HTTP(S) access: disallow (default), prompt once, or allow
   --companion-swf <path>    Explicitly compile a package-relative SWF (repeatable)
   --companion-swf <url>=<file>
                            Map a SWF URL to a local SWF or JavaScript movie factory

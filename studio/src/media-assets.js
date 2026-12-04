@@ -46,6 +46,27 @@ let resolveStored = () => { throw new Error('Open the project from the server to
 export function setAssetResolver(resolver) { resolveStored = resolver; }
 export function assetSource(asset) { return asset.data ?? resolveStored(asset); }
 
+// SOUNDINFO comes from the shared SWF decoder. Out/in points use the sound's sample
+// rate. Envelope positions use the fixed 44.1 kHz clock used by Flash.
+export function readSoundInfo(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Invalid Flash sound cue');
+  const uint = (v, max) => {
+    if (!Number.isInteger(v) || v < 0 || v > max) throw new Error('Invalid Flash sound cue value');
+    return v;
+  };
+  for (const flag of ['syncStop', 'syncNoMultiple']) {
+    if (raw[flag] !== undefined && typeof raw[flag] !== 'boolean') throw new Error('Invalid Flash sound cue flags');
+  }
+  const envelope = raw.envelope ?? [];
+  if (!Array.isArray(envelope) || envelope.length > 255) throw new Error('Invalid sound envelope');
+  return { syncStop: raw.syncStop ?? false, syncNoMultiple: raw.syncNoMultiple ?? false,
+    loopCount: raw.loopCount == null ? null : uint(raw.loopCount, 65535),
+    inPoint: raw.inPoint == null ? null : uint(raw.inPoint, 0xffffffff),
+    outPoint: raw.outPoint == null ? null : uint(raw.outPoint, 0xffffffff),
+    envelope: envelope.map(point => ({ position: uint(point?.position, 0xffffffff),
+      leftLevel: uint(point.leftLevel, 65535), rightLevel: uint(point.rightLevel, 65535) })) };
+}
+
 export function readClips(raw, timeline, assets) {
   if (!Array.isArray(raw)) throw new Error('Audio clips must be an array');
   const ids = new Set();
@@ -59,6 +80,19 @@ export function readClips(raw, timeline, assets) {
     }
     if (clip.loop !== undefined && typeof clip.loop !== 'boolean') throw new Error('Clip loop must be a boolean');
     const result = { id: clip.id, assetId: clip.assetId, start: clip.start, end: clip.end, loop: clip.loop ?? false };
+    if (clip.soundInfo !== undefined) {
+      if (clip.streamSync) throw new Error('An audio clip must use either a stream or event cue');
+      result.soundInfo = readSoundInfo(clip.soundInfo);
+      if (clip.soundClassName !== undefined) {
+        if (typeof clip.soundClassName !== 'string' || !clip.soundClassName || clip.soundClassName.includes('\0'))
+          throw new Error('Invalid sound class name');
+        result.soundClassName = clip.soundClassName;
+      }
+      if (clip.cutAtEnd !== undefined) {
+        if (typeof clip.cutAtEnd !== 'boolean') throw new Error('Invalid sound clip end');
+        result.cutAtEnd = clip.cutAtEnd;
+      }
+    }
     if (clip.streamSync !== undefined) {
       const sync = clip.streamSync;
       if (!sync || !Number.isInteger(sync.sampleRate) || sync.sampleRate <= 0 || !Number.isInteger(sync.latencySeek) ||
@@ -69,6 +103,21 @@ export function readClips(raw, timeline, assets) {
         const { frame, audioSampleStart, sampleCount, seekSamples } = block;
         return { frame, audioSampleStart, sampleCount, seekSamples };
       });
+      if (clip.nativeStream) {
+        const { code, header, frame, packets } = clip.nativeStream;
+        const base64 = value => typeof value === 'string' && value.length % 4 === 0 && /^[A-Za-z0-9+/]*={0,2}$/.test(value);
+        if (![18, 45].includes(code) || !base64(header) || header.length !== 8 || !Number.isSafeInteger(frame) ||
+            !Array.isArray(packets)) throw new Error('Invalid Flash sound stream header');
+        result.nativeStream = { code, header, frame, packets: packets.map((packet, i) => {
+          if (!packet || !Number.isSafeInteger(packet.frame) || i && packets[i - 1].frame >= packet.frame)
+            throw new Error('Invalid Flash sound stream frame');
+          if (base64(packet.data)) return { frame: packet.frame, data: packet.data };
+          if (![packet.offset, packet.length].every(v => Number.isSafeInteger(v) && v >= 0) ||
+              packet.prefix !== undefined && (!base64(packet.prefix) || packet.prefix.length !== 8))
+            throw new Error('Invalid Flash sound packet');
+          return { frame: packet.frame, offset: packet.offset, length: packet.length, ...(packet.prefix && { prefix: packet.prefix }) };
+        }) };
+      }
       result.streamSync = { codec: sync.codec, sampleRate: sync.sampleRate, latencySeek: sync.latencySeek, seekMap };
     }
     return result;
@@ -117,7 +166,7 @@ export async function decodeAsset(asset) {
 }
 export function decodedAsset(asset) { return decoded.get(asset); }
 
-export async function importAsset(file, id) {
+export async function importAsset(file, id, onProgress) {
   const extension = file.name.split('.').pop().toLowerCase();
   const commonTypes = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp',
     gif: 'image/gif', svg: 'image/svg+xml', avif: 'image/avif', bmp: 'image/bmp',
@@ -128,6 +177,7 @@ export async function importAsset(file, id) {
   if (!['audio', 'image'].includes(kind)) throw new Error(`Choose an image or audio file for ${file.name}`);
   const data = await new Promise((resolve, reject) => {
     const reader = new FileReader();
+    reader.onprogress = event => onProgress?.(event.loaded);
     reader.onload = () => resolve(reader.result);
     reader.onerror = () => reject(new Error(`Could not read ${file.name}`));
     reader.readAsDataURL(file.type === type ? file : file.slice(0, file.size, type));

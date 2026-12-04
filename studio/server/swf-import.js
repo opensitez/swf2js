@@ -1,7 +1,9 @@
+import { finalStopIndex, matchingSprites, readAuthoringMetadata } from './swf-authoring.js';
 // Convert a SWF movie into an editable Studio project. Reads the swf2js parser and decoder
 // output and reports everything it approximates or drops. ActionScript is kept as scripts at
 // the place Flash attached it (see studiospec/actionscript.md); the transpiler only renders a
 // readable copy of each script.
+import { importedMorphFingerprint } from './swf-morphs.js';
 import { recoverTweens } from './tween-recovery.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { parse } from '../../swf2js/parser/swf-parser.js';
@@ -9,20 +11,25 @@ import { decode, decodeTag } from '../../swf2js/decoder/tag-decoder.js';
 import { TAG } from '../../swf2js/decoder/tag-types.js';
 import { decodeShape, decodeMorphShape } from '../../swf2js/decoder/shape-decoder.js';
 import { decodeButton } from '../../swf2js/decoder/button-decoder.js';
-import { buildFramesFromTags } from '../../swf2js/transpiler/timeline/display-list.js';
+import { buildFramesFromTags, buildSymbolClasses, buttonSupplementaryTags, scalingGrids } from '../../swf2js/transpiler/timeline/display-list.js';
+import { morphDrawsFor } from '../../swf2js/transpiler/timeline/timeline-codegen.js';
 import { encodeBitmap, mergeJpegAlpha, encodeSound, encodeSoundStreamSegments } from '../../swf2js/emitter/asset-encoder.js';
 import { OP } from '../../swf2js/transpiler/avm1/avm1-opcodes.js';
 import { transpileAvm1 } from '../../swf2js/transpiler/avm1/avm1-transpiler.js';
+import { linkedActionSource } from '../../swf2js/transpiler/actionscript.js';
 import { CLIP_EVENT_HANDLERS } from '../../swf2js/runtime/avm1-runtime.js';
 import { DiagnosticsCollector } from '../../swf2js/util/diagnostics.js';
 import { PROJECT_FORMAT, PROJECT_VERSION } from '../src/project-io.js';
-import { numericPoseRange, POSITION_LIMIT, stageRanges } from '../src/numeric-fields.js';
+import { numericPoseRange, POSITION_LIMIT, stageRanges, MAX_TIMELINE_FRAMES } from '../src/numeric-fields.js';
 import { readColorTransform } from '../src/color-transform.js';
 import { defineTextAdvancePixels, fontOutlineScale } from '../../swooflib/glyph-metrics.js';
 import { createReport } from './report.js';
+import { packClassLibrary } from './as3-library.js';
+import { standaloneLinkedActions } from './linked-actions.js';
+import { encodeBrowserFont } from '../../swf2js/emitter/font-encoder.js';
+import { canMask } from '../src/masks.js';
 import { componentKind, decodeComponentParameters } from '../src/components.js';
 
-const MAX_FRAMES = 600;
 const NAME_LIMIT = 48;
 const round = (value, digits = 2) => Math.round(value * 10 ** digits) / 10 ** digits;
 const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
@@ -272,6 +279,10 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
   if (!doc?.header) throw new SwfImportError(`${name} could not be read`);
 
   const report = createReport(name);
+  function finishReport(summary) {
+    for (const issue of diagnostics.errors()) report.approximated('Parts of the file that could not be decoded', issue.message);
+    return report.finish(summary);
+  }
   const prefix = idPrefix ?? `swf${randomBytes(3).toString('hex')}`;
   let sequence = 0;
   const makeId = kind => `${prefix}${kind}${++sequence}`;
@@ -286,7 +297,7 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
   const version = header.version;
   // Whether any ActionScript can run: frame and init scripts (also inside clips), clip events, or
   // button actions. Scripts can change what the import decides from the timeline alone.
-  const SCRIPT_TAGS = new Set([TAG.DoAction, TAG.DoInitAction, TAG.DoABC, 72]);
+  const SCRIPT_TAGS = new Set([TAG.DoAction, TAG.DoInitAction, TAG.DoABC, TAG.DoABCDefine]);
   const hasActionScript = tags.some(tag => SCRIPT_TAGS.has(tag.code) || ['DoAction', 'DoInitAction', 'DoABC'].includes(tag.type)
     || tag.clipActions?.length || tag.actions?.some?.(entry => entry.bytecode?.length)
     || (tag.tags ?? []).some(raw => SCRIPT_TAGS.has(raw.code)));
@@ -294,22 +305,51 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
   // Scripts are stored once per bytecode and SWF version, and referenced by ID.
   const scripts = [];
   const scriptIds = new Map();
+  const frameCarriers = new WeakMap();
   function keepScript(bytes, name) {
     const data = Buffer.from(bytes);
-    const key = createHash('sha256').update(String(version)).update(data).digest('hex');
+    const carrier = frameCarriers.get(bytes);
+    const digest = createHash('sha256').update(String(version));
+    if (carrier) digest.update(`:${carrier.prefix.length}:${carrier.offset}:`).update(carrier.prefix);
+    const key = digest.update(data).digest('hex');
     let id = scriptIds.get(key);
     if (id) return id;
     id = makeId('scr');
     scriptIds.set(key, id);
     let source = '';
     try {
-      source = transpileAvm1(new Uint8Array(data), new DiagnosticsCollector(), {});
+      const linked = carrier && linkedActionSource(bytes, { code: 253, data: carrier.prefix }, carrier.offset);
+      source = transpileAvm1(linked?.bytecode ?? bytes, new DiagnosticsCollector(), { entryOffset: linked?.entryOffset ?? 0 });
     } catch (error) {
       source = `// Readable copy unavailable: ${error.message}`;
     }
-    scripts.push({ id, name: shortName(name, 'Script'), language: 'avm1', swfVersion: version, bytecode: data.toString('base64'), source });
+    scripts.push({ id, name: shortName(name, 'Script'), language: 'avm1', swfVersion: version, bytecode: data.toString('base64'), source,
+      ...(carrier && { linkedPrefix: Buffer.from(carrier.prefix).toString('base64') }) });
     return id;
   }
+
+  // Some movies keep part of a handler in the preceding SWF record. Use the
+  // same validated entry point as swf2js before moving it to an editable timeline.
+  const buttonPrefixes = new Map();
+  function standaloneActions(bytes, previous, offset, length) {
+    const linked = linkedActionSource(bytes, previous, offset, length);
+    return standaloneLinkedActions(linked.bytecode, linked.entryOffset);
+  }
+  function resolveLinkedActions(decoded) {
+    for (let index = 1; index < decoded.length; index++) {
+      const previous = decoded[index - 1], tag = decoded[index];
+      if (previous?.code !== 253 || !tag) continue;
+      if (tag.type === 'DoAction' || tag.type === 'DoInitAction') {
+        const offset = tag.type === 'DoInitAction' ? 2 : 0;
+        const linked = linkedActionSource(tag.bytecode, previous, offset);
+        if (linked.entryOffset) frameCarriers.set(tag.bytecode, { prefix: previous.data, offset });
+      } else if (tag.type === 'Button') buttonPrefixes.set(tag.characterId, previous);
+      else for (const action of tag.clipActions ?? []) {
+        action.bytecode = standaloneActions(action.bytecode, previous, action.bytecodeOffset, tag.clipActionTagLength);
+      }
+    }
+  }
+  resolveLinkedActions(tags);
 
   // Stage settings within Studio's ranges.
   const frameSize = header.frameSize;
@@ -317,7 +357,7 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
   const stage = {
     width: clamp(Math.round(rawWidth), ...stageRanges.width),
     height: clamp(Math.round(rawHeight), ...stageRanges.height),
-    frameRate: clamp(Math.round(header.frameRate || 24), ...stageRanges.frameRate),
+    frameRate: clamp(header.frameRate || 24, ...stageRanges.frameRate),
     background: parseColor(tags.find(tag => tag?.type === 'SetBackgroundColor')?.color ?? '#ffffff').hex,
   };
   if (stage.width !== rawWidth || stage.height !== rawHeight) {
@@ -330,8 +370,51 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
   const assets = [];
   const bitmapAssets = new Map(), soundAssets = new Map();
   const symbols = [];
+  const classBindings = buildSymbolClasses(tags);
+  const classCharacters = new Set(classBindings.map(binding => binding.id));
+  const soundClassIds = new Map(classBindings.filter(binding => symbolTable.get(binding.id)?.type === 'Sound')
+    .map(({ name, id }) => [name.replace('::', '.'), id]));
+  const grids = scalingGrids(tags);
+  const { buttonSounds, buttonColorTransforms } = buttonSupplementaryTags(tags, symbolTable, diagnostics);
+  const buttonTransitions = new Map(buttonSounds.map(tag => [tag.buttonId, tag.sounds]));
+  const nestedAbc = [];
+  const generated = new Map(), baseSprites = new Map(), baseButtons = new Set();
+  const protectedIds = new Set(classCharacters);
+  for (const tag of tags) {
+    if (tag.type === 'DoInitAction') protectedIds.add(tag.spriteId);
+    if (tag.type === 'ExportAssets') for (const entry of tag.assets) protectedIds.add(entry.id);
+  }
+  const avm2Movie = classCharacters.size > 0 || tags.some(tag => tag.type === 'DoABC');
+  for (const row of version >= 8 && !avm2Movie ? readAuthoringMetadata(doc.tags) : []) {
+    const [kind, id, base, loops, stop] = row;
+    if (protectedIds.has(id) || grids.has(id) || buttonTransitions.has(id)) continue;
+    if (kind === 's') {
+      if (!matchingSprites(symbolTable.get(base), symbolTable.get(id), loops, stop)) continue;
+      baseSprites.set(base, { loops: !!loops, stop: !!stop });
+    } else if (kind === 'b') {
+      if (symbolTable.get(base)?.type !== 'Button' || symbolTable.get(id)?.type !== 'Button') continue;
+      baseButtons.add(base);
+    }
+    generated.set(id, row);
+  }
+
+  const nativeClasses = mode === 'project' && avm2Movie;
+  const fontIds = new Set(), fontFaces = new Map();
+  const libraryId = makeId('lib');
+  function keepFontLibrary() {
+    if (!nativeClasses && !fontIds.size) return;
+    const fontLibrary = { id: libraryId, language: 'swf-library', name: nativeClasses ? 'AS3 class library' : 'Embedded fonts',
+      swfVersion: version, bytecode: packClassLibrary(doc, nativeClasses ? null : fontIds) };
+    const faces = [...fontFaces.values()].filter(Boolean);
+    if (faces.length) fontLibrary.fontFaces = faces;
+    scripts.push(fontLibrary);
+  }
   const symbolsByCharacter = new Map();
   const partsCache = new Map();
+  const scriptedArtwork = new WeakMap();
+  const morphs = new Map();
+  const morphSources = new Map();
+  const morphVariants = new Map();
   const boundsCache = new Map();
 
   async function bitmapAsset(id) {
@@ -345,7 +428,7 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
           // Studio images are single files: merge the JPEG's alpha plane into a PNG.
           const merged = mergeJpegAlpha(encoded.data, encoded.alphaData);
           if (merged) encoded = { mimeType: 'image/png', ext: 'png', data: merged };
-          else report.approximated('Transparency in JPEG images (ffmpeg is needed to keep it)', `bitmap ${id}`);
+          else report.approximated('Transparency in JPEG images with invalid color or alpha data', `bitmap ${id}`);
         }
         if (/^image\/(png|jpeg|gif)$/.test(encoded.mimeType)) {
           const size = imageSize(encoded.data) ?? { width: bitmap.width || 1, height: bitmap.height || 1 };
@@ -374,8 +457,9 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
         const stored = await storeMedia(Buffer.from(encoded.data), { name: `sound-${id}.${encoded.ext}`, type: encoded.mimeType });
         const asset = { id: makeId('a'), ...stored };
         assets.push(asset);
-        const seconds = sound.sampleCount && sound.sampleRate ? sound.sampleCount / sound.sampleRate : 1;
-        result = { asset, seconds };
+        const sampleRate = encoded.sampleRate ?? sound.sampleRate;
+        const seconds = (encoded.sampleCount ?? sound.sampleCount) / sampleRate;
+        result = { asset, seconds, sampleRate };
       } else {
         report.dropped('Sounds in unsupported codecs', `sound ${id}`);
       }
@@ -391,14 +475,18 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
   async function frameSounds(timeline, frames, offset, where) {
     for (let frame = 1; frame <= timeline.durationFrames; frame++) {
       for (const sound of frames[offset + frame - 1]?.sounds ?? []) {
-        if (sound.soundId == null) { report.dropped('Sounds referenced by class name', where); continue; }
-        if (sound.soundInfo?.syncStop) continue;
-        const source = await soundAsset(sound.soundId);
+        const id = sound.soundId ?? soundClassIds.get(sound.soundClassName?.replace('::', '.'));
+        if (id == null) { report.dropped('Sound class without a definition', sound.soundClassName ?? where); continue; }
+        const source = await soundAsset(id);
         if (!source) continue;
-        const loops = (sound.soundInfo?.loopCount ?? 1) > 1;
-        const end = Math.min(timeline.durationFrames, frame + Math.max(0, Math.ceil(source.seconds * stage.frameRate * (loops ? sound.soundInfo.loopCount : 1)) - 1));
-        (timeline.audioClips ??= []).push({ id: makeId('c'), assetId: source.asset.id, start: frame, end, loop: loops });
-        if (sound.soundInfo?.inPoint != null || sound.soundInfo?.envelope?.length) report.approximated('Sound envelopes and trimming', where);
+        const info = sound.soundInfo;
+        const startSeconds = (info.inPoint ?? 0) / source.sampleRate;
+        const endSeconds = Math.min(source.seconds, info.outPoint == null ? source.seconds : info.outPoint / source.sampleRate);
+        const duration = (endSeconds - startSeconds) * Math.max(1, info.loopCount ?? 1);
+        const end = info.syncStop ? frame : Math.min(timeline.durationFrames, frame + Math.max(0, Math.ceil(duration * stage.frameRate) - 1));
+        (timeline.audioClips ??= []).push({ id: makeId('c'), assetId: source.asset.id, start: frame, end,
+          loop: (info.loopCount ?? 0) > 1, soundInfo: info,
+          ...(sound.soundClassName ? { soundClassName: sound.soundClassName } : {}) });
       }
     }
   }
@@ -406,7 +494,7 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
   // Stream headers can change within a timeline. Keep each encoded segment and its sample
   // anchors, including the part of a root stream that continues into the next Studio scene.
   async function streamSounds(streamTags, ranges, where) {
-    for (const { start, end, encoded } of encodeSoundStreamSegments(streamTags)) {
+    for (const { start, end, encoded, native } of encodeSoundStreamSegments(streamTags, true)) {
       if (!encoded) continue;
       if (!encoded.streamSync) { report.dropped('Streaming sound in unsupported codecs', where); continue; }
       const sync = encoded.streamSync;
@@ -431,7 +519,10 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
             seekSamples: block.seekSamples + (i === anchor && i > 0 ? sync.latencySeek : 0) });
         }
         (timeline.audioClips ??= []).push({ id: makeId('c'), assetId: asset.id, start: first - offset + 1,
-          end: last - offset, loop: false, streamSync: { ...sync, seekMap } });
+          end: last - offset, loop: false, streamSync: { ...sync, seekMap },
+          nativeStream: { code: native.code, header: native.header, frame: native.frame - first,
+            packets: native.packets.filter(packet => packet.frame >= Math.max(start, offset) && packet.frame < last)
+              .map(packet => ({ ...packet, frame: packet.frame - first })) } });
       }
     }
   }
@@ -467,7 +558,9 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
       // Every stop, with its transparency (glows fade to clear).
       const colors = stops.slice(0, 15).map(stop => ({ ...parseColor(stop.color), ratio: clamp((stop.ratio ?? 0) / 255, 0, 1) }));
       if (stops.length > 15) report.approximated('Gradients with more than 15 colors', where);
-      if (colors.length > 2 || colors.some(stop => stop.alpha < 1)) {
+      if (fill.spreadMode) gradient.spreadMethod = fill.spreadMode === 1 ? 'reflect' : 'repeat';
+      if (fill.interpolationMode === 1) gradient.interpolationMethod = 'linearRGB';
+      if (colors.length > 2 || colors.length === 2 && (colors[0].ratio !== 0 || colors[1].ratio !== 1) || colors.some(stop => stop.alpha < 1)) {
         let previous = 0;
         gradient.stops = colors.map(stop => {
           previous = Math.max(previous, round(stop.ratio, 4));
@@ -514,18 +607,25 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
         continue;
       }
       if (draw.stroke) {
-        const color = parseColor(draw.stroke.color ?? draw.stroke.fill?.stops?.[0]?.color);
-        if (draw.stroke.fill) report.approximated('Gradient strokes (solid color used)', where);
+        const paint = fillStyle(draw.stroke.fill, where);
+        const color = paint ? { hex: paint.fill, alpha: paint.alpha } : parseColor(draw.stroke.color);
+        const bitmap = draw.stroke.fill?.type === 'bitmap' && await bitmapAsset(draw.stroke.fill.bitmapId);
         const width = draw.stroke.width || 1;
-        if (width > 32) report.approximated('Strokes wider than 32 px', where);
         for (const shape of shapes) {
           // Studio fills closed paths, so outlines stay open and end on their first point.
           const start = shape.points[0];
           const points = shape.closed
             ? [...shape.points, { x: start.x, y: start.y, handleIn: start.handleIn, handleOut: { x: 0, y: 0 } }]
             : shape.points;
-          parts.push({ kind: 'path', box: contourBounds(points), points, closed: false,
-            style: { fill: color.hex, stroke: color.hex, strokeWidth: clamp(round(width), 0.5, 32) }, alpha: color.alpha });
+          const box = contourBounds(points);
+          const style = { fill: color.hex, stroke: color.hex, strokeWidth: round(width) };
+          if (bitmap) {
+            const m = draw.stroke.fill.matrix ?? IDENTITY;
+            style.bitmapStroke = { assetId: bitmap.asset.id, repeat: !!draw.stroke.fill.repeat,
+              smoothed: !!draw.stroke.fill.smoothed, matrix: { ...m, tx: m.tx - box.x - box.w / 2, ty: m.ty - box.y - box.h / 2 } };
+          }
+          if (paint?.gradient) style.strokeGradient = placedGradient(paint.gradient, draw.stroke.fill.matrix, box);
+          parts.push({ kind: 'path', box, points, closed: false, style, alpha: color.alpha });
         }
         continue;
       }
@@ -606,8 +706,21 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
   }
 
   function textPart(character, where) {
-    const font = symbolTable.get(character.fontId ?? character.records?.[0]?.fontId);
-    if (font?.glyphs?.length && (character.useOutlines || character.type === 'Text')) {
+    const fontId = character.fontId ?? character.records?.[0]?.fontId ??
+      (character.fontClass && classBindings.find(binding => binding.name.replace('::', '.') === character.fontClass.replace('::', '.'))?.id);
+    const font = symbolTable.get(fontId);
+    const nativeFont = font?.type === 'Font' && character.type === 'EditText' &&
+      (nativeClasses || character.useOutlines && (font.glyphs?.length || font.fontData));
+    const fontFamily = shortName(font?.name, 'Arial').replace(/[^\w\s-]/g, '') || 'Arial';
+    if (nativeFont) {
+      fontIds.add(fontId);
+      if (character.useOutlines && !fontFaces.has(fontId)) {
+        const bytes = encodeBrowserFont(font);
+        fontFaces.set(fontId, bytes && { id: fontId, family: fontFamily, bold: !!(font.flags & 1), italic: !!(font.flags & 2),
+          data: bytes.toString('base64') });
+      }
+      if (character.useOutlines && !fontFaces.get(fontId)) report.approximated('Embedded font without browser outlines (system font on editing canvas)', where);
+    } else if (font?.glyphs?.length && (character.useOutlines || character.type === 'Text')) {
       report.approximated('Embedded fonts (a system font is used)', where);
     }
     const box = character.bounds
@@ -615,8 +728,8 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
       : { x: 0, y: 0, w: 100, h: 20 };
     let text, size, color, align = 'left';
     if (character.type === 'EditText') {
-      text = String(character.initialText ?? '').replace(/<[^>]*>/g, '').replace(/\r\n?/g, '\n');
-      if (character.html) report.approximated('HTML text formatting', where);
+      text = String(character.initialText ?? '').replace(/\r\n?/g, '\n');
+      if (character.html) text = text.replace(/<[^>]*>/g, '');
       size = (character.fontHeight || 240) / 20;
       color = parseColor(character.color ?? '#000000');
       align = ['left', 'right', 'center', 'left'][character.align | 0];
@@ -639,12 +752,13 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
     return {
       kind: 'text', box, alpha: color.alpha,
       text: {
-        text: text || ' ', fontFamily: shortName(font?.name, 'Arial').replace(/[^\w\s-]/g, '') || 'Arial',
+        text: text || ' ', fontFamily,
         fontSize: clamp(round(size), 6, 240), textColor: color.hex, textAlign: align,
         bold: !!(font?.flags & 1), inputText: character.type === 'EditText' && !character.readOnly,
       },
       // Text field settings scripts depend on: variable bindings (`gateReadout`), HTML, editing.
       field: character.type === 'EditText' ? {
+        ...(nativeFont && { fontId, fontFamily, fontLibrary: libraryId, useOutlines: !!character.useOutlines }),
         ...(character.variableName ? { variable: character.variableName } : {}),
         ...(character.html ? { html: true, htmlText: String(character.initialText ?? '') } : {}),
         multiline: !!character.multiline, wordWrap: !!character.wordWrap, editable: !character.readOnly,
@@ -656,21 +770,27 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
 
   // Characters become either inline parts or a symbol definition, cached by ID.
   const converting = new Set();
-  async function characterPlan(id, where) {
-    if (partsCache.has(id)) return partsCache.get(id);
+  async function characterPlan(id, where, ratio = 0) {
+    const sampled = ratio && symbolTable.get(id)?.type === 'MorphShape';
+    const cache = sampled ? morphVariants : partsCache;
+    const key = sampled ? `${id}@${ratio}` : id;
+    if (cache.has(key)) return cache.get(key);
     if (converting.has(id)) {
       report.dropped('Symbols that contain themselves', where);
       return null;
     }
     converting.add(id);
     try {
-      return await convertCharacter(id, where);
+      const plan = await convertCharacter(id, where, ratio);
+      if (plan?.symbol && grids.has(id)) plan.symbol.definition.scalingGrid = grids.get(id);
+      cache.set(key, plan);
+      return plan;
     } finally {
       converting.delete(id);
     }
   }
 
-  async function convertCharacter(id, where) {
+  async function convertCharacter(id, where, ratio) {
     const character = symbolTable.get(id);
     let plan = null;
     const label = `character ${id}`;
@@ -681,15 +801,39 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
       try {
         if (character.type === 'Shape') draws = decodeShape(character.rawData, character.version || 1).draws;
         else {
-          draws = decodeMorphShape(character.rawData, character.version || 1).startDraws;
-          report.approximated('Shape tweens (start shape kept)', label);
+          if (!morphs.has(id)) {
+            const refs = [];
+            morphs.set(id, { morph: decodeMorphShape(character.rawData, character.version || 1, refs), refs });
+          }
+          draws = morphDrawsFor(morphs.get(id), ratio);
         }
       } catch (error) {
         report.dropped('Shapes that could not be decoded', `${label}: ${error.message}`);
       }
       const parts = await shapeParts(id, draws, label);
-      if (parts.length === 1) plan = { parts };
-      else if (parts.length > 1) plan = { symbol: await partsSymbol(`Shape ${id}`, parts) };
+      if (character.type === 'MorphShape' && parts.length) {
+        const symbol = await partsSymbol(`Morph ${id} · ${ratio}/65535`, parts);
+        let source = morphSources.get(id);
+        if (!source) {
+          const bitmaps = [];
+          for (const bitmapId of new Set(morphs.get(id).refs.map(ref => ref.id))) {
+            const bitmap = await bitmapAsset(bitmapId);
+            if (bitmap) bitmaps.push({ id: bitmapId, asset: bitmap.asset.id });
+          }
+          source = { id: makeId('morph'), bitmaps };
+          morphSources.set(id, source);
+          scripts.push({ id: source.id, language: 'swf-morph', name: `Morph ${id}`, swfVersion: version,
+            bytecode: Buffer.from(character.rawData).toString('base64') });
+        }
+        symbol.definition.nativeMorph = { source: source.id, version: character.version || 1, ratio, bitmaps: source.bitmaps,
+          fingerprint: importedMorphFingerprint(symbol.definition) };
+        plan = { symbol };
+      } else if (parts.length === 1) plan = { parts };
+      else if (parts.length > 1) {
+        const symbol = await partsSymbol(`Shape ${id}`, parts);
+        symbol.definition.compoundShape = true;
+        plan = { symbol };
+      }
     } else if (character.type === 'Bitmap') {
       const source = await bitmapAsset(id);
       if (source) plan = { parts: [{ kind: 'bitmap', box: { x: 0, y: 0, w: source.width, h: source.height }, assetId: source.asset.id, alpha: 1 }] };
@@ -700,6 +844,11 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
     } else if (character.type === 'Text' || character.type === 'EditText') {
       plan = { parts: [textPart(character, label)] };
     } else if (character.type === 'Sprite') {
+      const row = generated.get(id);
+      if (row?.[0] === 's') {
+        const base = await characterPlan(row[2], where);
+        if (base?.symbol) return { symbol: { ...base.symbol, mode: row[3] ? 'once' : 'loop' } };
+      }
       const symbol = await spriteSymbol(id, character);
       if (symbol) plan = { symbol };
     } else if (character.type === 'Button') {
@@ -709,7 +858,9 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
     } else {
       report.dropped(`${character.type} characters`, label);
     }
-    partsCache.set(id, plan);
+    if (classCharacters.has(id) && plan?.parts?.length && character.type !== 'Bitmap') {
+      plan = { symbol: await partsSymbol(`Character ${id}`, plan.parts) };
+    }
     return plan;
   }
 
@@ -795,7 +946,7 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
     let flip = 1;
     let mirror = false;
     if (decompose(linear).mirrored) {
-      if (part.kind === 'path' && !part.style.bitmapFill) {
+      if (part.kind === 'path' && !part.style.bitmapStroke && !part.style.bitmapFill && !part.style.gradient && !part.style.strokeGradient) {
         flip = -1;
         linear = multiply(linear, { a: 1, b: 0, c: 0, d: -1, tx: 0, ty: 0 });
       } else {
@@ -844,10 +995,48 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
   async function buttonPlan(id, character, label) {
     let button;
     try {
-      button = decodeButton(character.rawData, character.version || 2);
+      button = decodeButton(character.rawData, character.version || 2, buttonColorTransforms.get(id));
+      for (const action of button.actions ?? []) {
+        action.bytecode = standaloneActions(action.bytecode, buttonPrefixes.get(id), action.bytecodeOffset, character.rawData.length);
+      }
     } catch (error) {
       report.dropped('Buttons that could not be decoded', `${label}: ${error.message}`);
       return null;
+    }
+    const row = generated.get(id);
+    const entry = button.actions?.at(-1);
+    const triggers = entry && buttonTriggers(entry.conditions);
+    if (row && entry?.bytecode?.length && triggers.on.length === 1 && triggers.on[0] === 'release') {
+      let basePlan;
+      if (row[0] === 'w' && mode !== 'library' && button.actions.length === 1 && !button.trackAsMenu) {
+        const identity = Object.values(button.stateRecords).every(records => {
+          if (records.length !== 1) return false;
+          const { characterId, depth, matrix, colorTransform, filters, blendMode } = records[0];
+          return characterId === row[2] && depth === 1 && !filters?.length && !blendMode &&
+            Object.entries(IDENTITY).every(([key, value]) => matrix[key] === value) &&
+            Object.entries(colorTransform ?? {}).every(([key, value]) => value === (key.endsWith('Mult') ? 256 : 0));
+        });
+        if (identity) {
+          const artwork = await characterPlan(row[2], label);
+          if (artwork?.parts?.length === 1 && !artwork.parts[0].field?.editable) basePlan = artwork;
+        }
+      } else if (row[0] === 'b') {
+        const original = symbolTable.get(row[2]);
+        let base;
+        try { base = decodeButton(original.rawData, original.version || 2, buttonColorTransforms.get(row[2])); }
+        catch { /* The ordinary import below reports damaged artwork. */ }
+        if (base && base.trackAsMenu === button.trackAsMenu && base.actions.length + 1 === button.actions.length &&
+            JSON.stringify(base.states) === JSON.stringify(button.states) &&
+            base.actions.every((action, index) => JSON.stringify(action.conditions) === JSON.stringify(button.actions[index].conditions) &&
+              Buffer.from(action.bytecode).equals(button.actions[index].bytecode))) {
+          basePlan = await characterPlan(row[2], label);
+        }
+      }
+      if (basePlan) {
+        const simple = simpleActions(entry.bytecode);
+        return simple?.length === 1 ? { ...basePlan, action: simple[0] } :
+          { ...basePlan, action: { op: 'script', script: keepScript(entry.bytecode, `Button ${id}: on (release)`) } };
+      }
     }
     // Like Flash's own button timelines: frames 1–4 hold the Up, Over, Down, and Hit states.
     const frames = ['up', 'over', 'down', 'hit'].map((state, frameIndex) => ({
@@ -863,13 +1052,18 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
     if (!symbol) return null;
     symbol.mode = 'single';
     symbol.definition.button = true;
+    if (button.trackAsMenu) symbol.definition.trackAsMenu = true;
+    for (const [transition, cue] of Object.entries(buttonTransitions.get(id) ?? {})) {
+      const source = await soundAsset(cue.soundId);
+      if (source) (symbol.definition.buttonSounds ??= {})[transition] = { assetId: source.asset.id, soundInfo: cue.soundInfo };
+    }
     // A single release with one constant navigation stays a typed, editable button action.
     // Anything else keeps every handler as a script on the button symbol.
     const entries = (button.actions ?? []).filter(entry => entry.bytecode?.length);
     const only = entries.length === 1 ? entries[0] : null;
     const simple = only && simpleActions(only.bytecode);
     const conditions = only ? buttonTriggers(only.conditions) : null;
-    if (simple?.length === 1 && conditions.on.length === 1 && conditions.on[0] === 'release') return { symbol, action: simple[0] };
+    if (!baseButtons.has(id) && simple?.length === 1 && conditions.on.length === 1 && conditions.on[0] === 'release') return { symbol, action: simple[0] };
     const events = [];
     for (const entry of entries) {
       const { on, key } = buttonTriggers(entry.conditions);
@@ -881,19 +1075,25 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
   }
 
   async function spriteSymbol(id, character) {
-    const decoded = (character.tags ?? []).map(raw => {
+    const authored = baseSprites.get(id);
+    const rawTags = character.tags ?? [];
+    const stop = authored?.stop ? finalStopIndex(rawTags) : -1;
+    const decoded = (stop < 0 ? rawTags : rawTags.filter((_, i) => i !== stop)).map(raw => {
       try {
-        return decodeTag(raw, raw.code === TAG.FrameLabel ? { header: { version } } : null, diagnostics);
+        return decodeTag(raw, { header: { version } }, diagnostics);
       } catch {
         return { type: 'Unknown' };
       }
     });
+    resolveLinkedActions(decoded);
     const frames = buildFramesFromTags(decoded);
+    frames.length = Math.max(frames.length, character.frameCount ?? 1);
     const name = character.name ? character.name : `Sprite ${id}`;
     // Empty clips stay: scripts draw into them, attach symbols to them, or use them as controllers.
     const symbol = await timelineSymbol(name, frames, decoded, `sprite ${id}`, { allowEmpty: true });
     if (symbol) {
-      symbol.definition.loop = true;
+      symbol.definition.loop = authored?.loops ?? true;
+      if (decoded.some(tag => tag?.type === 'DoABC' || tag?.type === 'SymbolClass')) nestedAbc.push({ symbol: symbol.definition, decoded });
       // Sounds the symbol's own timeline starts, and its sound stream when it has sound data
       // (Flash writes an empty stream header into most symbols).
       await frameSounds(symbol.definition, frames, 0, `sprite ${id}`);
@@ -904,7 +1104,7 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
 
   /** Convert frames into a symbol definition whose artboard covers all its content. */
   async function timelineSymbol(nameText, frames, decodedTags, where, { allowEmpty = false } = {}) {
-    const built = await buildTimeline(frames, decodedTags, { where, maxFrames: MAX_FRAMES });
+    const built = await buildTimeline(frames, decodedTags, { where, maxFrames: MAX_TIMELINE_FRAMES });
     if (!built.box && !allowEmpty) return null;
     const box = built.box ?? { x: 0, y: 0, w: 1, h: 1 };
     const symbol = newTimeline(nameText, built.durationFrames);
@@ -967,13 +1167,20 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
         if (place.name != null) state.name = place.name;
         if (place.clipDepth != null) state.clipDepth = place.clipDepth;
         if (place.visible != null) state.visible = !!place.visible;
-        if (place.ratio != null) state.ratio = place.ratio;
+        if (place.ratio != null) {
+          // Studio stores each authored morph exposure as editable paths. Reuse its
+          // decoded artwork at repeated ratios, including reversals and holds.
+          if (!replaces && place.ratio !== (state.ratio ?? 0) && symbolTable.get(state.characterId)?.type === 'MorphShape') {
+            state.serial = Symbol('morph exposure');
+          }
+          state.ratio = place.ratio;
+        }
         if (place.blendMode !== undefined) state.blendMode = place.blendMode;
         if (replaces) state.clipActions = clipActionsAt.get(`${frameIndex}:${place.depth}`);
         display.set(place.depth, state);
       }
     };
-    for (let index = 0; index < first; index++) step(frames[index], index);
+    for (let index = 0; index < first; index++) if (frames[index]) step(frames[index], index);
     const open = new Map();
     for (let index = first; index < last; index++) {
       step(frames[index] ?? { places: [], removes: [] }, index);
@@ -999,12 +1206,42 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
     }
 
     for (const instance of instances) {
-      const plan = await characterPlan(instance.characterId, where);
+      let plan = await characterPlan(instance.characterId, where, instance.states[0].ratio);
+      if (plan?.parts && instance.clipActions?.length) {
+        if (!scriptedArtwork.has(plan)) {
+          const symbol = await partsSymbol(`Character ${instance.characterId}`, plan.parts);
+          scriptedArtwork.set(plan, { ...plan, parts: undefined, symbol });
+        }
+        plan = scriptedArtwork.get(plan);
+      }
       instance.plan = plan;
       if (!plan) continue;
       const local = plan.parts ? plan.parts.reduce((all, part) => unionBounds(all, part.box), null) : plan.symbol.box;
       for (const state of instance.states) box = unionBounds(box, transformBounds(state.matrix, local));
     }
+
+    // Flash often cycles the same artwork through a depth thousands of times. Each return
+    // after a blank exposure can live on its previous Studio track. Mask links and script
+    // handlers belong to individual placements and keep their own tracks.
+    const masks = instances.filter(instance => instance.clipDepth);
+    const shapeTracks = new Map();
+    const tracks = instances.filter(instance => {
+      if (!instance.plan?.symbol || symbolTable.get(instance.characterId)?.type !== 'Shape' || instance.clipActions?.length ||
+          masks.some(mask => instance.depth >= mask.depth && instance.depth <= mask.clipDepth)) return true;
+      const state = instance.states[0];
+      const matrix = state.matrix;
+      const key = JSON.stringify([instance.depth, instance.characterId, instance.name, state.filters, state.colorTransform,
+        state.blendMode, matrix.a * matrix.d < matrix.b * matrix.c]);
+      const previous = shapeTracks.get(key);
+      if (!previous || previous.end == null || previous.end >= instance.start) {
+        shapeTracks.set(key, instance);
+        return true;
+      }
+      previous.states.push({ frame: previous.end, blank: true });
+      for (const state of instance.states) previous.states.push(state);
+      previous.end = instance.end;
+      return false;
+    });
 
     // Frame actions and sounds from the tag stream.
     const actionsByFrame = new Map();
@@ -1017,7 +1254,6 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
         list.push(tag.bytecode ?? new Uint8Array());
         actionsByFrame.set(frameIndex, list);
       }
-      if (tag.type === 'DoABC') report.dropped('ActionScript 3 code', where);
     }
     const labels = new Map();
     frames.forEach((frame, index) => { for (const name of frame.labels ?? (frame.label ? [frame.label] : [])) labels.set(name, index); });
@@ -1034,7 +1270,7 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
       });
       if (!timeline.layers.length) timeline.layers.push({ id: makeId('l'), name: 'Layer 1', visible: true, locked: false, order: 0 });
 
-      for (const instance of instances) {
+      for (const instance of tracks) {
         const plan = instance.plan;
         if (!plan) continue;
         const layer = layers.get(instance.depth);
@@ -1048,10 +1284,11 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
           element = { id: makeId('e'), name: shortName(instance.name, `${plan.symbol.definition.name}`), layerId: layer.id, type: 'symbol', symbolId: plan.symbol.id };
           if (plan.symbol.mode) element.symbolMode = plan.symbol.mode;
           part = { kind: 'symbol', box: plan.symbol.box, alpha: 1 };
-          if (plan.action) {
-            const action = buttonAction(plan.action, resolveFrame, at);
-            if (action) element.buttonAction = action;
-          }
+        }
+        if (plan.action) {
+          const action = plan.action.op === 'script' ? { trigger: 'click', type: 'script', script: plan.action.script }
+            : buttonAction(plan.action, resolveFrame, at);
+          if (action) element.buttonAction = action;
         }
         const clipEvents = [];
         const component = element.type === 'symbol' ? componentOf(instance.characterId) : null;
@@ -1076,6 +1313,11 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
         const notes = new Set();
         let previous = null;
         for (const state of instance.states) {
+          if (state.blank) {
+            keyframes.push({ ...keyframes.at(-1), frame: state.frame, blank: true });
+            previous = null;
+            continue;
+          }
           const ct = state.colorTransform;
           let alpha = state.visible === false ? 0 : 1;
           if (ct) {
@@ -1093,7 +1335,7 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
           if (state.filters?.length) pose.filters = state.filters;
           if (state.blendMode > 1) pose.blendMode = state.blendMode;
           const signature = JSON.stringify(pose);
-          if (!previous) {
+          if (!keyframes.length) {
             Object.assign(element, pose);
             if (points) element.points = points;
             if (subpaths) element.subpaths = subpaths;
@@ -1124,13 +1366,12 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
         slots.set(key, [...(slots.get(key) ?? []), mask]);
       }
       for (const members of slots.values()) {
-        const linkable = members.map(mask => elementsByInstance.get(mask)).find(source => source?.type === 'path' && source.closed);
+        const linkable = members.map(mask => elementsByInstance.get(mask)).find(canMask);
         for (const mask of members) {
           const source = elementsByInstance.get(mask);
           // The SWF's clip depth: Preview masks every depth up to it, as Flash does.
           if (source) source.clipDepth = Math.max(source.clipDepth ?? 0, mask.clipDepth);
-          const drawn = source && ((source.type === 'path' && source.closed) || (source.type === 'symbol' && linkable));
-          if (!drawn) {
+          if (!canMask(source)) {
             report.approximated('Masks that are not a closed shape (masking shown in Preview only)', `${where}, frame ${mask.start}, depth ${mask.depth}`);
             if (source) source.keyframes.forEach(key => { key.opacity = 0; });
           }
@@ -1152,7 +1393,7 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
         const frame = index - first + 1;
         const at = `${where}, frame ${frame}`;
         const actions = [];
-        if (list.some(bytes => !simpleActions(bytes))) {
+        if (list.some(bytes => frameCarriers.has(bytes) || !simpleActions(bytes))) {
           list.forEach((bytes, block) => actions.push({ type: 'script', script: keepScript(bytes, `${where}, frame ${frame}${list.length > 1 ? ` (${block + 1})` : ''}`) }));
           events.push({ trigger: 'frameEnter', frame, actions });
           continue;
@@ -1264,6 +1505,50 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
     slots.forEach((slot, i) => { symbols[slot] = ordered[i]; });
   }
 
+  async function keepAvm2(sourceTags, locate, documentSymbol) {
+    let frame = 0;
+    for (const tag of sourceTags) {
+      if (tag?.type === 'ShowFrame') { frame++; continue; }
+      if (tag?.type !== 'DoABC' && tag?.type !== 'SymbolClass') continue;
+      const position = locate(frame);
+      if (!position) { report.dropped('ActionScript 3 records beyond the timeline'); continue; }
+      const { timeline, at } = position;
+      const records = timeline.avm2 ??= [];
+      if (tag.type === 'DoABC') {
+        const id = makeId('abc');
+        scripts.push({ id, language: 'avm2', swfVersion: version, name: shortName(tag.name, 'ActionScript 3 block'),
+          abcName: tag.name, flags: tag.flags, ...(tag.legacy && { legacy: true }), bytecode: Buffer.from(tag.abcData).toString('base64') });
+        records.push({ frame: at, script: id });
+      } else {
+        const classes = [];
+        for (const { name, id } of buildSymbolClasses([tag])) {
+          const character = symbolTable.get(id);
+          if (!id) classes.push(documentSymbol ? { name, symbol: documentSymbol } : { name, document: true });
+          else if (nativeClasses && character && !partsCache.get(id)?.symbol) {
+            classes.push({ name, native: id });
+          }
+          else if (character?.type === 'DefineBinaryData') {
+            classes.push({ name, binary: Buffer.from(character.rawData).toString('base64') });
+          } else if (character?.type === 'Bitmap' || character?.type === 'Sound') {
+            const source = character.type === 'Bitmap' ? await bitmapAsset(id) : await soundAsset(id);
+            if (source) classes.push({ name, asset: source.asset.id });
+            else report.dropped('ActionScript 3 classes for unavailable media', name);
+          } else {
+            const symbol = (await characterPlan(id, name))?.symbol;
+            if (symbol) classes.push({ name, symbol: symbol.id });
+            else report.dropped('ActionScript 3 classes for unsupported characters', name);
+          }
+        }
+        if (classes.length) records.push({ frame: at, classes });
+      }
+    }
+  }
+  async function keepNestedAvm2() {
+    for (const { symbol, decoded } of nestedAbc) {
+      await keepAvm2(decoded, frame => frame < symbol.durationFrames && { timeline: symbol, at: frame + 1 });
+    }
+  }
+
   if (mode === 'library') {
     await keepLinkage();
     await keepInitScripts();
@@ -1271,14 +1556,20 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
       const type = symbolTable.get(id)?.type;
       if (type === 'Sprite' || type === 'Button') await characterPlan(id, `character ${id}`);
     }
-    if (tags.some(tag => tag?.type === 'DoABC')) report.dropped('ActionScript 3 code');
+    if (tags.some(tag => tag?.type === 'DoABC' || tag?.type === 'SymbolClass')) {
+      const root = await timelineSymbol(shortName(name, 'Imported movie'), buildFramesFromTags(tags), tags, name, { allowEmpty: true });
+      await keepAvm2(tags, () => ({ timeline: root.definition, at: 1 }), root.id);
+    }
+    await keepNestedAvm2();
+    keepFontLibrary();
     const summary = `Imported ${symbols.length} symbol${symbols.length === 1 ? '' : 's'} and ${assets.length} media file${assets.length === 1 ? '' : 's'}.`;
-    return { symbols, assets, scripts, report: report.finish(summary), summary };
+    return { symbols, assets, scripts, report: finishReport(summary), summary, objectCount: objects };
   }
 
   // --- Root timeline into scenes --------------------------------------------
 
   const rootFrames = buildFramesFromTags(tags);
+  rootFrames.length = Math.max(rootFrames.length, header.frameCount ?? 1);
   const sceneTag = tags.find(tag => tag?.type === 'SceneAndFrameLabels');
   const declaredScenes = sceneTag?.scenes?.length ? sceneTag.scenes : [{ offset: 0, name: 'Scene 1' }];
   for (const label of sceneTag?.labels ?? []) {
@@ -1289,11 +1580,11 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
   declaredScenes.forEach((scene, index) => {
     const start = scene.offset | 0;
     const end = Math.max(start + 1, declaredScenes[index + 1]?.offset ?? rootFrames.length);
-    const parts = Math.ceil((end - start) / MAX_FRAMES);
-    if (parts > 1) report.approximated(`Scenes longer than ${MAX_FRAMES} frames (split into parts)`, scene.name);
+    const parts = Math.ceil((end - start) / MAX_TIMELINE_FRAMES);
+    if (parts > 1) report.approximated(`Scenes longer than ${MAX_TIMELINE_FRAMES} frames (split into parts)`, scene.name);
     for (let part = 0; part < parts; part++) {
-      const chunkStart = start + part * MAX_FRAMES;
-      chunks.push({ start: chunkStart, end: Math.min(end, chunkStart + MAX_FRAMES),
+      const chunkStart = start + part * MAX_TIMELINE_FRAMES;
+      chunks.push({ start: chunkStart, end: Math.min(end, chunkStart + MAX_TIMELINE_FRAMES),
         name: shortName(parts > 1 ? `${scene.name || `Scene ${index + 1}`} (${part + 1})` : scene.name, `Scene ${index + 1}`), id: makeId('s') });
     }
   });
@@ -1305,7 +1596,7 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
 
   const scenes = [];
   for (const [index, chunk] of chunks.entries()) {
-    const built = await buildTimeline(rootFrames, tags, { where: chunk.name, maxFrames: MAX_FRAMES, range: chunk });
+    const built = await buildTimeline(rootFrames, tags, { where: chunk.name, maxFrames: MAX_TIMELINE_FRAMES, range: chunk });
     const scene = { ...newTimeline(chunk.name, built.durationFrames), id: chunk.id };
     await built.emit(scene, IDENTITY, {
       resolveFrame(frameIndex) {
@@ -1341,9 +1632,18 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
   }
   await keepLinkage();
   await keepInitScripts(resolveRoot);
-  if (tags.some(tag => tag?.type === 'DoABC')) report.dropped('ActionScript 3 code');
-  if (diagnostics.errors?.length) report.approximated('Parts of the file that could not be decoded');
-
+  await keepAvm2(tags, index => {
+    const position = resolveRoot(index);
+    return position && { timeline: scenes.find(scene => scene.id === position.chunk.id), at: position.frame };
+  });
+  await keepNestedAvm2();
+  keepFontLibrary();
+  if (nativeClasses) {
+    (scenes[0].avm2 ??= []).unshift({ frame: 1, library: libraryId, sourceLength: header.fileLength,
+      sourceHash: createHash('sha256').update(bytes).digest('hex'),
+      symbols: [...partsCache].filter(([id, plan]) => Number.isInteger(id) && plan?.symbol)
+        .map(([id, plan]) => ({ id, symbol: plan.symbol.id })) });
+  }
   const project = { format: PROJECT_FORMAT, version: PROJECT_VERSION, stage, scenes };
   if (symbols.length) project.symbols = symbols;
   if (assets.length) project.assets = assets;
@@ -1353,5 +1653,5 @@ export async function convertSwf(bytes, { name, storeMedia, decompressedLimit = 
   const summary = `Converted ${scenes.length} scene${scenes.length === 1 ? '' : 's'}, ${symbols.length} symbol${symbols.length === 1 ? '' : 's'}, ` +
     `${elementCount} object${elementCount === 1 ? '' : 's'}, ${assets.length} media file${assets.length === 1 ? '' : 's'}, ` +
     `and ${scripts.length} script${scripts.length === 1 ? '' : 's'}.`;
-  return { project, report: report.finish(summary), summary };
+  return { project, report: finishReport(summary), summary, objectCount: objects };
 }

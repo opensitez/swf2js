@@ -47,8 +47,21 @@ function makeTimeline(fixtureFrames = frames, characters = {}, fixtureScript = '
 }
 
 describe('root timeline scenes', () => {
-  it('keeps looping when a stop action runs on the final root frame', () => {
+  it('honors a final-frame stop during normal looping playback and wraps after Play', () => {
     const { main, timeline } = makeTimeline([{}, {}]);
+    main.addFrameScript(1, function () { this.stop(); });
+    timeline.enter();
+    timeline.tick();
+    timeline.tick();
+    expect([timeline.frame, timeline.playing]).toEqual([1, false]);
+    timeline.play();
+    timeline.tick();
+    expect([timeline.frame, timeline.playing]).toEqual([0, true]);
+  });
+
+  it('keeps looping across a final stop when the player explicitly enables the Loop command', () => {
+    const { main, timeline } = makeTimeline([{}, {}]);
+    timeline.overrideFinalStop = true;
     main.addFrameScript(1, function () { this.stop(); });
     timeline.enter();
 
