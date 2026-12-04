@@ -2,7 +2,7 @@
 
 ## Introduction
 
-Swoof Studio is a Flash/Animate-style web animation editor delivered as a local Node.js server (`npm run swoof-studio` or `npx swoof-studio`). It opens in a browser at `http://localhost:4810`. The editor authors `.swoof` JSON project files containing stages, multi-scene timelines, named layers, nested symbol libraries, vector/bitmap/text objects, tweens, and interactive buttons. swoof-studio lives alongside swf2js (the SWF transpiler CLI in `src/`) and swooflib (the Flash-compatible browser runtime in `swooflib/`). The editor uses swooflib for all rendering — it constructs swooflib display objects from the document model at each frame and calls `renderDisplayTree()`. The native project format is `.swoof` JSON. The server stores projects as folders with hashed parts for atomic saves and incremental updates. Rendering is handled by swooflib, the existing Flash-compatible Canvas 2D runtime in the same repository. The editor requires no build step and uses plain ES modules in the browser alongside a Node.js HTTP server.
+Swoof Studio is a Flash/Animate-style web animation editor delivered as a local Node.js server (`npm run studio` from a checkout, or `npx -p swf2js studio`). It opens in a browser at `http://localhost:4810`. The editor authors `.swoof` JSON project files containing stages, multi-scene timelines, named layers, nested symbol libraries, vector/bitmap/text objects, tweens, and interactive buttons. swoof-studio lives alongside swf2js (the SWF transpiler CLI in `swf2js/`) and swooflib (the Flash-compatible browser runtime in `swooflib/`). The editor uses swooflib for all rendering — it constructs swooflib display objects from the document model at each frame and calls `renderDisplayTree()`. The native project format is `.swoof` JSON. The server stores projects as folders with hashed parts for atomic saves and incremental updates. Rendering is handled by swooflib, the existing Flash-compatible Canvas 2D runtime in the same repository. The editor requires no build step and uses plain ES modules in the browser alongside a Node.js HTTP server.
 
 ## Glossary
 
@@ -36,7 +36,7 @@ Swoof Studio is a Flash/Animate-style web animation editor delivered as a local 
 - **Transform**: Affine position, scale, and rotation applied to a Display_Object, backed by swooflib `Matrix`.
 - **Color_Transform**: Per-channel multiply/offset color adjustment applied to an Instance, backed by swooflib `ColorTransform`.
 - **Gradient**: A linear or radial color gradient used as a fill in a Shape.
-- **swf2js**: The SWF parser and decoder in the sibling `src/` directory used for SWF import.
+- **swf2js**: The SWF parser and decoder in the sibling `swf2js/` directory used for SWF import.
 - **swooflib**: The Flash-compatible browser runtime in the sibling `swooflib/` directory used for Preview_Mode rendering.
 - **HTML_Bundle**: A self-contained HTML/JS export produced by the swf2js transpile pipeline.
 - **Journal**: An append-only NDJSON file of JSON Patch entries recording edits since the last explicit save, enabling recovery after a crash or closed tab.
@@ -264,7 +264,7 @@ Swoof Studio is a Flash/Animate-style web animation editor delivered as a local 
 
 #### Acceptance Criteria
 
-1. WHEN the user uploads a `.swf` file through the Editor, THE Server SHALL pass the file data to the swf2js `src/parser` and `src/decoder` modules to extract the SWF payload.
+1. WHEN the user uploads a `.swf` file through the Editor, THE Server SHALL pass the file data to the swf2js `swf2js/parser` and `swf2js/decoder` modules to extract the SWF payload.
 2. THE Server SHALL map SWF timeline frames, shapes, bitmaps, text fields, and symbol definitions to their equivalent Project JSON structures.
 3. WHEN SWF import completes, THE Server SHALL return the populated Project JSON to the Editor and open it as a new Project.
 4. THE Server SHALL map SWF features to Project JSON as follows: root timeline frames → Scene keyframes; DefineSprite → Symbol definition; solid fills and strokes → Shape fill/stroke; two-stop gradients → Gradient fill; bitmaps → Bitmap Assets; DefineEditText → TextField; DefineButton Up state → SimpleButton; DefineSound + StartSound → Audio_Clip; clipDepth masks → Mask references; blur/glow/drop-shadow filters → element effects; constant AVM1 stop/play/goto actions → Frame_Events; all other AVM1 bytecode → Script entries preserved at their attachment point with a readable JavaScript rendering.
@@ -281,7 +281,7 @@ Swoof Studio is a Flash/Animate-style web animation editor delivered as a local 
 
 #### Acceptance Criteria
 
-1. THE Server SHALL start with the command `npm run swoof-studio` or `npx swoof-studio` and listen on TCP port 4810.
+1. THE Server SHALL start with the command `npm run studio` or `npx -p swf2js studio` and listen on TCP port 4810.
 2. THE Server SHALL serve the Editor's HTML, CSS, and ES-module JavaScript files as static assets from the `studio/` directory.
 3. THE Server SHALL expose a REST API for project CRUD operations: list projects, create project, read project by ID, update project by ID (with If-Match revision check), and delete project by ID.
 4. THE Server SHALL expose a REST endpoint that accepts a multipart file upload and stores the file as an Asset in the Projects_Dir.

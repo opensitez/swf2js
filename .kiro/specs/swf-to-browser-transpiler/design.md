@@ -8,7 +8,7 @@ The core approach is **static transpilation**: the tool parses SWF structure and
 
 The project is plain JavaScript (ES modules, `"type":"module"`). There is no TypeScript and no build step for the CLI. esbuild is used only to assemble swflib — the browser-side Flash API shim — into `swoof.js`.
 
-Both ActionScript 2 (AVM1, SWF versions 1–8) and ActionScript 3 (AVM2, SWF versions 9+) are in scope. The binary name is `swf2js` (`package.json` → `bin.swf2js = src/cli.js`).
+Both ActionScript 2 (AVM1, SWF versions 1–8) and ActionScript 3 (AVM2, SWF versions 9+) are in scope. The binary name is `swf2js` (`package.json` → `bin.swf2js = swf2js/cli.js`).
 
 ---
 
@@ -31,10 +31,10 @@ flowchart LR
 | **Parse** | Raw bytes | `SwfDocument` (header + ordered `RawTag[]`) | Binary framing, compression (FWS/CWS/ZWS), tag boundaries |
 | **Decode** | `SwfDocument` | typed `Tag[]` + `SymbolTable` | Type-safe tag structs, character registration, shape/button decode |
 | **Transpile** | Typed tags + `SymbolTable` | `CompiledActionScript` + serialized timeline data | AVM1/AVM2 semantics → ES2020, timeline frame/character tables |
-| **Assemble** | `src/runtime/swflib/` ES modules | `swoof.js` IIFE | esbuild bundles Flash API shim for the browser |
+| **Assemble** | `swooflib/` ES modules | `swoof.js` IIFE | esbuild bundles Flash API shim for the browser |
 | **Emit** | All transpiler outputs | `index.html`, `swoof.js`, `bundle.js`, `assets/` | Bundle assembly, asset encoding, HTML boilerplate |
 
-The CLI (`src/cli.js`) orchestrates the pipeline for each input file and owns error collection and exit-code logic.
+The CLI (`swf2js/cli.js`) orchestrates the pipeline for each input file and owns error collection and exit-code logic.
 
 ---
 
@@ -43,7 +43,7 @@ The CLI (`src/cli.js`) orchestrates the pipeline for each input file and owns er
 ### Module layout
 
 ```
-src/
+swf2js/
   cli.js                          # Entry point, argument parsing, pipeline orchestration
   parser/
     bit-reader.js                 # BitReader: readUB/SB/FB, RECT, Matrix, RGB/RGBA
@@ -72,17 +72,17 @@ src/
   emitter/
     asset-encoder.js              # JPEG fix, PNG from RGBA, sound segments, base64/data-URI
     font-encoder.js               # SWF glyph paths → WOFF/TTF bytes for FontFace
-    timeline-data-codec.js        # encodeTimelineDataScript(), openPackedTimeline()
+    movie-data-codec.js           # encodeMovieDataScript(), openPackedMovieData()
     embedded-swf.js               # embeddedSwfFactorySource(), companionSwfKey()
-    bundle-emitter.js             # emit() → index.html + swoof.js + bundle.js + assets/
+    bundle-emitter.js             # emit() → index.html + movie-data.js + bundle.js + assets/ + swoof.js (or shared ../swoof.js)
   runtime/
     index.js                      # Re-exports SWFLIB_SOURCE, AVM1_*/AVM2_* stubs/bootstraps
     avm1-runtime.js               # AVM1_RUNTIME_STUB/BOOTSTRAP/FACTORY_SOURCE, clip event map
     avm2-runtime.js               # AVM2_RUNTIME_STUB/BOOTSTRAP, createAvm2Runtime()
     movie-runtime.js              # installMovieRuntime(): asset loading, mountMovie(), scene anchors
     embedded-movie-runtime.js     # createEmbeddedMovieRuntime()
-    swflib/
-      assemble.js                 # assembleSwflibSource() — esbuild IIFE → swoof.js
+    assemble-swooflib.js          # assembleSwflibSource() — esbuild IIFE of ../../swooflib → swoof.js
+  ../swooflib/                    # (repository root) player modules, shared with Studio
       builtins.js                 # Entry point: imports all modules, exports asPackages + builtins
       flash.js                    # flashPackageTree() — full flash.* package tree wired to globalThis
       display.js                  # DisplayObject, DisplayObjectContainer, InteractiveObject
@@ -135,7 +135,7 @@ src/
 All types are JSDoc-annotated plain JavaScript. There is no TypeScript compilation step.
 
 ```javascript
-// parser output — src/model/swf-document.js
+// parser output — swf2js/model/swf-document.js
 /**
  * @typedef {Object} SwfDocument
  * @property {SwfHeader} header
@@ -160,14 +160,14 @@ All types are JSDoc-annotated plain JavaScript. There is no TypeScript compilati
  * @property {number} offset    // byte offset in decompressed body
  */
 
-// decode output — src/decoder/symbol-table.js
+// decode output — swf2js/decoder/symbol-table.js
 class SymbolTable {
   get(id)             // → DecodedCharacter | undefined
   set(id, char)       // void
   ids()               // → number[]
 }
 
-// actionscript coordinator output — src/transpiler/actionscript.js
+// actionscript coordinator output — swf2js/transpiler/actionscript.js
 /**
  * @typedef {Object} CompiledActionScript
  * @property {Array<{ frameIndex: number, spriteId?: number, jsSource: string }>} avm1Scripts
@@ -178,7 +178,7 @@ class SymbolTable {
  * @property {boolean} needsSwflib
  */
 
-// diagnostics — src/util/diagnostics.js
+// diagnostics — swf2js/util/diagnostics.js
 /**
  * @typedef {Object} Diagnostic
  * @property {"warning"|"error"} level
@@ -215,7 +215,7 @@ The rendering target is **Canvas 2D only** — there is no WebGL path. `swflib/r
 ### CLI interface
 
 ```
-bin name: swf2js   (package.json → "bin": { "swf2js": "src/cli.js" })
+bin name: swf2js   (package.json → "bin": { "swf2js": "swf2js/cli.js" })
 
 Options:
   <file.swf> ...            One or more input SWF paths (glob patterns supported)
@@ -225,8 +225,11 @@ Options:
   --inspect                 Pretty-print parse output instead of transpiling
   --actionscript            Print transpiled ActionScript JS to stdout
   --swoof file|split        Bundle layout: single swoof.js (default) or split ES modules
-  --pack-timeline           Force gzip-packed timeline-data.js
-  --plain-timeline          Force plain JSON timeline-data.js
+  --standalone              Copy swoof.js into each movie folder even in batch runs (default: batch runs share one)
+  --pack-timeline           Force gzip-packed movie-data.js
+  --plain-timeline          Force plain JSON movie-data.js
+  --readable                Unminified output
+  --wav-audio               WAV instead of compact ADPCM / MP3 audio
   --omit-embedded-swf-bytes Strip SWF bytes from binary-data.js
   --companion-swf <url>     Register a package-relative companion SWF
   --blank-companion-swf <u> Register a blank stub for a companion SWF URL
@@ -268,16 +271,18 @@ The `--swoof split` mode replaces the single `swoof.js` with a `swoof/` director
 
 ### swflib assembly
 
-`src/runtime/swflib/assemble.js` runs esbuild synchronously during the Emit stage. It bundles `swflib/builtins.js` and all its ES module imports into a single browser IIFE (`format: 'iife'`, `target: 'es2020'`). The resulting source string is written as `swoof.js` alongside `index.html`. All `flash.*` package names are installed on `globalThis` by `swflib/flash.js` at load time.
+`swf2js/runtime/assemble-swooflib.js` runs esbuild synchronously during the Emit stage. It bundles `swooflib/builtins.js` and all its ES module imports into a single browser IIFE (`format: 'iife'`, `target: 'es2020'`). The resulting source string is written as `swoof.js` beside `index.html` for a single movie. When one run converts several movies into the same folder, it is written once in that folder and shared (`--standalone` keeps a copy per movie). All `flash.*` package names are installed on `globalThis` by `swooflib/flash.js` at load time.
 
 ### bundle.js structure
 
 `bundle.js` is generated by `bundle-emitter.js` and contains four sections:
 
 1. **Movie descriptor** — JSON object with stage dimensions, frame rate, background color, asset manifest, symbol classes, and export assets, passed to `mountMovie()`.
-2. **Timeline data** — either inlined as `timelineData: { frames: ..., characters: ..., frameCount: ..., scenes: ... }` or referenced externally via `timeline-data.js` (plain JSON or gzip-packed base64, decoded by `openPackedTimeline()`).
+2. **Timeline data** — either inlined as `timelineData: { frames: ..., characters: ..., frameCount: ..., scenes: ... }` or, for CLI output, kept in `movie-data.js` together with the movie descriptor (plain JSON or gzip-packed base64 with deflated geometry pieces, decoded by `openPackedMovieData()`).
 3. **ActionScript** — transpiled AVM1 function registrations and/or AVM2 ES6 class declarations, preceded by the appropriate AVM1/AVM2 runtime bootstrap stubs.
 4. **Movie installer** — a `mountMovie(movie, installScripts)` call that wires everything to the swflib runtime.
+
+> **Planned replacement:** [compact-bundle-format](../compact-bundle-format/design.md) replaces `bundle.js` and `timeline-data.js` with a manifest plus content-addressed chunks. It stores each definition once, encodes geometry as path streams, and loads chunks on demand. Large movies currently exceed browser limits: shapes expand about 10× into JSON, and clip handlers are emitted once per placement.
 
 ---
 
@@ -285,7 +290,7 @@ The `--swoof split` mode replaces the single `swoof.js` with a `swoof/` director
 
 ### SWF document model
 
-Defined in `src/model/swf-document.js` as JSDoc typedefs:
+Defined in `swf2js/model/swf-document.js` as JSDoc typedefs:
 
 ```javascript
 /**
@@ -380,7 +385,7 @@ The `DF2` flags (from `avm1-ir.js`) control register preloading for `DefineFunct
 ### Codec-handler registry
 
 ```javascript
-// src/runtime/swflib/sound.js
+// swooflib/sound.js
 class SoundMixer {
   static registerCodec(codecId, handler)   // handler: (Uint8Array) → Promise<AudioBuffer>
   static lookupCodec(codecId)              // → handler | undefined
@@ -532,7 +537,7 @@ Diagnostics accumulate in a `DiagnosticsCollector` throughout the pipeline. At t
 
 ### Unit tests
 
-150+ test files live in `src/__tests__/`. Unit tests cover specific examples and edge cases for each module in isolation:
+150+ test files live in `swf2js/__tests__/`. Unit tests cover specific examples and edge cases for each module in isolation:
 
 - **`swf-parser.js`**: header parsing, each compression type (FWS/CWS/ZWS), tag boundary edge cases (zero-length tags, long-form tag headers, truncated tag bodies), version out-of-range.
 - **`tag-decoder.js`**: each tag type code maps to the correct typed struct; unknown tag code produces `UnknownTag`.
@@ -566,7 +571,7 @@ Each property test is tagged with a comment in the following format:
 
 ### Integration tests
 
-Integration tests in `src/__tests__/integration/corpus.test.js` run the full pipeline against the demo SWFs under `demos/` and the broader SWF corpus:
+Integration tests in `swf2js/__tests__/integration/corpus.test.js` run the full pipeline against the demo SWFs under `demos/` and the broader SWF corpus:
 
 - Every `.swf` file parses without an unhandled exception (Requirement 1.8).
 - Every `.swf` file decodes without data-boundary violations (Requirement 2.4).
@@ -603,4 +608,4 @@ Key facts from the SWF-19 specification that inform the parser design:
 - **Matrix**: Bit-packed with optional scale, rotate, and translate components; each component group is preceded by a presence flag bit.
 - **AVM1 bytecode**: Variable-length instruction stream in `DoAction` / `DoInitAction` / `DefineButton` data. Instructions with a length field use a UI16 body length immediately after the opcode byte. Terminated by opcode `0x00`.
 - **ABC (AVM2)**: Complete method bodies with verified typed bytecode; must be parsed per the AVM2 specification before transpilation. Each method body carries a maximum-stack-depth hint and a local-variable count.
-- **Compression**: CWS uses zlib (deflate); ZWS uses LZMA. The decompressor in `src/parser/decompressor.js` uses Node.js's built-in `zlib` module for deflate and the `lzma-js` npm package for LZMA.
+- **Compression**: CWS uses zlib (deflate); ZWS uses LZMA. The decompressor in `swf2js/parser/decompressor.js` uses Node.js's built-in `zlib` module for deflate and the `lzma-js` npm package for LZMA.

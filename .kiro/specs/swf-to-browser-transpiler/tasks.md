@@ -21,13 +21,13 @@ Binary name: `swf2js`. Browser runtime: `swoof.js` (swflib IIFE) + `bundle.js` (
 
 ### 2. SWF binary parser
 
-- [x] 2.1 Implement `src/parser/bit-reader.js` — `readUB`, `readSB`, `readFB`, `RECT`, `Matrix`, `RGB`/`RGBA`
+- [x] 2.1 Implement `swf2js/parser/bit-reader.js` — `readUB`, `readSB`, `readFB`, `RECT`, `Matrix`, `RGB`/`RGBA`
   - _Requirements: 1.1_
 
-- [x] 2.2 Implement `src/parser/decompressor.js` — FWS passthrough, CWS (zlib via Node `zlib`), ZWS (LZMA via `lzma-js`)
+- [x] 2.2 Implement `swf2js/parser/decompressor.js` — FWS passthrough, CWS (zlib via Node `zlib`), ZWS (LZMA via `lzma-js`)
   - _Requirements: 1.2, 1.3, 1.4_
 
-- [x] 2.3 Implement `src/parser/swf-parser.js` — `parse(bytes) → { doc, diagnostics }`
+- [x] 2.3 Implement `swf2js/parser/swf-parser.js` — `parse(bytes) → { doc, diagnostics }`
   - Header fields: signature, version, fileLength, frameSize, frameRate, frameCount
   - Tag boundary loop with long-form tag header support
   - Version-out-of-range warning; tag boundary overrun error + skip
@@ -38,20 +38,20 @@ Binary name: `swf2js`. Browser runtime: `swoof.js` (swflib IIFE) + `bundle.js` (
 
 ### 3. Tag decoder
 
-- [x] 3.1 Define `src/decoder/tag-types.js` — TAG constants and JSDoc typedefs for all tag shapes
+- [x] 3.1 Define `swf2js/decoder/tag-types.js` — TAG constants and JSDoc typedefs for all tag shapes
   - _Requirements: 2.1, 2.2_
 
-- [x] 3.2 Implement `src/decoder/symbol-table.js` — `SymbolTable` class (`get`, `set`, `ids`)
+- [x] 3.2 Implement `swf2js/decoder/symbol-table.js` — `SymbolTable` class (`get`, `set`, `ids`)
   - _Requirements: 2.1_
 
-- [x] 3.3 Implement `src/decoder/shape-decoder.js` — `decodeShape()`, `decodeMorphShape()` for DefineShape 1–4 and DefineMorphShape 1–2
+- [x] 3.3 Implement `swf2js/decoder/shape-decoder.js` — `decodeShape()`, `decodeMorphShape()` for DefineShape 1–4 and DefineMorphShape 1–2
   - All fill styles, line styles, edge records
   - _Requirements: 2.1, 7.7_
 
-- [x] 3.4 Implement `src/decoder/button-decoder.js` — `decodeButton()` for DefineButton 1–2 (hit areas, state records, action bytecode)
+- [x] 3.4 Implement `swf2js/decoder/button-decoder.js` — `decodeButton()` for DefineButton 1–2 (hit areas, state records, action bytecode)
   - _Requirements: 2.1_
 
-- [x] 3.5 Implement `src/decoder/tag-decoder.js` — `decode(doc, diag) → { tags, symbolTable }`
+- [x] 3.5 Implement `swf2js/decoder/tag-decoder.js` — `decode(doc, diag) → { tags, symbolTable }`
   - All Define* character tags registered by character ID
   - All control tags decoded to typed structs
   - Unknown tag codes produce `UnknownTag` + diagnostic warning
@@ -61,7 +61,7 @@ Binary name: `swf2js`. Browser runtime: `swoof.js` (swflib IIFE) + `bundle.js` (
 
 ### 4. Pretty-printer
 
-- [x] 4.1 Implement `src/pretty-printer/pretty-printer.js` — `prettyPrint(doc, symbolTable): string`
+- [x] 4.1 Implement `swf2js/pretty-printer/pretty-printer.js` — `prettyPrint(doc, symbolTable): string`
   - Header fields, ordered tag list with type name and key fields
   - Character-definition tags include character ID; PlaceObject includes depth, character ID, matrix
   - Wire to `--inspect` CLI flag
@@ -71,21 +71,21 @@ Binary name: `swf2js`. Browser runtime: `swoof.js` (swflib IIFE) + `bundle.js` (
 
 ### 5. AVM1 transpiler
 
-- [x] 5.1 Implement `src/transpiler/avm1/avm1-opcodes.js` — OP constants and `HAS_LENGTH` set
+- [x] 5.1 Implement `swf2js/transpiler/avm1/avm1-opcodes.js` — OP constants and `HAS_LENGTH` set
   - _Requirements: 4.2_
 
-- [x] 5.2 Implement `src/transpiler/avm1/avm1-ir.js` — `BasicBlock` typedef, DF2 flags, register preload helpers, IR expression tags
+- [x] 5.2 Implement `swf2js/transpiler/avm1/avm1-ir.js` — `BasicBlock` typedef, DF2 flags, register preload helpers, IR expression tags
   - _Requirements: 4.4_
 
-- [x] 5.3 Implement `src/transpiler/avm1/avm1-transpiler.js` — Pass 1: bytecode → `BasicBlock` list + `transpileAvm1WithMeta()`
+- [x] 5.3 Implement `swf2js/transpiler/avm1/avm1-transpiler.js` — Pass 1: bytecode → `BasicBlock` list + `transpileAvm1WithMeta()`
   - All AVM1 opcodes from Requirements 4.2; unsupported opcodes emit JS `throw`
   - Register model: `DefineFunction2` register array → JS local array of declared length
   - _Requirements: 4.1–4.4_
 
-- [x] 5.4 Implement `src/transpiler/avm1/avm1-rewrite.js` — Pass 2: scope-chain simplification, prototype-to-class lifting, `_root` threading
+- [x] 5.4 Implement `swf2js/transpiler/avm1/avm1-rewrite.js` — Pass 2: scope-chain simplification, prototype-to-class lifting, `_root` threading
   - _Requirements: 4.5_
 
-- [x] 5.5 Implement `src/transpiler/cfg-structurer.js` — Pass 3 (shared AVM1 + AVM2): CFG → structured ES2020 (`if`/`else`, `while`, `do-while`, `switch`), `switch(_pc)` fallback for irreducible graphs
+- [x] 5.5 Implement `swf2js/transpiler/cfg-structurer.js` — Pass 3 (shared AVM1 + AVM2): CFG → structured ES2020 (`if`/`else`, `while`, `do-while`, `switch`), `switch(_pc)` fallback for irreducible graphs
   - Dominators, post-dominators, natural loop detection
   - _Requirements: 4.6, 5.6_
 
@@ -93,23 +93,23 @@ Binary name: `swf2js`. Browser runtime: `swoof.js` (swflib IIFE) + `bundle.js` (
 
 ### 6. AVM2 transpiler
 
-- [x] 6.1 Implement `src/transpiler/avm2/abc-reader.js` — full ABC constant pool, methods, classes, bodies per AVM2 spec
+- [x] 6.1 Implement `swf2js/transpiler/avm2/abc-reader.js` — full ABC constant pool, methods, classes, bodies per AVM2 spec
   - _Requirements: 5.1_
 
-- [x] 6.2 Implement `src/transpiler/avm2/avm2-transpiler.js` — `transpileAvm2(abcData, diag) → ES6 class declarations`
+- [x] 6.2 Implement `swf2js/transpiler/avm2/avm2-transpiler.js` — `transpileAvm2(abcData, diag) → ES6 class declarations`
   - All AVM2 instructions from Requirements 5.2; unsupported instructions emit JS `throw`
   - Multiname → JS property access preserving local-name component
   - AVM2 class hierarchy → ES6 `extends` with equivalent method bodies
   - _Requirements: 5.1–5.6_
 
-- [x] 6.3 Implement `src/runtime/avm2-runtime.js` — class system wiring, multiname resolution, E4X, ByteArray domain memory, `applytype` (Vector.\<T\>)
+- [x] 6.3 Implement `swf2js/runtime/avm2-runtime.js` — class system wiring, multiname resolution, E4X, ByteArray domain memory, `applytype` (Vector.\<T\>)
   - _Requirements: 5.4_
 
 ---
 
 ### 7. ActionScript coordinator
 
-- [x] 7.1 Implement `src/transpiler/actionscript.js` — `transpileActionScript(tags, diag)` coordinator
+- [x] 7.1 Implement `swf2js/transpiler/actionscript.js` — `transpileActionScript(tags, diag)` coordinator
   - Iterates decoded tags; dispatches DoAction / DoInitAction → AVM1; DoABC → AVM2
   - Handles clip events and button action bytecode
   - Assembles `CompiledActionScript.fullJs`
@@ -119,11 +119,11 @@ Binary name: `swf2js`. Browser runtime: `swoof.js` (swflib IIFE) + `bundle.js` (
 
 ### 8. Timeline and display list
 
-- [x] 8.1 Implement `src/transpiler/timeline/display-list.js` — `buildDisplayList()`, `buildSymbolClasses()`, `buildExportAssets()`
+- [x] 8.1 Implement `swf2js/transpiler/timeline/display-list.js` — `buildDisplayList()`, `buildSymbolClasses()`, `buildExportAssets()`
   - Processes ShowFrame, PlaceObject 1–3, RemoveObject 1–2, FrameLabel, SetBackgroundColor, SymbolClass, ExportAssets
   - _Requirements: 6.1–6.10_
 
-- [x] 8.2 Implement `src/transpiler/timeline/timeline-codegen.js` — `generateTimelineEngine()`, `serializeTimelineData()`, hit-test, stroke, morph helpers
+- [x] 8.2 Implement `swf2js/transpiler/timeline/timeline-codegen.js` — `generateTimelineEngine()`, `serializeTimelineData()`, hit-test, stroke, morph helpers
   - Named anchor publishing to `window.location.hash`
   - Frame-rate scheduling via `requestAnimationFrame`
   - _Requirements: 6.1–6.10_
@@ -132,54 +132,54 @@ Binary name: `swf2js`. Browser runtime: `swoof.js` (swflib IIFE) + `bundle.js` (
 
 ### 9. swflib — Flash API shim
 
-- [x] 9.1 Implement `src/runtime/swflib/display.js`, `graphics.js`, `bitmap.js`, `bitmap-image.js`, `loader.js`
+- [x] 9.1 Implement `swf2js/runtime/swflib/display.js`, `graphics.js`, `bitmap.js`, `bitmap-image.js`, `loader.js`
   - `flash.display` package: DisplayObject, DisplayObjectContainer, InteractiveObject, Sprite, MovieClip, Shape, SimpleButton, Bitmap, BitmapData, Loader, LoaderInfo
   - _Requirements: 13.1_
 
-- [x] 9.2 Implement `src/runtime/swflib/events.js`
+- [x] 9.2 Implement `swf2js/runtime/swflib/events.js`
   - `flash.events` package: EventDispatcher, Event, MouseEvent, KeyboardEvent, TouchEvent, TimerEvent, IOErrorEvent, ProgressEvent, and 15 subclasses
   - _Requirements: 13.2_
 
-- [x] 9.3 Implement `src/runtime/swflib/geom.js`, `matrix3d.js`, `transform.js`, `projection.js`
+- [x] 9.3 Implement `swf2js/runtime/swflib/geom.js`, `matrix3d.js`, `transform.js`, `projection.js`
   - `flash.geom` package: Matrix, Point, Rectangle, ColorTransform, Transform, Vector3D, Matrix3D, PerspectiveProjection
   - _Requirements: 13.3_
 
-- [x] 9.4 Implement `src/runtime/swflib/sound.js`
+- [x] 9.4 Implement `swf2js/runtime/swflib/sound.js`
   - `flash.media` package: Sound, SoundChannel, SoundMixer (with codec registry), SoundTransform, ID3Info
   - MP3 codec handler registered at startup; ADPCM/PCM/Nellymoser/Speex fall back to silent substitute
   - _Requirements: 13.4, 9.3, 9.4_
 
-- [x] 9.5 Implement `src/runtime/swflib/text-field.js`, `text.js`, `text-paint.js`, `glyph-metrics.js`
+- [x] 9.5 Implement `swf2js/runtime/swflib/text-field.js`, `text.js`, `text-paint.js`, `glyph-metrics.js`
   - `flash.text` package: TextField, TextFormat, Font, StyleSheet, TextLineMetrics
   - _Requirements: 13.5_
 
-- [x] 9.6 Implement `src/runtime/swflib/filters.js`
+- [x] 9.6 Implement `swf2js/runtime/swflib/filters.js`
   - `flash.filters` package: DropShadowFilter, GlowFilter, BlurFilter, ColorMatrixFilter, ConvolutionFilter, DisplacementMapFilter, BevelFilter, GradientBevelFilter, GradientGlowFilter, BitmapFilter base
   - _Requirements: 13.6_
 
-- [x] 9.7 Implement `src/runtime/swflib/bytearray.js`, `dictionary.js`, `system.js`
+- [x] 9.7 Implement `swf2js/runtime/swflib/bytearray.js`, `dictionary.js`, `system.js`
   - `flash.utils`: ByteArray, Dictionary, Timer
   - `flash.system`: Capabilities, System, Security, ExternalInterface, ApplicationDomain
   - `flash.net`: URLLoader, URLRequest, LocalConnection, SharedObject, Socket
   - _Requirements: 13.7, 13.8, 13.9_
 
-- [x] 9.8 Implement `src/runtime/swflib/stage.js`, `stage-ref.js`, `context-menu.js`
+- [x] 9.8 Implement `swf2js/runtime/swflib/stage.js`, `stage-ref.js`, `context-menu.js`
   - `flash.ui`: ContextMenu, Keyboard, Mouse, Multitouch; AVM1 global stubs: Key, Mouse (AS2), Stage, Color, MovieClipLoader, Sound (AS2), TextField (AS2), XML (AS2)
   - _Requirements: 13.10, 13.12_
 
-- [x] 9.9 Implement `src/runtime/swflib/xml.js`
+- [x] 9.9 Implement `swf2js/runtime/swflib/xml.js`
   - `flash.xml` package: XML, XMLList, XMLDocument; AS3 E4X operators (`..`, `@`, `.*`)
   - _Requirements: 13.11_
 
-- [x] 9.10 Implement `src/runtime/swflib/render.js`
+- [x] 9.10 Implement `swf2js/runtime/swflib/render.js`
   - Canvas 2D renderer: shapes, gradients (linear, radial, focal), bitmap fills, morph shape interpolation, color transforms, masks (clip depth), all nine filters, 2D/3D transforms
   - _Requirements: 7.1–7.6_
 
-- [x] 9.11 Implement `src/runtime/swflib/input.js`, `pointer-bridge.js`, `sprite-drag.js`, `cursor-flag.js`, `inherit.js`, `marks.js`, `host.js`
+- [x] 9.11 Implement `swf2js/runtime/swflib/input.js`, `pointer-bridge.js`, `sprite-drag.js`, `cursor-flag.js`, `inherit.js`, `marks.js`, `host.js`
   - Input routing, mouse/touch bridge, startDrag/stopDrag, cursor management, AVM1 prototype chain helpers, internal type marks
   - _Requirements: 13.1_
 
-- [x] 9.12 Implement `src/runtime/swflib/flash.js`, `builtins.js`, `assemble.js`
+- [x] 9.12 Implement `swf2js/runtime/swflib/flash.js`, `builtins.js`, `assemble.js`
   - `flashPackageTree()` wires full `flash.*` tree onto `globalThis`
   - `assembleSwflibSource()` runs esbuild synchronously → `swoof.js` IIFE
   - _Requirements: 13.13, 13.14_
@@ -188,36 +188,36 @@ Binary name: `swf2js`. Browser runtime: `swoof.js` (swflib IIFE) + `bundle.js` (
 
 ### 10. Movie runtime
 
-- [x] 10.1 Implement `src/runtime/movie-runtime.js` — `installMovieRuntime()`: `mountMovie()` lifecycle, asset loading, document class boot, scene navigation with named URL-hash anchors
+- [x] 10.1 Implement `swf2js/runtime/movie-runtime.js` — `installMovieRuntime()`: `mountMovie()` lifecycle, asset loading, document class boot, scene navigation with named URL-hash anchors
   - _Requirements: 6.1, 6.10, 11.5_
 
-- [x] 10.2 Implement `src/runtime/embedded-movie-runtime.js` — `createEmbeddedMovieRuntime()`
+- [x] 10.2 Implement `swf2js/runtime/embedded-movie-runtime.js` — `createEmbeddedMovieRuntime()`
   - _Requirements: 14.1–14.5_
 
-- [x] 10.3 Implement `src/runtime/index.js` — re-exports `SWFLIB_SOURCE`, `AVM1_*` and `AVM2_*` stubs/bootstraps
+- [x] 10.3 Implement `swf2js/runtime/index.js` — re-exports `SWFLIB_SOURCE`, `AVM1_*` and `AVM2_*` stubs/bootstraps
   - _Requirements: 4.5, 5.4_
 
 ---
 
 ### 11. Emitter
 
-- [x] 11.1 Implement `src/emitter/asset-encoder.js` — JPEG fix, PNG from RGBA, sound segment reconstruction, base64/data-URI helpers
+- [x] 11.1 Implement `swf2js/emitter/asset-encoder.js` — JPEG fix, PNG from RGBA, sound segment reconstruction, base64/data-URI helpers
   - Bitmap assets written as PNG or JPEG with optional companion alpha PNG
   - MP3 audio assets written to `assets/`; non-MP3 codecs produce silent substitute + structured warning
   - _Requirements: 8.1–8.4, 9.1–9.5_
 
-- [x] 11.2 Implement `src/emitter/font-encoder.js` — SWF glyph paths → browser FontFace-compatible WOFF/TTF bytes
+- [x] 11.2 Implement `swf2js/emitter/font-encoder.js` — SWF glyph paths → browser FontFace-compatible WOFF/TTF bytes
   - DefineFont4 raw bytes passed through directly
   - _Requirements: 10.4, 10.5_
 
-- [x] 11.3 Implement `src/emitter/timeline-data-codec.js` — `encodeTimelineDataScript()`, `openPackedTimeline()`
+- [x] 11.3 Implement `swf2js/emitter/timeline-data-codec.js` — `encodeTimelineDataScript()`, `openPackedTimeline()`
   - Plain JSON mode and gzip-packed base64 mode (--pack-timeline / --plain-timeline)
   - _Requirements: 6.9_
 
-- [x] 11.4 Implement `src/emitter/embedded-swf.js` — `embeddedSwfFactorySource()`, `companionSwfKey()`
+- [x] 11.4 Implement `swf2js/emitter/embedded-swf.js` — `embeddedSwfFactorySource()`, `companionSwfKey()`
   - _Requirements: 14.1–14.5_
 
-- [x] 11.5 Implement `src/emitter/bundle-emitter.js` — `emit()` orchestrator
+- [x] 11.5 Implement `swf2js/emitter/bundle-emitter.js` — `emit()` orchestrator
   - Writes `index.html` (canvas sized to stage, correct background color, aspect-ratio scaling, ordered `<script>` tags)
   - Writes `swoof.js`, `bundle.js` (four sections: movie descriptor, timeline data, ActionScript, installer), `assets/`
   - Basename collision resolution via `usedNames` Set (`_2`, `_3`, …)
@@ -228,7 +228,7 @@ Binary name: `swf2js`. Browser runtime: `swoof.js` (swflib IIFE) + `bundle.js` (
 
 ### 12. CLI
 
-- [x] 12.1 Implement `src/cli.js`
+- [x] 12.1 Implement `swf2js/cli.js`
   - Positional `.swf` arguments (glob patterns supported)
   - `--output-dir`, `--verbose`, `--warn-unknown`, `--version`, `--inspect`, `--actionscript`, `--swoof file|split`, `--pack-timeline`, `--plain-timeline`, `--omit-embedded-swf-bytes`, `--companion-swf`, `--blank-companion-swf`
   - Per-file error collection; exit code 0 (all ok) / 1 (any failure)
@@ -350,7 +350,7 @@ Binary name: `swf2js`. Browser runtime: `swoof.js` (swflib IIFE) + `bundle.js` (
 ### 18. Integration test runner (required)
 
 - [ ] 18.1 Update integration corpus test runner
-  - Edit `src/__tests__/integration/corpus.test.js` to reference current demo SWFs under `demos/`
+  - Edit `swf2js/__tests__/integration/corpus.test.js` to reference current demo SWFs under `demos/`
   - Assert every emitted `bundle.js` parses without syntax errors under acorn (ES2020)
   - Assert every emitted `index.html` contains a `<canvas>` sized to the SWF stage dimensions
   - _Requirements: 1.8, 2.4, 11.8_

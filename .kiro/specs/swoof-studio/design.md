@@ -6,7 +6,7 @@ Swoof Studio is a Flash/Animate-style web animation editor that runs as a local 
 
 The editor authors `.swoof` JSON project files. These files encode stage settings, multi-scene timelines, nested symbol libraries, vector/bitmap/text display objects, motion tweens, interactive buttons, and frame labels in a single UTF-8 document. Rendering for both the authoring canvas and Preview Mode is provided by **swooflib** — the existing Flash-compatible Canvas 2D runtime in the same repository.
 
-swoof-studio lives alongside swf2js (the SWF transpiler CLI in `src/`) and swooflib (the Flash-compatible browser runtime in `swooflib/`). The editor never builds the display tree directly — it always goes through the adapter in `canvas.js`, which is the only browser module that imports swooflib.
+swoof-studio lives alongside swf2js (the SWF transpiler CLI in `swf2js/`) and swooflib (the Flash-compatible browser runtime in `swooflib/`). The editor never builds the display tree directly — it always goes through the adapter in `canvas.js`, which is the only browser module that imports swooflib.
 
 ### Design Principles
 
@@ -170,7 +170,7 @@ Tags with no mapping (AVM1/AVM2 scripts, filters, blend modes, sound) are record
 export async function* exportProject(project, format, projectsDir) { … }
 ```
 
-For **HTML Bundle**: passes the project through `src/emitter/bundle-emitter.js` and streams the resulting HTML file.
+For **HTML Bundle**: passes the project through `swf2js/emitter/bundle-emitter.js` and streams the resulting HTML file.
 
 For **ZIP Archive**: uses the Node.js `node:zlib` / `node:stream` pipeline or a pure-JS zip writer (no native addon) to package the `.swoof` file and all referenced Asset files.
 
@@ -222,7 +222,7 @@ Inspector field validation and coercion helpers. Ensures numeric inputs are vali
 
 #### `studio/src/scripts.js`
 
-AVM1 script store: bytecode (base64) + readable JS + attachment points. When the SWF import pipeline encounters an AVM1 block that is not a constant stop/play/goto, `swf-import.js` stores the original bytecode (base64) and SWF version in the project's `scripts` table, keyed by a content hash so identical bytecode is stored once. It calls `src/transpiler/avm1/avm1-transpiler.js` only to produce a readable JavaScript rendering for display. The editor shows script actions read-only in an Actions panel.
+AVM1 script store: bytecode (base64) + readable JS + attachment points. When the SWF import pipeline encounters an AVM1 block that is not a constant stop/play/goto, `swf-import.js` stores the original bytecode (base64) and SWF version in the project's `scripts` table, keyed by a content hash so identical bytecode is stored once. It calls `swf2js/transpiler/avm1/avm1-transpiler.js` only to produce a readable JavaScript rendering for display. The editor shows script actions read-only in an Actions panel.
 
 When a project contains Script entries, Preview uses a server endpoint that compiles the project through the full swf2js transpile+emit pipeline into a temporary folder and serves it in an iframe. This path runs the same AVM1/AVM2 runtime as a published bundle, so scripted behavior in preview exactly matches the final exported output.
 
@@ -819,7 +819,7 @@ rotation = kfA.rotation + t * shortestAngle(kfA.rotation, kfB.rotation)
 
 ### ActionScript scripts
 
-When the SWF import pipeline encounters an AVM1 block that is not a constant stop/play/goto, `swf-import.js` stores the original bytecode (base64) and SWF version in the project's `scripts` table, keyed by a content hash so identical bytecode is stored once. It calls `src/transpiler/avm1/avm1-transpiler.js` only to produce a readable JavaScript rendering for display. The editor shows script actions read-only in an Actions panel.
+When the SWF import pipeline encounters an AVM1 block that is not a constant stop/play/goto, `swf-import.js` stores the original bytecode (base64) and SWF version in the project's `scripts` table, keyed by a content hash so identical bytecode is stored once. It calls `swf2js/transpiler/avm1/avm1-transpiler.js` only to produce a readable JavaScript rendering for display. The editor shows script actions read-only in an Actions panel.
 
 When a project contains Script entries, Preview uses a server endpoint that compiles the project through the full swf2js transpile+emit pipeline into a temporary folder and serves it in an iframe. This path runs the same AVM1/AVM2 runtime as a published bundle, so scripted behavior in preview exactly matches the final exported output.
 

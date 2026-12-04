@@ -8,7 +8,7 @@ The pipeline is strictly one-way: **Parse → Decode → Transpile → Assemble 
 
 Each output bundle consists of two JavaScript files loaded in sequence:
 
-1. **`swoof.js`** — the swflib Flash API shim, assembled by esbuild from `src/runtime/swflib/`. It implements the `flash.*` package surface that transpiled ActionScript calls at runtime.
+1. **`swoof.js`** — the swflib Flash API shim, assembled by esbuild from `swooflib/`. It implements the `flash.*` package surface that transpiled ActionScript calls at runtime.
 2. **`bundle.js`** — SWF-specific: serialized timeline data, embedded assets (or references to the `assets/` folder), transpiled ActionScript code, and the installer that wires everything to the shared runtime.
 
 The primary test corpus is a collection of classic Flash games located in `/Users/youness/swoof/Swf/`. Demos in `demos/` (lane-relay, neon-grid, relic-match, signal-sequence, swoof-intro, target-circuit, vesper-patrol) serve as acceptance targets.
@@ -22,33 +22,33 @@ The primary test corpus is a collection of classic Flash games located in `/User
 - **SWF_Parser**: The component responsible for reading SWF binary data and producing an in-memory SWF document model.
 - **Tag**: A self-describing binary record inside an SWF file carrying graphics, shapes, sounds, bytecode, and control data.
 - **Tag_Decoder**: The component that maps each Tag type code to a typed, decoded structure.
-- **Shape_Decoder**: The component (`src/decoder/shape-decoder.js`) that fully decodes SWF shape records — all fill styles, line styles, edge records, and morph shape pairs — into typed geometry structures.
-- **Button_Decoder**: The component (`src/decoder/button-decoder.js`) that fully decodes DefineButton 1–2 tags, including hit areas, state records, and button action bytecode.
+- **Shape_Decoder**: The component (`swf2js/decoder/shape-decoder.js`) that fully decodes SWF shape records — all fill styles, line styles, edge records, and morph shape pairs — into typed geometry structures.
+- **Button_Decoder**: The component (`swf2js/decoder/button-decoder.js`) that fully decodes DefineButton 1–2 tags, including hit areas, state records, and button action bytecode.
 - **AVM1**: ActionScript Virtual Machine 1, used by SWF versions 1–8 (AS2 and earlier).
 - **AVM2**: ActionScript Virtual Machine 2, used by SWF versions 9+ (AS3).
-- **AVM1_Transpiler**: The component (`src/transpiler/avm1/`) that converts AVM1 bytecode to JavaScript through three passes: bytecode → IR blocks (`avm1-transpiler.js`), IR rewrites (`avm1-rewrite.js`), and CFG structuring (`cfg-structurer.js`).
-- **AVM2_Transpiler**: The component (`src/transpiler/avm2/`) that converts AVM2 ABC bytecode to JavaScript, then passes control-flow graphs through the CFG_Structurer.
-- **CFG_Structurer**: The component (`src/transpiler/cfg-structurer.js`) that converts a control-flow graph into structured ES2020 constructs (if/else, while, do-while, switch); for irreducible graphs it emits a `switch(_pc)` dispatcher. Shared by both AVM1 and AVM2 transpilers.
-- **ActionScript_Coordinator**: The component (`src/transpiler/actionscript.js`) that coordinates all ActionScript transpilation: iterates decoded SWF tags, dispatches DoAction / DoInitAction / DoABC / clip-event / button-action bytecode to the appropriate transpiler, and assembles the final `fullJs` output.
+- **AVM1_Transpiler**: The component (`swf2js/transpiler/avm1/`) that converts AVM1 bytecode to JavaScript through three passes: bytecode → IR blocks (`avm1-transpiler.js`), IR rewrites (`avm1-rewrite.js`), and CFG structuring (`cfg-structurer.js`).
+- **AVM2_Transpiler**: The component (`swf2js/transpiler/avm2/`) that converts AVM2 ABC bytecode to JavaScript, then passes control-flow graphs through the CFG_Structurer.
+- **CFG_Structurer**: The component (`swf2js/transpiler/cfg-structurer.js`) that converts a control-flow graph into structured ES2020 constructs (if/else, while, do-while, switch); for irreducible graphs it emits a `switch(_pc)` dispatcher. Shared by both AVM1 and AVM2 transpilers.
+- **ActionScript_Coordinator**: The component (`swf2js/transpiler/actionscript.js`) that coordinates all ActionScript transpilation: iterates decoded SWF tags, dispatches DoAction / DoInitAction / DoABC / clip-event / button-action bytecode to the appropriate transpiler, and assembles the final `fullJs` output.
 - **Timeline**: The ordered sequence of frames that drives SWF playback, including frame labels, scripts, and display-list mutations.
-- **Timeline_Engine**: The runtime installed by swflib (`src/runtime/movie-runtime.js`) that drives frame advancement, executes frame scripts, and manages the display list in the browser.
+- **Timeline_Engine**: The runtime installed by swflib (`swf2js/runtime/movie-runtime.js`) that drives frame advancement, executes frame scripts, and manages the display list in the browser.
 - **Display_List**: The scene graph maintained per frame, containing placed and transformed display objects.
-- **Timeline_Data_Codec**: The component (`src/emitter/timeline-data-codec.js`) that serializes the compiled display-list / frame table into either a packed binary format or a plain JS object, written as `timeline-data.js` or inlined into `bundle.js`.
+- **Timeline_Data_Codec**: The component (`swf2js/emitter/movie-data-codec.js`) that serializes the compiled display-list / frame table into either a packed binary format or a plain JS object, written as `movie-data.js` or inlined into `bundle.js`.
 - **Sprite**: A SWF MovieClip — a nested timeline that can be placed on the display list.
 - **Bitmap**: A raster image embedded in the SWF via DefineBits / DefineBitsLossless tags.
 - **Sound**: An audio asset embedded in the SWF via DefineSound / SoundStream tags.
 - **Font**: An embedded font defined by DefineFont tags.
-- **Font_Encoder**: The component (`src/emitter/font-encoder.js`) that converts SWF glyph paths to browser FontFace-compatible WOFF/TTF bytes written as asset files.
-- **Asset_Encoder**: The component (`src/emitter/asset-encoder.js`) that encodes bitmap characters to PNG (with optional separate alpha-channel files) or JPEG, encodes audio assets, reconstructs sound-stream segments, and provides base64/data-URI helpers.
+- **Font_Encoder**: The component (`swf2js/emitter/font-encoder.js`) that converts SWF glyph paths to browser FontFace-compatible WOFF/TTF bytes written as asset files.
+- **Asset_Encoder**: The component (`swf2js/emitter/asset-encoder.js`) that encodes bitmap characters to PNG (with optional separate alpha-channel files) or JPEG, encodes audio assets, reconstructs sound-stream segments, and provides base64/data-URI helpers.
 - **Bundle**: The output artifact produced for a single SWF — an HTML file, `swoof.js`, `bundle.js`, and an `assets/` subdirectory.
-- **Bundle_Emitter**: The component (`src/emitter/bundle-emitter.js`) that orchestrates asset writing, timeline serialization, ActionScript embedding, and HTML/JS generation into a complete Bundle.
+- **Bundle_Emitter**: The component (`swf2js/emitter/bundle-emitter.js`) that orchestrates asset writing, timeline serialization, ActionScript embedding, and HTML/JS generation into a complete Bundle.
 - **Embedded_SWF**: A sub-SWF referenced by a DefineBinaryData character or loaded via `Loader.loadBytes()`. The Bundle_Emitter compiles each one to its own factory script and registers it so the parent movie can instantiate it at runtime.
-- **swflib**: The browser-side Flash API shim assembled by esbuild from `src/runtime/swflib/` into `swoof.js`. Implements the `flash.*` package surface and the shared `mountMovie` / `createTimelineEngine` / `createAvm1Runtime` / `createAvm2Runtime` entry points.
-- **Movie_Runtime**: The runtime module (`src/runtime/movie-runtime.js`) installed into swflib that handles asset loading, document class boot, scene navigation with named URL-hash anchors, embedded SWF registration, and the full `mountMovie()` lifecycle.
+- **swflib**: The browser-side Flash API shim assembled by esbuild from `swooflib/` into `swoof.js`. Implements the `flash.*` package surface and the shared `mountMovie` / `createTimelineEngine` / `createAvm1Runtime` / `createAvm2Runtime` entry points.
+- **Movie_Runtime**: The runtime module (`swf2js/runtime/movie-runtime.js`) installed into swflib that handles asset loading, document class boot, scene navigation with named URL-hash anchors, embedded SWF registration, and the full `mountMovie()` lifecycle.
 - **Stage**: The root display surface defined by the SWF header (frame size, frame rate, background color).
 - **Symbol_Table**: The in-memory map from SWF character IDs to decoded Tag structures.
 - **Pretty_Printer**: The component that serializes the in-memory SWF document model to human-readable text for debugging and inspection.
-- **CLI**: The command-line interface entry point of the Transpiler (`src/cli.js`, bin name `swf2js`).
+- **CLI**: The command-line interface entry point of the Transpiler (`swf2js/cli.js`, bin name `swf2js`).
 
 ---
 
@@ -134,7 +134,7 @@ The primary test corpus is a collection of classic Flash games located in `/User
 6. WHEN a DefineSprite tag defines a Sprite, THE Timeline_Engine SHALL treat the Sprite's internal tag list as an independent nested timeline that runs in sync with the root timeline.
 7. WHILE a Sprite is set to stopped, THE Timeline_Engine SHALL hold the Sprite on its current frame and not advance it.
 8. THE Timeline_Engine SHALL execute FrameLabel tags and expose frame label strings as named jump targets callable from transpiled ActionScript.
-9. THE Timeline_Data_Codec SHALL serialize the compiled frame table and character table into the bundle, either inlined into `bundle.js` or as a separate `timeline-data.js` file loaded before `bundle.js`.
+9. THE Timeline_Data_Codec SHALL serialize the compiled frame table and character table into the bundle, either inlined into `bundle.js` or as a separate `movie-data.js` file loaded before `bundle.js`.
 10. WHEN a named anchor is declared in a FrameLabel tag, THE Timeline_Engine SHALL publish the anchor name to the browser URL hash fragment when that frame is entered, and SHALL navigate to the matching frame when the page loads with that hash.
 11. THE Timeline_Engine SHALL support scene-based navigation: `nextScene()`, `prevScene()`, scene-local goto targets, and normalization of AS2 scene-first vs AS3 frame-first goto arguments so that scripted seeks work correctly across both VM versions.
 12. WHEN an explicit seek lands on an offstage frame that contains a linked MovieClip, THE Timeline_Engine SHALL dispatch `FRAME_CONSTRUCTED` to listening display objects after preparing the frame's placed children and before running the frame's scripts.
@@ -216,7 +216,7 @@ The primary test corpus is a collection of classic Flash games located in `/User
 
 1. WHEN transpilation succeeds for a given SWF file, THE Bundle_Emitter SHALL write a primary HTML file containing a `<canvas>` element sized to the SWF Stage dimensions and `<script>` tags that load `swoof.js` then `bundle.js` in order.
 2. THE Bundle_Emitter SHALL write `swoof.js` — the assembled swflib IIFE — alongside `index.html` in the bundle folder.
-3. THE Bundle_Emitter SHALL write `bundle.js` containing: the serialized timeline data (or a reference to `timeline-data.js`), all asset references or data URIs, the transpiled ActionScript code, and the `mountMovie` installer call.
+3. THE Bundle_Emitter SHALL write `bundle.js` containing: the serialized timeline data (unless it is in `movie-data.js`), all asset references or data URIs, the transpiled ActionScript code, and the `mountMovie` installer call.
 4. THE Bundle_Emitter SHALL write an `assets/` subdirectory containing bitmap PNG/JPEG files, audio MP3 files, and font JS files referenced by `bundle.js`.
 5. WHEN the generated HTML page is opened in a browser, THE Timeline_Engine SHALL begin playback automatically at the SWF's declared frame rate without requiring user interaction.
 6. THE Bundle_Emitter SHALL set the HTML `<canvas>` background color to the value declared by the SetBackgroundColor tag in the SWF.

@@ -527,7 +527,7 @@ Swoof Studio is built as a plain-JS Node.js HTTP server (`studio/server.js`) tha
 
 - [x] 22. SWF import pipeline
   - [x] 22.1 Implement `studio/server/swf-import.js` — full SWF conversion
-    - Call swf2js `src/parser` and `src/decoder` to extract SWF payload
+    - Call swf2js `swf2js/parser` and `swf2js/decoder` to extract SWF payload
     - Walk decoded tags and map to `.swoof` project structures:
       - Shapes, gradients, bitmaps, sprites, text, masks, filters
       - Sound conversion: DefineSound + StartSound → Audio_Clip; stream sounds → asset + clip
@@ -537,7 +537,7 @@ Swoof Studio is built as a plain-JS Node.js HTTP server (`studio/server.js`) tha
     - _Requirements: 10.1, 10.2, 10.4_
   - [x] 22.2 Implement AVM1 script preservation in `studio/src/scripts.js`
     - Store non-navigational bytecode in `scripts` table (base64)
-    - Readable JS rendering via `src/transpiler/avm1/avm1-transpiler.js` (display only)
+    - Readable JS rendering via `swf2js/transpiler/avm1/avm1-transpiler.js` (display only)
     - _Requirements: 10.2_
   - [x] 22.3 Wire SWF import API routes
     - `POST /api/swf/open` — open SWF as a new project
@@ -576,7 +576,7 @@ Swoof Studio is built as a plain-JS Node.js HTTP server (`studio/server.js`) tha
     - _Requirements: 10.2_
 
 - [ ] 24. SWF export pipeline
-  - [ ] 24.1 Implement encoder primitives in `src/encoder/`
+  - [ ] 24.1 Implement encoder primitives in `swf2js/encoder/`
     - `bit-writer.js` — bitstream writing
     - `swf-writer.js` — SWF file structure
     - _Requirements: 11.1, 11.2_
